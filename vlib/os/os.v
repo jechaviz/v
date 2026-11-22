@@ -1489,7 +1489,7 @@ pub fn exec_opt(args []string) !Result {
 	res := exec(args)
 	if res.exit_code != 0 {
 		return error(execute_failure_report('os.execute', 'child_exit_nonzero',
-			'return_error_with_exit_code', 'command exited with a non-zero status', cmd, res))
+			'return_error_with_exit_code', 'command exited with a non-zero status', args.join(' '), res))
 	}
 	return res
 }
