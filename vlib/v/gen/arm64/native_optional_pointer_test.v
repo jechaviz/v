@@ -1,22 +1,24 @@
 module arm64
 
-import os
-import v.parser
-import v.pref
-import v.ssa
-import v.transform
-import v.types
+$if macos && arm64 {
+	import os
+	import v.parser
+	import v.pref
+	import v.ssa
+	import v.transform
+	import v.types
+}
 
 fn test_native_optional_pointer_literals_and_thread_results_preserve_the_pointer() {
 	$if macos && arm64 {
 		source := r'module main
 import prepared
 fn C.exit(int)
-fn C.malloc(usize) voidptr
-fn C.memcpy(voidptr, voidptr, usize) voidptr
-fn memdup(source voidptr, size isize) voidptr {
-    destination := C.malloc(usize(size))
-    C.memcpy(destination, source, usize(size))
+fn C.malloc(uint) voidptr
+fn C.memcpy(voidptr, voidptr, uint) voidptr
+fn memdup(source voidptr, size int) voidptr {
+    destination := C.malloc(uint(size))
+    C.memcpy(destination, source, uint(size))
     return destination
 }
 fn select_prepared(shared bool) &prepared.Prepared {

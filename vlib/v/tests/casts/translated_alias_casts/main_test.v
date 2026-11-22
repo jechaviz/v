@@ -7,9 +7,9 @@ fn cast_with_shadow(uintptr_t fn (int) int) int {
 
 fn test_translated_lowercase_alias_casts() {
 	value := uintptr_t(42)
-	assert usize(value) == 42
+	assert uint(value) == 42
 	pointer := &value
-	assert usize(uintptr_t(pointer)) == usize(pointer)
+	assert uint(uintptr_t(pointer)) == uint(pointer)
 	assert Elf64_Addr(uintptr_t(42)) == Elf64_Addr(42)
 	assert cast_with_shadow(fn (x int) int { return x + 1 }) == 42
 }
@@ -47,12 +47,14 @@ mut:
 fn test_translated_lowercase_pointer_casts() {
 	zero := &debug_info(0)
 	assert zero == unsafe { nil }
-	raw := unsafe { vcalloc(sizeof(debug_info)) }
+	raw := unsafe { vcalloc(int(sizeof(debug_info))) }
 	defer { unsafe { free(raw) } }
-	mut pointer := &debug_info(raw)
+	// The allocated bytes hold a debug_info; the cast establishes that pointer type.
+	mut pointer := unsafe { &debug_info(raw) }
 	pointer.value = 42
 	assert pointer.value == 42
 	value := uintptr_t(42)
-	aliased := &uintptr_t(voidptr(&value))
+	// Recover the original pointer after erasing its type through voidptr.
+	aliased := unsafe { &uintptr_t(voidptr(&value)) }
 	assert *aliased == 42
 }

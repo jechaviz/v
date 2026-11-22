@@ -46,7 +46,11 @@ fn (mut g FlatGen) fixed_array_decay_byte_compatible(actual types.Type, expected
 	if a is types.Pointer && e is types.Pointer {
 		return g.fixed_array_decay_byte_compatible(a.base_type, e.base_type)
 	}
-	return a.name() in ['char', 'i8', 'u8'] && e.name() in ['char', 'i8', 'u8']
+	return a.source_type_id() in [flat.source_type_char, flat.source_type_i8, flat.source_type_u8] && e.source_type_id() in [
+		flat.source_type_char,
+		flat.source_type_i8,
+		flat.source_type_u8,
+	]
 }
 
 fn (mut g FlatGen) fixed_array_decay_shape_equal(actual types.Type, expected types.Type, allow_byte_cast bool) bool {
@@ -67,8 +71,9 @@ fn (mut g FlatGen) fixed_array_decay_shape_equal(actual types.Type, expected typ
 		return false
 	}
 	return cgen_types_equal_after_alias_erasure(a, e)
-		|| (allow_byte_cast && a.name() in ['char', 'i8', 'u8']
-			&& e.name() in ['char', 'i8', 'u8'])
+		|| (allow_byte_cast && a.source_type_id() in [flat.source_type_char, flat.source_type_i8,
+			flat.source_type_u8]
+			&& e.source_type_id() in [flat.source_type_char, flat.source_type_i8, flat.source_type_u8])
 }
 
 fn fixed_array_index_info(t types.Type) (bool, bool, types.ArrayFixed) {
@@ -94,10 +99,10 @@ fn (mut g FlatGen) gen_fixed_array_index(index_id flat.NodeId, len string) {
 		return
 	}
 	index_type := unalias_type(g.usable_expr_type(index_id))
-	index_type_name := string(index_type.name())
-	helper := match index_type_name {
-		'i64' { 'v_fixed_index_i64' }
-		'u64' { 'v_fixed_index_u64' }
+	index_type_name_id := index_type.source_type_id()
+	helper := match index_type_name_id {
+		flat.source_type_i64 { 'v_fixed_index_i64' }
+		flat.source_type_u64 { 'v_fixed_index_u64' }
 		else { 'v_fixed_index' }
 	}
 	g.write('${helper}(')
@@ -106,31 +111,34 @@ fn (mut g FlatGen) gen_fixed_array_index(index_id flat.NodeId, len string) {
 }
 
 fn (g &FlatGen) fixed_array_type_from_alias_text(type_name_id u32) ?types.ArrayFixed {
-	type_name := flat.source_type_name(type_name_id)
-	mut cur := trimmed_space(type_name)
+	mut cur := if flat.source_type_shape(type_name_id).has(.padded) {
+		flat.source_type_syntax(type_name_id).trimmed()
+	} else {
+		type_name_id
+	}
 	for _ in 0 .. 16 {
-		if cur.len == 0 {
+		if cur == 0 {
 			return none
 		}
-		if fixed := array_fixed_type(g.tc.parse_type(flat.source_type_id(cur))) {
+		if fixed := array_fixed_type(g.tc.parse_type(cur)) {
 			return fixed
 		}
 		mut next := g.tc.type_aliases.type_id(cur) or { u32(0) }
 		if next == 0 {
-			qname := g.tc.qualify_name(cur)
+			qname := g.tc.qualify_type_name(cur)
 			next = g.tc.type_aliases.type_id(qname) or { u32(0) }
 		}
-		if next == 0 || flat.source_type_name(next) == cur {
+		if next == 0 || next == cur {
 			return none
 		}
-		cur = flat.source_type_name(next)
+		cur = next
 	}
 	return none
 }
 
 fn runtime_array_struct_type(t &types.Type) bool {
 	if t is types.Struct {
-		return t.name() == 'array' || t.name() == 'Array'
+		return t.source_type_id() == cgen_array_source_type || t.source_type_id() == cgen_capital_array_source_type
 	}
 	if t is types.Alias {
 		return runtime_array_struct_type(t.base_type)
@@ -183,7 +191,11 @@ fn (mut g FlatGen) gen_array_literal_value(node flat.Node, elem_type types.Type)
 	// Size the compound literal explicitly. TinyCC mis-accounts an unsized
 	// `(T[]){a, b}` whose elements are struct values rather than brace
 	// initializers, and aborts with an internal `initializer overflow`.
-	g.write('${new_fn}(${count}, ${count}, sizeof(${sizeof_elem}), (${c_elem}[${count}]){')
+	g.write('${new_fn}(${count}, ${count}, sizeof(${sizeof_elem}), ')
+	if g.ccompiler == 'cplusplus' {
+		g.write('__v3_internal_symbol_cpp_array(')
+	}
+	g.write('(${c_elem}[${count}]){')
 	for i in 0 .. count {
 		if i > 0 {
 			g.write(', ')
@@ -204,6 +216,9 @@ fn (mut g FlatGen) gen_array_literal_value(node flat.Node, elem_type types.Type)
 		g.gen_expr_with_expected_type(child_id, canonical_elem_type)
 	}
 	g.write('}')
+	if g.ccompiler == 'cplusplus' {
+		g.write(')')
+	}
 	if aligned {
 		g.write(', __alignof__(${sizeof_elem})')
 	}
@@ -324,10 +339,19 @@ fn (mut g FlatGen) gen_pointer_arg_from_array_literal(node flat.Node, expected t
 	return false
 }
 
+// gen_fixed_array_copy_data_arg keeps temporary array storage alive through an
+// immediate copy while retaining the normal nested-array lowering.
+fn (mut g FlatGen) gen_fixed_array_copy_data_arg(id flat.NodeId, arr types.ArrayFixed) {
+	g.write(g.cpp_copy_source_prefix())
+	g.gen_fixed_array_data_arg(id, arr)
+	g.write(g.cpp_copy_source_suffix())
+}
+
 // gen_fixed_array_data_arg emits fixed array data arg output for c.
 fn (mut g FlatGen) gen_fixed_array_data_arg(id flat.NodeId, arr types.ArrayFixed) {
 	node := g.a.nodes[int(id)]
-	if node.kind == .cast_expr && node.value in ['voidptr', 'builtin.voidptr']
+	if node.kind == .cast_expr && node.source_value_id() in [flat.source_type_voidptr,
+		flat.source_type_id('builtin.voidptr')]
 		&& node.children_count > 0 {
 		g.gen_fixed_array_data_arg(g.a.child(&node, 0), arr)
 		return
@@ -462,17 +486,19 @@ fn (mut g FlatGen) gen_cabi_fixed_array_data_arg(id flat.NodeId, arr types.Array
 	return true
 }
 
-fn (mut g FlatGen) gen_new_array_fixed_data_arg(call flat.Node, arg_start int, arg_idx int, arg_id flat.NodeId, names []string) bool {
-	if arg_idx != 3 || !names.any(it in ['new_array_from_c_array', 'array__new_array_from_c_array'])
+fn (mut g FlatGen) gen_new_array_fixed_data_arg(call flat.Node, arg_start int, arg_idx int, arg_id flat.NodeId, name string, fallback string) bool {
+	if arg_idx != 3
+		|| (name !in ['new_array_from_c_array', 'array__new_array_from_c_array']
+			&& fallback !in ['new_array_from_c_array', 'array__new_array_from_c_array'])
 		|| arg_start + 2 >= call.children_count {
 		return false
 	}
 	sizeof_id := g.a.child(&call, arg_start + 2)
 	sizeof_node := g.a.nodes[int(sizeof_id)]
-	if sizeof_node.kind != .sizeof_expr || sizeof_node.value.len == 0 {
+	if sizeof_node.kind != .sizeof_expr || sizeof_node.source_value_id() == 0 {
 		return false
 	}
-	elem_type := g.tc.parse_type(flat.source_type_id(sizeof_node.value))
+	elem_type := g.tc.parse_type(sizeof_node.source_value_id())
 	g.gen_fixed_array_data_arg(arg_id, types.ArrayFixed{
 		elem_type: elem_type
 	})
@@ -481,12 +507,15 @@ fn (mut g FlatGen) gen_new_array_fixed_data_arg(call flat.Node, arg_start int, a
 
 // gen_nested_fixed_array_literal_copy materializes nested fixed-array elements that cannot be
 // represented as C initializers, such as calls returning fixed-array wrapper structs.
+// The statement expression yields a struct wrapping the array: a struct rvalue's array
+// member lives until the end of the full expression, while a block-scoped array would
+// decay to a pointer to storage that ends with the block, before the caller copies it.
 fn (mut g FlatGen) gen_nested_fixed_array_literal_copy(node flat.Node, arr types.ArrayFixed, elem_fixed types.ArrayFixed) {
 	c_elem, dims := g.fixed_array_decl_parts(arr)
 	tmp := g.tmp_name()
-	g.write('({ ${c_elem} ${tmp}${dims} = {0}; ')
+	g.write('({ struct { ${c_elem} arr${dims}; } ${tmp} = {0}; ')
 	for i in 0 .. node.children_count {
-		g.write('memmove(${tmp}[${i}], ')
+		g.write('memmove(${tmp}.arr[${i}], ')
 		child_id := g.a.child(&node, i)
 		literal := g.fixed_array_compound_literal_expr(child_id, elem_fixed)
 		if trimmed_space(literal).len > 0 {
@@ -494,9 +523,9 @@ fn (mut g FlatGen) gen_nested_fixed_array_literal_copy(node flat.Node, arr types
 		} else {
 			g.gen_fixed_array_data_arg(child_id, elem_fixed)
 		}
-		g.write(', sizeof(${tmp}[${i}])); ')
+		g.write(', sizeof(${tmp}.arr[${i}])); ')
 	}
-	g.write('${tmp}; })')
+	g.write('${tmp}; }).arr')
 }
 
 fn fixed_array_option_payload_type(typ types.Type) ?types.ArrayFixed {
@@ -555,11 +584,23 @@ fn (mut g FlatGen) gen_fixed_array_pointer_lvalue_arg(id flat.NodeId, expected t
 		return false
 	}
 	node := g.a.nodes[int(id)]
-	mut actual := g.body_resolve_type(id)
+	// A literal is never a fixed array and an address is a pointer: both are
+	// rejected below without resolving the expression.
+	if node.kind in [.int_literal, .float_literal, .bool_literal, .char_literal, .string_literal,
+		.string_interp] || (node.kind == .prefix && node.op == .amp) {
+		return false
+	}
+	// A parameter's declared type wins; resolve the expression type only otherwise.
+	mut actual := types.Type(types.void_)
+	mut has_param_type := false
 	if node.kind == .ident {
 		if param_type := g.current_param_type(node.value) {
 			actual = param_type
+			has_param_type = true
 		}
+	}
+	if !has_param_type {
+		actual = g.body_resolve_type(id)
 	}
 	if actual is types.Pointer {
 		return false
@@ -662,6 +703,14 @@ fn (mut g FlatGen) gen_slice_expr(node flat.Node, base_id flat.NodeId, base_type
 	}
 	gated := node.op == .gated_index
 	if base_is_string {
+		if g.race {
+			g.write(if gated { 'string__substr_ni(' } else { 'string__substr(' })
+			if !g.gen_race_string_read(base_id) {
+				g.write(base_value_str)
+			}
+			g.write(', ${start_str}, ${end_str})')
+			return
+		}
 		if gated {
 			g.write('string__substr_ni(${base_value_str}, ${start_str}, ${end_str})')
 		} else {
@@ -705,6 +754,14 @@ fn (mut g FlatGen) gen_slice_expr(node flat.Node, base_id flat.NodeId, base_type
 		g.write('({ Array ${array_tmp} = ${copy_expr}; int ${start_tmp} = (${start_str}); int ${end_tmp} = (${end_str}); array_slice(${array_tmp}, ${start_tmp}, ${end_tmp}); })')
 	} else if is_array {
 		arr_str := if is_ptr { '*${base_str}' } else { base_str }
+		if g.race {
+			g.write(if gated { 'array__slice_ni(' } else { 'array_slice(' })
+			if is_ptr || !g.gen_race_array_read(base_id) {
+				g.write(arr_str)
+			}
+			g.write(', ${start_str}, ${end_str})')
+			return
+		}
 		if gated {
 			g.write('array__slice_ni(${arr_str}, ${start_str}, ${end_str})')
 		} else {
@@ -993,8 +1050,8 @@ fn (mut g FlatGen) gen_array_method_call(node flat.Node, fn_node &flat.Node, arr
 			mut is_thread := false
 			elem := unalias_type(arr.elem_type)
 			if elem is types.Struct {
-				tn := trimmed_space(elem.name())
-				is_thread = tn == 'thread' || tn.starts_with('thread ')
+				tn := flat.source_type_syntax(elem.source_type_id()).trimmed()
+				is_thread = tn == flat.source_type_id('thread') || flat.source_type_shape(tn).has(.thread_type)
 			}
 			if is_thread {
 				g.gen_thread_array_wait(base_id, is_ptr, elem)
@@ -1016,12 +1073,12 @@ fn (mut g FlatGen) to_fixed_size_call_fixed_type(id flat.NodeId) ?types.ArrayFix
 	if node.kind != .call || node.children_count == 0 {
 		return none
 	}
-	fn_node := g.a.child_node(&node, 0)
+	fn_node := g.a.node(g.a.child(&node, 0))
 	if fn_node.kind != .selector || fn_node.value != 'to_fixed_size' || fn_node.children_count == 0 {
 		return none
 	}
 	if node.typ != 0 {
-		if fixed := array_fixed_type(g.parse_node_type(&node)) {
+		if fixed := array_fixed_type(*g.parse_annotation_type_reference(node.typ)) {
 			return fixed
 		}
 	}
@@ -1133,9 +1190,9 @@ fn (mut g FlatGen) gen_thread_array_wait(base_id flat.NodeId, is_ptr bool, elem_
 	g.needs_thread_runtime = true
 	mut ret_name_id := u32(0)
 	if elem_type is types.Struct {
-		trimmed := trimmed_space(elem_type.name())
-		if trimmed != 'thread' && trimmed.starts_with('thread ') {
-			ret_name_id = flat.source_type_id(trimmed_space(trimmed[7..]))
+		trimmed := flat.source_type_syntax(elem_type.source_type_id()).trimmed()
+		if trimmed != flat.source_type_id('thread') && flat.source_type_shape(trimmed).has(.thread_type) {
+			ret_name_id = flat.source_type_syntax(flat.source_type_syntax(trimmed).raw_base()).trimmed()
 		}
 	}
 	fn_name := g.ensure_thread_arr_wait_fn(ret_name_id)
@@ -1264,11 +1321,11 @@ fn array_lookup_suffix(elem_type &types.Type) string {
 }
 
 fn array_last_index_suffix(elem_type &types.Type) ?string {
-	elem_name := elem_type.name()
-	return match elem_name {
-		'string' { 'string' }
-		'u8' { 'u8' }
-		'int' { 'int' }
+	elem_name_id := elem_type.source_type_id()
+	return match elem_name_id {
+		flat.source_type_string { 'string' }
+		flat.source_type_u8 { 'u8' }
+		flat.source_type_int { 'int' }
 		else { none }
 	}
 }
@@ -1341,7 +1398,7 @@ fn (mut g FlatGen) array_method_fallback_for_receiver(method string, base_id fla
 }
 
 fn (g &FlatGen) array_elem_type_matches(expected &types.Type, actual &types.Type) bool {
-	if expected.name() == actual.name() {
+	if expected.source_type_id() == actual.source_type_id() {
 		return true
 	}
 	return g.tc.c_type(expected) == g.tc.c_type(actual)
@@ -1575,7 +1632,7 @@ fn (mut g FlatGen) gen_slice_index_array_value(node flat.Node, elem_type types.T
 	} else {
 		0
 	}
-	g.write('new_array_from_c_array(${count}, ${count}, sizeof(${ct}), (${ct}[]){')
+	g.write('new_array_from_c_array(${count}, ${count}, sizeof(${ct}), ${g.cpp_copy_source_prefix()}(${ct}[]){')
 	if node.value == 'range' {
 		g.gen_slice_index_value_from_index_range(node)
 	} else {
@@ -1586,7 +1643,7 @@ fn (mut g FlatGen) gen_slice_index_array_value(node flat.Node, elem_type types.T
 			g.gen_slice_index_value(g.a.child(&node, i))
 		}
 	}
-	g.write('})')
+	g.write('}${g.cpp_copy_source_suffix()})')
 }
 
 fn (mut g FlatGen) gen_slice_index_value_from_index_range(node flat.Node) {
@@ -1653,7 +1710,8 @@ fn (mut g FlatGen) gen_slice_index_value(id flat.NodeId) {
 fn cgen_is_builtin_slice_index_type(typ &types.Type) bool {
 	clean0 := unalias_type(typ)
 	clean := types.unwrap_pointer(clean0)
-	return clean.name() in ['SliceIndex', 'builtin.SliceIndex']
+	return clean.source_type_id() in [cgen_slice_index_source_type,
+		cgen_builtin_slice_index_source_type]
 }
 
 fn cgen_builtin_slice_index_array_elem(typ types.Type) ?types.Type {
@@ -1849,14 +1907,14 @@ fn (g &FlatGen) index_operator_call_name(info types.CallInfo, base_type &types.T
 		return info.name
 	}
 	receiver_type := types.unwrap_pointer(base_type)
-	receiver_name := receiver_type.name()
-	if receiver_name.len == 0 {
+	receiver_name := receiver_type.source_type_id()
+	if receiver_name == 0 {
 		return info.name
 	}
-	if resolved := g.resolve_concrete_generic_method_name(flat.source_type_id(receiver_name), method) {
+	if resolved := g.resolve_concrete_generic_method_name(receiver_name, method) {
 		return resolved
 	}
-	resolved := g.resolve_method_name(flat.source_type_id(receiver_name), method)
+	resolved := g.resolve_method_name(receiver_name, method)
 	if resolved.len > 0 {
 		return resolved
 	}
@@ -1989,7 +2047,7 @@ fn (mut g FlatGen) gen_scalar_array_push_call_stmt(id flat.NodeId, node flat.Nod
 	// records the helper as the target of an append it lowered, which tells the two
 	// apart where the module has such a global.
 	if _ := g.global_type_for_ident(target) {
-		recorded := g.tc.resolved_call_name(id) or { '' }
+		recorded := g.resolved_call_name(id) or { '' }
 		if recorded != target {
 			return false
 		}

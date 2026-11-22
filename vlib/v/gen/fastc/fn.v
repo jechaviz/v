@@ -62,7 +62,7 @@ fn (mut g Parser) drain_pending_mono() ! {
 // retain its specialized body.
 fn fastc_is_json2_voidptr_element_check(req FastcMonoRequest, src FastcGenericMethodSource) bool {
 	normalized_path := src.path.replace('\\', '/')
-	return req.concrete == flat.source_type_voidptr && src.name == 'check_element_type_valid' && (src.receiver_type_text() == 'json2__Decoder' || src.receiver_type_text().ends_with('__json2__Decoder')) && normalized_path.ends_with('/vlib/json2/decode_sumtype.v')
+	return req.concrete == flat.source_type_voidptr && src.name == 'check_element_type_valid' && (src.receiver_type == flat.source_type_id('json2__Decoder') || flat.source_type_id('_json2__Decoder') in flat.source_type_syntax(src.receiver_type).underscore_suffixes()) && normalized_path.ends_with('/vlib/json2/decode_sumtype.v')
 }
 
 // reset_lookup_memos discards the per-file name lookup memos. They are keyed
@@ -73,7 +73,7 @@ fn (mut g Parser) reset_lookup_memos() {
 	g.global_key_memo = map[string]string{}
 	g.nonlocal_name_type_memo = flat.TypeTextBindings{}
 	g.resolved_name_memo = map[string]string{}
-	g.declared_type_key_memo = map[string]FastcMemoEntry{}
+	g.declared_type_key_memo = map[u32]FastcMemoEntry{}
 	g.type_memo = map[i64]u32{}
 	g.method_key_memo = map[u32]map[string]string{}
 	g.field_memo = map[u32]map[string]&FastcStructField{}
@@ -225,6 +225,10 @@ fn (mut g Parser) parse_c_directive() ! {
 	if c_directive.starts_with('insert ') {
 		c_directive = 'include ' + c_directive['insert '.len..]
 	}
+	// Ordinary headers already precede the generated V declarations.
+	if c_directive.starts_with('preinclude ') {
+		c_directive = 'include ' + c_directive['preinclude '.len..]
+	}
 	if c_directive.starts_with('include ') {
 		remainder := c_directive['include '.len..]
 		qualifier := remainder.all_before(' ')
@@ -240,7 +244,7 @@ fn (mut g Parser) parse_c_directive() ! {
 	}
 	if c_directive.starts_with('include ')
 		&& c_directive.contains('/thirdparty/stdatomic/nix/atomic.h')
-		&& g.prefs.target.arch == 'arm64' {
+		&& g.prefs.target.arch == 'arm64' && g.prefs.ccompiler in ['tinyc', 'tcc'] {
 		// TinyCC emits C99 extern-inline ARM64 support functions in each split
 		// unit. Weak definitions let the linker share those identical helpers.
 		// glibc can define __attribute__ as an empty macro for TinyCC.
@@ -395,9 +399,43 @@ fn fastc_pkgconfig_flags(raw string) ![]string {
 
 // fastc_flag_is_native_input reports whether a flag is a native source or link input.
 pub fn fastc_flag_is_native_input(flag string) bool {
-	return !flag.starts_with('-') && (flag.ends_with('.c') || flag.ends_with('.o')
+	return !flag.starts_with('-') && (flag.ends_with('.c') || flag.ends_with('.m') || flag.ends_with('.mm') || flag.ends_with('.o')
 		|| flag.ends_with('.a') || flag.ends_with('.obj') || flag.ends_with('.lib')
 		|| flag.ends_with('.dylib') || flag.ends_with('.so') || flag.contains('.so.'))
+}
+
+// fastc_deduplicate_native_files keeps shared helper definitions out of the link twice.
+fn fastc_deduplicate_native_files(flags []string) []string {
+	if flags.len < 2 {
+		return flags
+	}
+	mut result := []string{cap: flags.len}
+	mut seen := map[string]bool{}
+	mut operand := false
+	for flag in flags {
+		if operand {
+			result << flag
+			operand = false
+			continue
+		}
+		if flag in ['-I', '-L', '-F', '-D', '-U', '-x', '-include', '-imacros', '-isystem', '-iquote',
+			'-idirafter', '-iprefix', '-iwithprefix', '-iwithprefixbefore', '-isysroot', '--sysroot',
+			'-target', '-arch', '-framework', '-weak_framework', '-Xlinker', '-force_load', '-o',
+			'-MF', '-MT', '-MQ', '-l', '-weak_library', '-rpath'] {
+			result << flag
+			operand = true
+			continue
+		}
+		if !flag.starts_with('-') && (flag.ends_with('.c') || flag.ends_with('.m')
+			|| flag.ends_with('.mm') || flag.ends_with('.o') || flag.ends_with('.obj')) {
+			if flag in seen {
+				continue
+			}
+			seen[flag] = true
+		}
+		result << flag
+	}
+	return result
 }
 
 // fastc_flag_is_skippable reports whether a `#flag` payload only affects native
@@ -410,13 +448,18 @@ fn fastc_flag_is_skippable(flag string) bool {
 	mut i := 0
 	for i < tokens.len {
 		part := tokens[i]
-		// Search-path / include flags whose operand can be a SEPARATE token
-		// (`-I <path>`): skip the flag and its path operand.
-		if part in ['-I', '-L', '-F', '-rpath', '-isystem', '-iquote', '-idirafter'] {
+		// Search-path / include / library flags whose operand can be a SEPARATE
+		// token (`-I <path>`, `-l <lib>`): skip the flag and its operand.
+		if part in ['-I', '-L', '-l', '-F', '-rpath', '-isystem', '-iquote', '-idirafter'] {
 			i += 2
 			continue
 		}
-		if part.starts_with('-l') || part.starts_with('-L') || part.starts_with('-Wl') || part.starts_with('-rpath') || part.starts_with('-I') || part.starts_with('-F') || part == '-pthread' {
+		if part.starts_with('-l') || part.starts_with('-L') || part.starts_with('-Wl') || part.starts_with('-rpath') || part.starts_with('-I') || part.starts_with('-F') || part in [
+			'-pthread',
+			'-fobjc-arc',
+			'-fno-objc-arc',
+			'-fblocks',
+		] {
 			i++
 			continue
 		}
@@ -458,7 +501,10 @@ fn fastc_flag_defines(flag string) ?[]string {
 	}
 	mut defines := []string{}
 	mut has_define := false
-	for part in tokens {
+	mut i := 0
+	for i < tokens.len {
+		part := tokens[i]
+		i++
 		if part.starts_with('-D') {
 			body := part[2..]
 			if body == '' {
@@ -475,6 +521,12 @@ fn fastc_flag_defines(flag string) ?[]string {
 		if part.starts_with('-U') && part.len > 2 {
 			has_define = true
 			defines << '#undef ${part[2..]}'
+			continue
+		}
+		// Link/header flags mixed in are skipped, including a SEPARATE operand
+		// (`-l <lib>`, `-I <path>`), as in fastc_flag_is_skippable.
+		if part in ['-I', '-L', '-l'] {
+			i++
 			continue
 		}
 		if part.starts_with('-l') || part.starts_with('-L') || part.starts_with('-I') || part.starts_with('-Wl') || part.starts_with('-rpath') || part == '-pthread' {
@@ -560,7 +612,16 @@ fn (mut g Parser) skip_top_level_declaration() ! {
 	mut brace_depth := 0
 	mut paren_depth := 0
 	mut bracket_depth := 0
+	mut previous := token.Token.unknown
 	for g.tok != .eof {
+		if !body_declaration && !type_declaration && brace_depth == 0 && paren_depth == 0
+			&& bracket_depth == 0 && previous in [.name, .number, .string, .char, .rpar, .rsbr,
+			.rcbr, .not, .question, .key_true, .key_false, .key_none]
+			&& g.tok in [.key_fn, .key_pub, .key_const, .key_global, .key_struct, .key_union,
+				.key_enum, .key_interface, .key_type] {
+			return
+		}
+		previous = g.tok
 		if g.tok == .lcbr {
 			brace_depth++
 		} else if g.tok == .rcbr {
@@ -587,6 +648,11 @@ fn (mut g Parser) skip_top_level_declaration() ! {
 			if type_declaration && g.tok == .pipe {
 				continue
 			}
+			// A constant or global value can continue on the next line with a leading
+			// binary operator (`|| other`); no top-level item starts with one.
+			if !body_declaration && !type_declaration && fastc_token_continues_top_level_value(g.tok) {
+				continue
+			}
 			return
 		}
 		g.next()
@@ -604,6 +670,11 @@ fn (mut g Parser) temporary_name(_ string) string {
 	return name
 }
 
+// callback_signature_key separates callback metadata from emitted C temporary names.
+fn (mut g Parser) callback_signature_key() string {
+	return g.current_function + ':' + g.temporary_name('callback_signature')
+}
+
 fn (g &Parser) temporary_namespace(kind string) string {
 	mut index := 0
 	for {
@@ -611,7 +682,7 @@ fn (g &Parser) temporary_namespace(kind string) string {
 		prefix := namespace + '_'
 		mut collision := false
 		for local_name in g.locals.keys() {
-			if fastc_c_identifier(local_name).starts_with(prefix) {
+			if fastc_c_value_identifier(local_name).starts_with(prefix) {
 				collision = true
 				break
 			}
@@ -737,11 +808,13 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 	g.last_function_c_name = ''
 	g.type_memo.clear()
 	g.locals = map[string]FastcLocal{}
+	if g.option_origins.len > 0 { g.option_origins = map[string]FastcOptionOrigin{} }
 	g.temp_id = 0
 	g.direct_array_access = g.pending_direct_array_access
 	g.pending_direct_array_access = false
 	g.next()
 	mut receiver_type := u32(0)
+	mut receiver_key_id := u32(0)
 	mut receiver_key := ''
 	mut receiver_name := ''
 	mut receiver_is_mut := false
@@ -795,26 +868,29 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 		}
 		if g.tok == .name && g.lit != 'C' {
 			receiver_key = fastc_type_key(g.module_name, g.lit)
+			receiver_key_id = flat.source_type_id(receiver_key)
 		} else if g.tok == .key_none {
 			receiver_key = 'none'
+			receiver_key_id = flat.source_type_none
 		}
 		receiver_type = g.parse_type()!
 		if receiver_key == '' {
-			receiver_key = flat.source_type_name(g.semantic_type_key(receiver_type))
+			receiver_key_id = g.semantic_type_key(receiver_type)
+			receiver_key = flat.source_type_name(receiver_key_id)
 		}
 		g.expect(.rpar)!
-		receiver_is_reference := receiver_is_mut && !flat.source_type_name(receiver_type).ends_with('*')
+		receiver_is_reference := receiver_is_mut && !flat.source_type_query(receiver_type).has(.c_pointer_suffix)
 		receiver_parameter_type := if receiver_is_reference {
-			flat.source_type_name(receiver_type) + '*'
+			flat.source_type_composition_two(.concat, receiver_type, flat.source_type_id('*'))
 		} else {
-			flat.source_type_name(receiver_type)
+			receiver_type
 		}
-		params << '${fastc_output_c_type(receiver_parameter_type)} ${fastc_c_identifier(receiver_name)}'
+		params << '${fastc_output_c_type(flat.source_type_name(receiver_parameter_type))} ${fastc_c_value_identifier(receiver_name)}'
 		g.type_memo.clear()
 		g.locals[receiver_name] = FastcLocal{
 			is_mut:       receiver_is_mut
 			is_reference: receiver_is_reference
-			typ:          flat.source_type_id(receiver_parameter_type)
+			typ:          receiver_parameter_type
 		}
 	}
 	if g.tok != .name && !(g.tok.is_overloadable() || g.tok.is_keyword()) {
@@ -824,7 +900,7 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 	g.next()
 	mut is_c_function := false
 	mut is_static_method := false
-	if flat.source_type_name(receiver_type) == '' && name == 'C' && g.tok == .dot {
+	if receiver_type == u32(0) && name == 'C' && g.tok == .dot {
 		is_c_function = true
 		g.next()
 		if g.tok != .name && !g.tok.is_keyword() {
@@ -832,13 +908,14 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 		}
 		name = g.lit
 		g.next()
-	} else if flat.source_type_name(receiver_type) == '' && g.tok == .dot {
+	} else if receiver_type == u32(0) && g.tok == .dot {
 		type_key := fastc_type_key(g.module_name, name)
-		if type_key !in g.declared_types {
+		if !fastc_source_type_key_exists(g.declared_types, type_key) {
 			return g.unsupported('static method owner `${name}`')
 		}
 		receiver_type = flat.source_type_id(fastc_c_declared_type_name(type_key))
 		receiver_key = type_key
+		receiver_key_id = flat.source_type_id(type_key)
 		is_static_method = true
 		g.next()
 		if g.tok != .name && !g.tok.is_keyword() {
@@ -900,8 +977,8 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 		&& name == 'main'
 	// A test build runs its tests from a main of its own; the program's is an ordinary function.
 	is_main := is_program_main && !g.prefs.is_test
-	is_module_init := !is_static_method && flat.source_type_name(receiver_type) == '' && name == 'init'
-	is_module_cleanup := !is_static_method && flat.source_type_name(receiver_type) == '' && name == 'cleanup'
+	is_module_init := !is_static_method && receiver_type == u32(0) && name == 'init'
+	is_module_cleanup := !is_static_method && receiver_type == u32(0) && name == 'cleanup'
 	if is_main {
 		if params.len > 0 {
 			return g.unsupported('main function with parameters')
@@ -932,7 +1009,7 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 			return
 		}
 	}
-	if g.selfhost && !is_fastc_source && flat.source_type_name(receiver_type) != '' && g.method_uses_undefined_receiver() {
+	if (g.prefs.selfhost || g.prefs.target_libc_headers || 'nofloat' in g.prefs.user_defines) && !is_fastc_source && receiver_type != u32(0) && g.method_uses_undefined_receiver() {
 		// A method reaching an undefined identifier as a method-call receiver is broken
 		// dead code, kept only because its name collides with a genuinely-used method on
 		// another type (name-grouped reachability). The mainline compiler drops it via
@@ -983,6 +1060,9 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 	g.indent++
 	g.promote_spawn_parameter_storage()
 	if is_main && !g.prefs.target_libc_headers {
+		for line in fastc_c_main_binary_stdio_lines(g.prefs) {
+			g.write_line(line)
+		}
 		g.write_line('setvbuf(stdout, NULL, _IONBF, 0);')
 		if g.selfhost {
 			g.write_line('g_main_argc = argc;')
@@ -1032,7 +1112,7 @@ fn (mut g Parser) parse_function(enabled bool) ! {
 	g.option_return_type = option_return_type
 	g.return_types_are_functions = return_types_are_functions
 	g.current_function = name
-	g.current_receiver = flat.source_type_id(receiver_key)
+	g.current_receiver = receiver_key_id
 	g.current_method_is_static = is_static_method
 	g.deferred_lines.clear()
 	g.deferred_block_starts.clear()
@@ -1222,7 +1302,9 @@ fn (mut g Parser) emit_export_wrapper(function_key string, c_name string, params
 	}
 	return_type := g.export_c_abi_type(abi.return_type)
 	c_params := if wrapper_params.len == 0 { 'void' } else { wrapper_params.join(', ') }
-	g.protos.writeln('${return_type} ${export_name}(${c_params});')
+	prototype := '${return_type} ${export_name}(${c_params});'
+	g.protos.writeln(prototype)
+	g.export_prototypes << prototype
 	g.write_line('${return_type} ${export_name}(${c_params}) {')
 	g.indent++
 	call := '${c_name}(${arguments.join(', ')})'
@@ -1286,7 +1368,6 @@ fn (mut g Parser) parse_generic_body_or_stub(return_type_source_id u32, out_chec
 // emit_generic_body_stub discards any partially-generated body, repositions the
 // scanner just past the body, and emits a trivial `return (T){0};` stub.
 fn (mut g Parser) emit_generic_body_stub(out_checkpoint int, saved_indent int, body_end scanner.Scanner, return_type_source_id u32) {
-	return_type := flat.source_type_name(return_type_source_id)
 	discard := g.out.len - out_checkpoint
 	if discard > 0 {
 		g.out.go_back(discard)
@@ -1302,8 +1383,8 @@ fn (mut g Parser) emit_generic_body_stub(out_checkpoint int, saved_indent int, b
 		// return a zero value as if the body had run.
 		g.write_line('fprintf(stderr, "fastc: generic function `%s` was called without a concrete instance\\n", "${g.current_function}"); exit(1);')
 	}
-	if return_type != 'void' {
-		g.write_line('return (${fastc_output_c_type(return_type)}){0};')
+	if return_type_source_id != flat.source_type_void {
+		g.write_line('return (${fastc_output_c_type(flat.source_type_name(return_type_source_id))}){0};')
 	}
 }
 
@@ -1331,6 +1412,9 @@ fn fastc_method_c_name(module_name string, receiver_type string, name string) st
 	// the element type (`Any`) and its method C name collides with the element type's own
 	// method (`json2__Any_str` defined for both `Any` and `[]Any` → C redefinition).
 	mut receiver_base := receiver_type.trim_right('*')
+	if receiver_base == 'usize' {
+		receiver_base = 'uint'
+	}
 	mut composite_prefix := ''
 	for {
 		if receiver_base.starts_with('Array_') {
@@ -1421,12 +1505,16 @@ fn (mut g Parser) skip_c_function_declaration() ! {
 fn (mut g Parser) parse_script() ! {
 	g.type_memo.clear()
 	g.locals = map[string]FastcLocal{}
+	if g.option_origins.len > 0 { g.option_origins = map[string]FastcOptionOrigin{} }
 	g.has_main = true
 	main_name := fastc_c_main_name(g.prefs)
 	g.protos.writeln('int ${main_name}(void);')
 	g.write_line('int ${main_name}(void) {')
 	g.indent++
 	if !g.prefs.target_libc_headers {
+		for line in fastc_c_main_binary_stdio_lines(g.prefs) {
+			g.write_line(line)
+		}
 		g.write_line('setvbuf(stdout, NULL, _IONBF, 0);')
 		if g.has_startup_inits {
 			g.write_line('v_fastc_init_globals();')
@@ -1486,11 +1574,12 @@ fn (mut g Parser) parse_parameters(function_key string, parameter_offset int) ![
 		fn_return_type := g.pending_fn_return_type
 		fn_option_value_type := g.pending_fn_option_value_type
 		fn_parameters := g.pending_fn_parameters
+		fn_type := g.pending_fn_type
 		parameter_index := parameter_offset + params.len
 		is_generic_value := g.in_mono_drain && parameter_index < mono_signature.parameter_generic_values.len && mono_signature.parameter_generic_values[parameter_index]
-		is_reference := is_mut && (!flat.source_type_name(type_name).ends_with('*') || is_generic_value)
+		is_reference := is_mut && (!flat.source_type_query(type_name).has(.c_pointer_suffix) || is_generic_value)
 		if is_reference {
-			type_name = flat.source_type_id(flat.source_type_name(type_name) + '*')
+			type_name = flat.source_type_composition_two(.concat, type_name, flat.source_type_id('*'))
 		}
 		for parameter_name in names {
 			// Two blank `_` parameters (`fn f(_ A, _ B)`) would both render as the C name
@@ -1500,7 +1589,7 @@ fn (mut g Parser) parse_parameters(function_key string, parameter_offset int) ![
 				blank_index++
 				'_fastc_unused_${blank_index}'
 			} else {
-				fastc_c_identifier(parameter_name)
+				fastc_c_value_identifier(parameter_name)
 			}
 			if is_fn_pointer {
 				// Declare a real function pointer with the type's prototype, so `f(x)`
@@ -1509,7 +1598,7 @@ fn (mut g Parser) parse_parameters(function_key string, parameter_offset int) ![
 				g.type_memo.clear()
 				g.locals[parameter_name] = FastcLocal{
 					is_mut:               is_mut
-					typ:                  type_name
+					typ:                  if fn_type != 0 { fn_type } else { type_name }
 					fn_return_type:       fn_return_type
 					fn_option_value_type: fn_option_value_type
 				}
@@ -1546,6 +1635,7 @@ fn (mut g Parser) parse_type() !u32 {
 	g.pending_fn_return_type = u32(0)
 	g.pending_fn_option_value_type = u32(0)
 	g.pending_fn_parameters = ''
+	g.pending_fn_type = 0
 	if g.tok == .question {
 		// Peek the wrapped value type of an option type `?T` before the main scan
 		// erases it to `Option`, so a caller can record it on the declared local.
@@ -1566,9 +1656,11 @@ fn (mut g Parser) parse_type() !u32 {
 
 	g.tok = next_token
 	g.lit = g.s.lit
-	if !g.selfhost && (first_lit in ['charptr', 'rune'] || flat.source_type_name(type_name) == 'char*') {
+	if !g.selfhost && (first_lit in ['charptr', 'rune'] || type_name == fastc_type_char_pointer) {
 		return g.unsupported('type `${first_lit}`')
 	}
+	fastc_register_composite_type(type_name, mut g.composite_types)
+	fastc_register_composite_type(g.pending_option_value_type, mut g.composite_types)
 	return type_name
 }
 
@@ -1623,6 +1715,8 @@ fn (mut g Parser) peek_fn_pointer_signature() {
 		g.selfhost)
 	{
 		g.pending_fn_parameters = fastc_c_prototype_parameters(signature.parameter_types.ids.clone())
+		g.pending_fn_type = flat.source_type_id(fastc_callable_type_name(signature))
+		fastc_register_composite_type(g.pending_fn_type, mut g.composite_types)
 	}
 }
 
@@ -1666,7 +1760,7 @@ fn (mut g Parser) parse_multi_return_types() !([]u32, []bool) {
 // spelling equals the V spelling for each of these, so it doubles as the smart-
 // cast type in a `match` branch.
 const fastc_boxed_primitive_types = ['int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
-	'f32', 'f64', 'bool', 'rune', 'isize', 'usize', 'char', 'voidptr']
+	'f32', 'f64', 'bool', 'rune', 'isize', 'uint', 'usize', 'char', 'voidptr']
 
 // fastc_output_c_type maps a semantic FastC type string to the C spelling that
 // is physically written into a declaration or cast. Only the platform-width
@@ -1675,45 +1769,130 @@ const fastc_boxed_primitive_types = ['int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u1
 // `int` and `i64` keep distinct methods). Pointer suffixes are preserved.
 fn fastc_output_c_type(t string) string {
 	base := t.trim_right('*')
+	if base == 'uint' {
+		return 'usize' + t[base.len..]
+	}
 	if base == 'int' {
 		return fastc_platform_int_c_type + t[base.len..]
 	}
 	return t
 }
 
-fn fastc_primitive_c_type(raw_type string) ?string {
-	return match raw_type {
-		'bool' { 'bool' }
-		'char' { 'char' }
-		'f32' { 'f32' }
-		'f64' { 'f64' }
-		'float_literal' { 'f64' }
-		'i8' { 'i8' }
-		'i16' { 'i16' }
-		'i32' { 'i32' }
-		'i64' { 'i64' }
-		'int' { 'int' }
-		'int_literal' { 'i64' }
-		'isize' { 'isize' }
-		'rune' { 'rune' }
-		'string' { 'string' }
-		'u8' { 'u8' }
-		'u16' { 'u16' }
-		'u32' { 'u32' }
-		'u64' { 'u64' }
-		'uint' { 'unsigned int' }
-		'usize' { 'usize' }
-		'voidptr' { 'voidptr' }
-		'byteptr' { 'byteptr' }
-		'charptr' { 'charptr' }
-		'chan' { 'chan' }
-		'array' { 'array' }
-		'map' { 'map' }
-		'Option' { 'Option' }
-		'__v_result' { '__v_result' }
-		'any' { 'voidptr' }
-		else { none }
+// fastc_output_c_type_id maps semantic spellings to their physical C type identities.
+fn fastc_output_c_type_id(type_id u32) u32 {
+	syntax := flat.source_type_syntax(type_id)
+	base := syntax.c_pointer_raw_base()
+	if base == flat.source_type_uint {
+		return fastc_with_pointer_depth(flat.source_type_usize, syntax.c_pointer_depth())
 	}
+	if base == flat.source_type_int {
+		return fastc_with_pointer_depth(flat.source_type_id(fastc_platform_int_c_type), syntax.c_pointer_depth())
+	}
+	return type_id
+}
+
+const fastc_primitive_float_literal = flat.source_type_id('float_literal')
+const fastc_primitive_int_literal = flat.source_type_id('int_literal')
+const fastc_primitive_any = flat.source_type_id('any')
+
+// fastc_primitive_c_type_id maps the exact primitive spelling IDs accepted by the scanner.
+fn fastc_primitive_c_type_id(raw_type u32) ?u32 {
+	if raw_type in [flat.source_type_bool, flat.source_type_char, flat.source_type_f32,
+		flat.source_type_f64, flat.source_type_i8, flat.source_type_i16, flat.source_type_i32,
+		flat.source_type_i64, flat.source_type_int, flat.source_type_isize, flat.source_type_rune,
+		flat.source_type_string, flat.source_type_u8, flat.source_type_u16, flat.source_type_u32,
+		flat.source_type_u64, flat.source_type_usize, flat.source_type_voidptr,
+		flat.source_type_byteptr, flat.source_type_charptr, fastc_type_chan, fastc_type_array,
+		fastc_type_map, fastc_type_option, fastc_type_result] {
+		return raw_type
+	}
+	if raw_type == fastc_primitive_float_literal { return flat.source_type_f64 }
+	if raw_type == fastc_primitive_int_literal { return flat.source_type_i64 }
+	if raw_type == flat.source_type_uint { return flat.source_type_usize }
+	if raw_type == fastc_primitive_any { return flat.source_type_voidptr }
+	return none
+}
+
+// fastc_scalar_zero_literal_type returns the C type of `name{}` for a number, bool,
+// rune or pointer type, whose zero value is a plain `0`.
+fn fastc_scalar_zero_literal_type(name string) ?string {
+	if name in ['string', 'array', 'map', 'chan', 'Option', '__v_result'] {
+		return none
+	}
+	mapped := fastc_primitive_c_type(name) or { return none }
+	if mapped in ['string', 'array', 'map', 'chan', 'Option', '__v_result'] {
+		return none
+	}
+	return fastc_output_c_type(mapped)
+}
+
+// fastc_primitive_c_type accepts V primitive spellings, excluding removed aliases.
+// The emitter still uses its private C storage identities internally.
+// It is asked about most identifiers of every expression, so it compares the
+// spelling directly: interning each probed name contended on the shared type table.
+fn fastc_primitive_c_type(raw_type string) ?string {
+	match raw_type.len {
+		2 {
+			if raw_type == 'i8' { return 'i8' }
+			if raw_type == 'u8' { return 'u8' }
+		}
+		3 {
+			match raw_type[0] {
+				`f` {
+					if raw_type == 'f32' { return 'f32' }
+					if raw_type == 'f64' { return 'f64' }
+				}
+				`i` {
+					if raw_type == 'i16' { return 'i16' }
+					if raw_type == 'i32' { return 'i32' }
+					if raw_type == 'i64' { return 'i64' }
+					if raw_type == 'int' { return 'int' }
+				}
+				`u` {
+					if raw_type == 'u16' { return 'u16' }
+					if raw_type == 'u32' { return 'u32' }
+					if raw_type == 'u64' { return 'u64' }
+				}
+				`m` {
+					if raw_type == 'map' { return 'map' }
+				}
+				`a` {
+					if raw_type == 'any' { return 'voidptr' }
+				}
+				else {}
+			}
+		}
+		4 {
+			if raw_type == 'bool' { return 'bool' }
+			if raw_type == 'char' { return 'char' }
+			if raw_type == 'rune' { return 'rune' }
+			if raw_type == 'chan' { return 'chan' }
+			if raw_type == 'uint' { return 'usize' }
+		}
+		5 {
+			if raw_type == 'array' { return 'array' }
+		}
+		6 {
+			if raw_type == 'string' { return 'string' }
+			if raw_type == 'Option' { return 'Option' }
+		}
+		7 {
+			if raw_type == 'voidptr' { return 'voidptr' }
+			if raw_type == 'byteptr' { return 'byteptr' }
+			if raw_type == 'charptr' { return 'charptr' }
+		}
+		10 {
+			if raw_type == '__v_result' { return '__v_result' }
+		}
+		11 {
+			if raw_type == 'int_literal' { return 'i64' }
+		}
+		13 {
+			if raw_type == 'float_literal' { return 'f64' }
+		}
+		else {}
+	}
+	return none
 }
 
 fn fastc_expression_tokens_contain(tokens []FastcExpressionToken, wanted token.Token) bool {
@@ -1767,4 +1946,9 @@ fn fastc_all_true(values []bool) bool {
 		}
 	}
 	return true
+}
+
+fn fastc_removed_integer_type(name string) string {
+	replacement := if name == 'isize' { 'int' } else { 'uint' }
+	return 'type `${name}`; use `${replacement}` instead'
 }

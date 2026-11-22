@@ -11,12 +11,12 @@ Compression output format is selected by `CompressFormat` via
 
 `compress` keeps default zlib behavior, and `decompress` auto-detects all three.
 
-## Interop Validation
+## Testing
 
-Cross-validation with C/zlib is kept separate from `v test` and can be run manually:
+Run the module's roundtrip, stream, checksum and malformed-input tests from the repository root:
 
 ```bash
-./vnew run vlib/compress/deflate/interop/deflate_interop.v
+./v test vlib/compress/deflate/
 ```
 
 ## Example
@@ -40,6 +40,8 @@ Gzip decompression reads all concatenated members and validates each member sepa
 
 A callback returning zero aborts decompression immediately. The returned count covers delivered
 bytes; unread compressed data and container checksums are not validated after an abort.
+`max_safe_inflate_output_len()` returns the largest output limit that can be enforced before the
+internal DEFLATE history array reaches its platform growth limit.
 
 Inflation rejects dynamic blocks without an end-of-block code, invalid or incomplete Huffman
 codes, and code-length repeats beyond the declared alphabets. A literals-only block may omit

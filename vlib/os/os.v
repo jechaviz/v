@@ -108,8 +108,11 @@ pub fn cp_all(src string, dst string, overwrite bool) ! {
 			}
 		}
 		cp_all(sp, dp, overwrite) or {
-			rmdir(dp) or { return err }
-			return err
+			// A failed attempt to remove a nonempty destination must not hide the
+			// error that actually stopped the copy.
+			copy_error := err
+			rmdir(dp) or {}
+			return copy_error
 		}
 	}
 }
@@ -667,11 +670,27 @@ pub fn expand_tilde_to_home(path string) string {
 // write_file writes `text` data to a file with the given `path`.
 // If `path` already exists, it will be overwritten.
 pub fn write_file(path string, text string) ! {
-	mut f := create(path)!
-	defer {
-		f.close()
+	$if freestanding || syscalls {
+		// The synchronous write borrows the immutable string buffer.
+		fsys_write_file(path, unsafe { text.str.vbytes(text.len) })!
+		return
 	}
-	unsafe { f.write_full_buffer(text.str, usize(text.len))! }
+	$if !freestanding && !syscalls {
+		$if vlibc ? {
+			// The synchronous write borrows the immutable string buffer.
+			e := vlibc_write_file(path, unsafe { text.str.vbytes(text.len) })
+			if e != .enoerror {
+				return error_with_code('write_file failed: ${e}', int(e))
+			}
+			return
+		} $else {
+			mut f := create(path)!
+			defer {
+				f.close()
+			}
+			unsafe { f.write_full_buffer(text.str, uint(text.len))! }
+		}
+	}
 }
 
 pub struct ExecutableNotFoundError {
@@ -705,7 +724,13 @@ fn find_abs_path_of_executable_in_path_env(exe_name string, env_path string) !st
 	for suffix in executable_suffixes_for(exe_name) {
 		fexepath := exe_name + suffix
 		if is_abs_path(fexepath) {
-			return fexepath
+			// An absolute name is not searched for. A suffix is only added when it names
+			// a file (Windows `C:/tcc/tcc` is `C:/tcc/tcc.exe`, not a missing `tcc.com`);
+			// otherwise the name is returned as it was given.
+			if suffix == '' || is_file(fexepath) {
+				return fexepath
+			}
+			continue
 		}
 		if fexepath.contains(path_separator) {
 			if is_file(fexepath) && is_executable(fexepath) {
@@ -1027,7 +1052,7 @@ pub fn walk_dir(root string, cb WalkDirFn) ! {
 		// Filled through locals and handed over in a single struct literal, so
 		// that the public fields can stay read-only for callers.
 		mut typ := FileType.unknown
-		mut is_dir := false
+		mut is_directory := false
 		mut entry_err := ?IError(none)
 		if attr := lstat(cpath) {
 			typ = attr.get_filetype()
@@ -1038,7 +1063,7 @@ pub fn walk_dir(root string, cb WalkDirFn) ! {
 					typ = .symbolic_link
 				}
 			}
-			is_dir = typ == .directory
+			is_directory = typ == .directory
 		} else {
 			// The entry could not be read, so is_dir stays false and a directory
 			// is not descended into.
@@ -1047,7 +1072,7 @@ pub fn walk_dir(root string, cb WalkDirFn) ! {
 		entry := WalkDirEntry{
 			name:   file_name(cpath)
 			typ:    typ
-			is_dir: is_dir
+			is_dir: is_directory
 			err:    entry_err
 		}
 		// Whether to descend into cpath, which a .skip_dir reply can veto.

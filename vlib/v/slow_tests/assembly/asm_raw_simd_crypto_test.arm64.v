@@ -1,8 +1,13 @@
-// vtest build: !msvc
+// vtest build: !msvc && !tinyc
+// TCC rejects NEON registers as asm clobbers (`invalid clobber register 'v8'`).
 
 import encoding.binary
 import encoding.hex
 import os
+
+// Linux assemblers default to baseline ARMv8 without the optional PMULL extension.
+// Execution is still guarded by can_run_pmull_test below.
+#flag linux -march=armv8-a+crypto
 
 // raw_chacha20_block_neon keeps one ChaCha state row in each NEON register.
 fn raw_chacha20_block_neon(state &[16]u32) [16]u32 {
@@ -258,7 +263,7 @@ $if macos {
 	#include <sys/sysctl.h>
 }
 
-fn C.sysctlbyname(name &char, oldp voidptr, oldlenp &usize, newp voidptr, newlen usize) int
+fn C.sysctlbyname(name &char, oldp voidptr, oldlenp &uint, newp voidptr, newlen uint) int
 
 fn C.IsProcessorFeaturePresent(feature u32) int
 
@@ -271,7 +276,7 @@ fn can_run_pmull_test() bool {
 		return cpuinfo.contains('pmull')
 	} $else $if macos {
 		mut value := u32(0)
-		mut size := usize(sizeof(value))
+		mut size := uint(sizeof(value))
 		if C.sysctlbyname(c'hw.optional.arm.FEAT_PMULL', &value, &size, unsafe { nil }, 0) != 0 {
 			return false
 		}

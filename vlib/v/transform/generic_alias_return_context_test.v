@@ -6,21 +6,26 @@ import v.types
 fn test_imported_generic_alias_return_keeps_the_caller_type_argument() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('aliases.Values', flat.source_type_id('[]T'))
-	tc.type_alias_generic_params['aliases.Values'] = ['T']
+	tc.type_aliases.set_id(flat.source_type_id('aliases.Values'), flat.source_type_id('[]T'))
+	tc.type_alias_generic_params[flat.source_type_id('aliases.Values')] = types.generic_param_ids(['T'])
 	mut t := new_transformer(mut a, &tc, map[string]bool{})
 	t.cur_module = 'main'
-	t.structs['Item'] = StructInfo{ name: flat.source_type_id('Item'), module: 'main' }
-	t.structs['aliases.Item'] = StructInfo{ name: flat.source_type_id('Item'), module: 'aliases' }
+	t.structs[flat.source_type_id('Item')] = StructInfo{ name: flat.source_type_id('Item'), module: 'main' }
+	t.structs[flat.source_type_id('aliases.Item')] = StructInfo{ name: flat.source_type_id('Item'), module: 'aliases' }
 	for ret in ['aliases.Values[T]', 'Values[T]'] {
 		for arg in ['Item', '[]Item'] {
-			node := flat.Node{ kind: .call, value: arg }
+			mut node := flat.Node{ kind: .call }
+			node.set_call_type_args([flat.source_type_id(arg)])
 			expected := if arg == 'Item' { '[]main.Item' } else { '[][]main.Item' }
 			assert flat.source_type_name(t.call_return_type_name_in_module(flat.source_type_id(ret), node, 'aliases')) == expected
 		}
 	}
-	assert flat.source_type_name(t.call_return_type_name_in_module(flat.source_type_id('aliases.Values[T]'), flat.Node{ kind: .call, value: 'int' }, 'aliases')) == '[]int'
-	assert flat.source_type_name(t.call_return_type_name_in_module(flat.source_type_id('aliases.Values[T]'), flat.Node{ kind: .call, value: 'aliases.Item' }, 'aliases')) == '[]aliases.Item'
+	mut int_call := flat.Node{ kind: .call }
+	int_call.set_call_type_args([flat.source_type_int])
+	assert flat.source_type_name(t.call_return_type_name_in_module(flat.source_type_id('aliases.Values[T]'), int_call, 'aliases')) == '[]int'
+	mut item_call := flat.Node{ kind: .call }
+	item_call.set_call_type_args([flat.source_type_id('aliases.Item')])
+	assert flat.source_type_name(t.call_return_type_name_in_module(flat.source_type_id('aliases.Values[T]'), item_call, 'aliases')) == '[]aliases.Item'
 	callee := t.a.add_val(.ident, 'aliases.values')
 	type_arg := t.a.add_val(.ident, 'Item')
 	index_start := t.a.children.len
@@ -49,11 +54,11 @@ fn test_imported_generic_alias_return_keeps_the_caller_type_argument() {
 fn test_specialized_callback_alias_keeps_its_nominal_signature() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('aliases.Mapper', flat.source_type_id('fn (T) int'))
-	tc.type_alias_generic_params['aliases.Mapper'] = ['T']
+	tc.type_aliases.set_id(flat.source_type_id('aliases.Mapper'), flat.source_type_id('fn (T) int'))
+	tc.type_alias_generic_params[flat.source_type_id('aliases.Mapper')] = types.generic_param_ids(['T'])
 	mut t := new_transformer(mut a, &tc, map[string]bool{})
-	t.structs['Item'] = StructInfo{ name: flat.source_type_id('Item'), module: 'main' }
-	t.structs['aliases.Item'] = StructInfo{ name: flat.source_type_id('Item'), module: 'aliases' }
+	t.structs[flat.source_type_id('Item')] = StructInfo{ name: flat.source_type_id('Item'), module: 'main' }
+	t.structs[flat.source_type_id('aliases.Item')] = StructInfo{ name: flat.source_type_id('Item'), module: 'aliases' }
 	decl := GenericFnDecl{ module: 'aliases' }
 	for prefix in ['', '&', '[]', '?'] {
 		for arg in ['Item', 'main.Item'] {
@@ -65,17 +70,17 @@ fn test_specialized_callback_alias_keeps_its_nominal_signature() {
 fn test_module_local_generic_types_take_precedence_over_main_aliases() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('Box', flat.source_type_id('[]T'))
-	tc.type_alias_generic_params['Box'] = ['T']
-	tc.type_aliases.set_id('Choice', flat.source_type_id('[]T'))
-	tc.type_alias_generic_params['Choice'] = ['T']
-	tc.type_aliases.set_id('Reader', flat.source_type_id('[]T'))
-	tc.type_alias_generic_params['Reader'] = ['T']
-	tc.interface_names['dep.Reader'] = true
+	tc.type_aliases.set_id(flat.source_type_id('Box'), flat.source_type_id('[]T'))
+	tc.type_alias_generic_params[flat.source_type_id('Box')] = types.generic_param_ids(['T'])
+	tc.type_aliases.set_id(flat.source_type_id('Choice'), flat.source_type_id('[]T'))
+	tc.type_alias_generic_params[flat.source_type_id('Choice')] = types.generic_param_ids(['T'])
+	tc.type_aliases.set_id(flat.source_type_id('Reader'), flat.source_type_id('[]T'))
+	tc.type_alias_generic_params[flat.source_type_id('Reader')] = types.generic_param_ids(['T'])
+	tc.interface_names[flat.source_type_id('dep.Reader')] = true
 	mut t := new_transformer(mut a, &tc, map[string]bool{})
 	t.cur_module = 'main'
-	t.structs['dep.Box'] = StructInfo{ name: flat.source_type_id('Box'), module: 'dep' }
-	t.sum_types.set('dep.Choice', ['int', 'string'])
+	t.structs[flat.source_type_id('dep.Box')] = StructInfo{ name: flat.source_type_id('Box'), module: 'dep' }
+	t.sum_types.set(flat.source_type_id('dep.Choice'), ['int', 'string'])
 	for prefix in ['', '&', '[]', '?'] {
 		assert flat.source_type_name(t.normalize_type_in_module(flat.source_type_id('${prefix}Box[int]'), 'dep')) == '${prefix}dep.Box[int]'
 		assert flat.source_type_name(t.normalize_type_in_module(flat.source_type_id('${prefix}Choice[int]'), 'dep')) == '${prefix}dep.Choice[int]'
@@ -114,13 +119,13 @@ fn test_multiple_generic_call_arguments_use_the_concrete_checker_result() {
 	tc.check_range_lo = -1
 	tc.check_range_hi = -1
 	tc.fn_type_modules['dep.first'] = 'dep'
-	tc.fn_generic_params['dep.first'] = ['T', 'U']
+	tc.fn_generic_params['dep.first'] = types.generic_param_ids(['T', 'U'])
 	tc.fn_ret_type_texts.set_id('dep.first', flat.source_type_id('T'))
-	tc.structs['main.Item'] = []types.StructField{}
+	tc.structs[flat.source_type_id('main.Item')] = []types.StructField{}
 	mut t := new_transformer(mut a, &tc, map[string]bool{})
 	t.cur_module = 'main'
-	t.structs['Item'] = StructInfo{ name: flat.source_type_id('Item'), module: 'main' }
-	t.structs['dep.Item'] = StructInfo{ name: flat.source_type_id('Item'), module: 'dep' }
+	t.structs[flat.source_type_id('Item')] = StructInfo{ name: flat.source_type_id('Item'), module: 'main' }
+	t.structs[flat.source_type_id('dep.Item')] = StructInfo{ name: flat.source_type_id('Item'), module: 'dep' }
 	for payload in ['', 'Item, string'] {
 		mut node := a.nodes[int(call)]
 		node.value = payload

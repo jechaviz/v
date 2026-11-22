@@ -23,6 +23,12 @@ fn test_missing_bundled_gc_library_checks_only_link_inputs() {
 	assert v3_missing_bundled_gc_library(['-lgc'], root) == none
 	assert v3_missing_c_library_name("ld: library 'gc' not found") or { '' } == 'gc'
 	assert v3_missing_c_library_name('ld: library not found for -lgc') or { '' } == 'gc'
+	assert v3_missing_c_library_name('/usr/bin/ld: cannot find -lobjc: No such file or directory') or {
+		''
+	} == 'objc'
+	assert v3_missing_c_library_name('/usr/bin/ld: cannot find -l:libfoo.a: No such file or directory') or {
+		''
+	} == ':libfoo.a'
 	message := v3_missing_gc_library_message('missing libgc.a')
 	assert message.contains('Boehm GC library `missing libgc.a` was not found.')
 	assert message.contains('-d use_bundled_libgc')
@@ -69,8 +75,26 @@ fn test_v3_gc_is_disabled_for_cross_compilation() {
 		assert v3_gc_is_disabled(false, false, cross_os, host.arch, 'c', mode)
 		assert v3_gc_is_disabled(false, false, host.os, cross_arch, 'c', mode)
 		assert v3_gc_is_disabled(false, false, 'cross', host.arch, 'c', mode)
-		// The native backend never has a collector, on any host and target.
-		assert v3_gc_is_disabled(false, false, host.os, host.arch, 'arm64', mode)
+		// The x64 backend (also called amd64) never has a collector, on any
+		// host and target.
+		assert v3_gc_is_disabled(false, false, host.os, host.arch, 'x64', mode)
+		assert v3_gc_is_disabled(false, false, host.os, host.arch, 'amd64', mode)
+	}
+}
+
+fn test_v3_gc_is_disabled_for_arm64_unless_boehm_on_macos() {
+	host := pref.host_target()
+	// The default stays the libc allocator; Boehm has to be asked for.
+	assert v3_gc_is_disabled(false, false, 'macos', host.arch, 'arm64', '')
+	assert v3_gc_is_disabled(false, false, 'macos', host.arch, 'arm64', 'none')
+	assert v3_gc_is_disabled(false, false, 'macos', host.arch, 'arm64', 'vgc')
+	// Boehm is linked with the system linker, which arm64 uses on macOS only.
+	for mode in ['boehm', 'boehm_incr', 'boehm_full_opt'] {
+		if host.os == 'macos' {
+			assert !v3_gc_is_disabled(false, false, 'macos', host.arch, 'arm64', mode)
+		}
+		assert v3_gc_is_disabled(false, false, 'linux', host.arch, 'arm64', mode)
+		assert v3_gc_is_disabled(true, false, 'macos', host.arch, 'arm64', mode)
 	}
 }
 
@@ -85,6 +109,7 @@ fn test_vgc_is_kept_for_cross_compilation() {
 	assert v3_gc_is_disabled(true, false, host.os, host.arch, 'c', 'vgc')
 	assert v3_gc_is_disabled(false, true, host.os, host.arch, 'c', 'vgc')
 	assert v3_gc_is_disabled(false, false, host.os, host.arch, 'arm64', 'vgc')
+	assert v3_gc_is_disabled(false, false, host.os, host.arch, 'amd64', 'vgc')
 }
 
 fn test_v3_gc_mode_keeps_dynamic_boehm_define() {

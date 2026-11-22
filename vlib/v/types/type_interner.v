@@ -13,6 +13,9 @@ struct CanonicalTypeEntry {
 	typ &Type
 }
 
+// Keep disposable checker and transformer identity tables inexpensive to initialize.
+const canonical_identity_cache_slots = 4096
+
 @[heap]
 struct TypeInterner {
 mut:
@@ -22,15 +25,21 @@ mut:
 	buckets    map[u64]TypeId
 	entries    []&CanonicalTypeEntry
 	recent     [4096]voidptr
-	identities [4096]voidptr
+	identities [canonical_identity_cache_slots]voidptr
 	primitives [8192]voidptr
 }
 
 fn new_type_interner() &TypeInterner {
-	return &TypeInterner{
-		lock:    sync.new_rwmutex()
-		buckets: map[u64]TypeId{}
-	}
+	// Initialize the fixed pointer tables in place rather than copying a large
+	// temporary for each disposable checker and transformer fork.
+	mut interner := unsafe { &TypeInterner(malloc(int(sizeof(TypeInterner)))) }
+	unsafe { vmemset(interner, 0, int(sizeof(TypeInterner))) }
+	interner.lock = sync.new_rwmutex()
+	interner.types = []&Type{}
+	interner.names = []u32{}
+	interner.buckets = map[u64]TypeId{}
+	interner.entries = []&CanonicalTypeEntry{}
+	return interner
 }
 
 fn (mut i TypeInterner) intern_locked(t &Type, hash u64) (TypeId, &Type) {
@@ -217,6 +226,29 @@ fn (i &TypeInterner) probe_frozen_miss(t &Type) ?&Type {
 		candidate := entry.typ
 		if semantic_types_equal(candidate, t) {
 			i.remember_canonical_type(t, entry)
+			return candidate
+		}
+		key = type_hash_tag(key, 0x5bd1e995)
+	}
+	return none
+}
+
+// probe_frozen_quiet is probe_frozen for many readers that probe side by side
+// for a long time: it does not publish what it finds in the recent slots, which
+// such readers would keep taking from each other, cache line by cache line.
+fn (i &TypeInterner) probe_frozen_quiet(t &Type) ?&Type {
+	entry := i.canonical_identity(t)
+	if !isnil(entry) {
+		return entry.typ
+	}
+	mut key := semantic_type_hash(t)
+	for {
+		id := i.buckets[key] or { return none }
+		if int(id) < 0 || int(id) >= i.types.len {
+			return none
+		}
+		candidate := i.entries[int(id)].typ
+		if semantic_types_equal(candidate, t) {
 			return candidate
 		}
 		key = type_hash_tag(key, 0x5bd1e995)
@@ -478,7 +510,7 @@ fn semantic_types_equal_nested(a &Type, b &Type) bool {
 			if voidptr(a.UnknownDataRef) == voidptr(b.UnknownDataRef) {
 				return true
 			}
-			return a.reason == b.reason
+			return a.reason == b.reason && a.placeholder == b.placeholder && a.generic == b.generic
 		}
 		Primitive {
 			if b !is Primitive {
@@ -638,8 +670,13 @@ pub fn (tc &TypeChecker) fn_type(params []Type, result &Type, mutability []bool)
 
 // variadic_fn_type creates a canonical signature while preserving its variadic tail.
 pub fn (tc &TypeChecker) variadic_fn_type(params []Type, result &Type, mutability []bool, is_variadic bool) FnType {
-	mut signature := []FnParam{cap: params.len}
-	for i in 0 .. params.len {
+	return tc.variadic_fn_type_from(params, result, mutability, is_variadic, 0)
+}
+
+@[inline]
+fn (tc &TypeChecker) variadic_fn_type_from(params []Type, result &Type, mutability []bool, is_variadic bool, start int) FnType {
+	mut signature := []FnParam{cap: params.len - start}
+	for i in start .. params.len {
 		_, typ := tc.intern_type(params[i])
 		signature << FnParam{
 			typ:    typ

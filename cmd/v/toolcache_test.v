@@ -12,10 +12,44 @@ import v.util
 // `v timeout <seconds> <command>` both succeeds and terminates on its own.
 const probe_tool = 'vtimeout'
 const toolcache_prune_probe_env = 'VTEST_TOOLCACHE_PRUNE_PROBE'
+const toolcache_sidecar_probe_env = 'VTEST_TOOLCACHE_SIDECAR_PROBE'
+const toolcache_updater_probe_env = 'VTEST_TOOLCACHE_UPDATER_PROBE'
+const vup_defer_cache_wipe_env = 'VUP_DEFER_CACHE_WIPE'
+const vup_deferred_wipe_exit_code = 80
 
 // Reuse the test executable for a bounded pruning probe. Reading a planted FIFO used to
 // block indefinitely while holding the tool's lock, so run that work in a child process.
 fn testsuite_begin() {
+	if mode := os.getenv_opt(toolcache_updater_probe_env) {
+		if mode == 'ordinary' {
+			assert os.getenv(vup_defer_cache_wipe_env) == ''
+			exit(vup_deferred_wipe_exit_code)
+		}
+		assert os.getenv(vup_defer_cache_wipe_env) == '1'
+		assert os.is_file(os.executable())
+		match mode {
+			'help' { exit(0) }
+			'failure' { exit(7) }
+			else { exit(vup_deferred_wipe_exit_code) }
+		}
+	}
+	if mode := os.getenv_opt(toolcache_sidecar_probe_env) {
+		// Act as a compiler that produces an executable and optionally a sidecar.
+		mut output := ''
+		mut dumped := ''
+		for i, arg in os.args {
+			if arg == '-o' { output = os.args[i + 1] }
+			if arg == '-dump-files' { dumped = os.args[i + 1] }
+		}
+		os.cp(os.executable(), output)!
+		os.chmod(output, 0o755)!
+		if mode == 'sidecar' {
+			os.write_file('${output}.manifest', 'application manifest')!
+		}
+		os.write_file(dumped, os.args.last() + '\n')!
+		os.write_file(os.args.last() + '.stage', os.dir(output))!
+		exit(0)
+	}
 	if directory := os.getenv_opt(toolcache_prune_probe_env) {
 		prune_stale_tool_binaries(ToolCacheEntry{
 			name: 'vdemo'
@@ -23,6 +57,55 @@ fn testsuite_begin() {
 		})
 		exit(0)
 	}
+}
+
+fn test_cached_tool_publishes_and_tracks_its_application_manifest() ! {
+	directory := toolcache_test_dir('application_manifest')
+	defer { os.rmdir_all(directory) or {} }
+	previous := os.getenv_opt(toolcache_sidecar_probe_env)
+	defer {
+		if value := previous {
+			os.setenv(toolcache_sidecar_probe_env, value, true)
+		} else {
+			os.unsetenv(toolcache_sidecar_probe_env)
+		}
+	}
+	source := os.join_path(directory, 'vdemo.v')
+	os.write_file(source, 'module main\n')!
+	// Source timestamps must be older than the recorded build start.
+	modified := time.now().unix() - 2
+	os.utime(source, modified, modified)!
+	cache := os.join_path(directory, 'vdemo-' + 'a'.repeat(64))
+	entry := ToolCacheEntry{
+		name:                 'vdemo'
+		source:               source
+		vroot:                directory
+		dir:                  cache
+		binary:               os.join_path(cache, 'vdemo' + tool_exe_suffix())
+		manifest:             os.join_path(cache, 'inputs')
+		unbuildable:          os.join_path(cache, 'unbuildable')
+		unbuildable_manifest: os.join_path(cache, 'unbuildable.inputs')
+	}
+	os.setenv(toolcache_sidecar_probe_env, 'sidecar', true)
+	build_tool_binary(os.executable(), entry)!
+	sidecar := '${entry.binary}.manifest'
+	assert os.read_file(sidecar)! == 'application manifest'
+	assert !os.exists(os.read_file(source + '.stage')!)
+	assert tool_cache_is_fresh(entry), tool_cache_stale_reason(entry)
+	os.write_file(sidecar, 'application manifesT')!
+	assert !tool_cache_is_fresh(entry)
+	build_tool_binary(os.executable(), entry)!
+	assert os.read_file(sidecar)! == 'application manifest'
+	os.rm(sidecar)!
+	assert !tool_cache_is_fresh(entry)
+	// Rebuilding without a sidecar removes the old one and records its absence.
+	os.write_file(sidecar, 'stale manifest')!
+	os.setenv(toolcache_sidecar_probe_env, 'none', true)
+	build_tool_binary(os.executable(), entry)!
+	assert !os.exists(sidecar)
+	assert tool_cache_is_fresh(entry), tool_cache_stale_reason(entry)
+	os.write_file(sidecar, 'unexpected manifest')!
+	assert !tool_cache_is_fresh(entry)
 }
 
 fn toolcache_prune_probe(directory string) os.Result {
@@ -66,12 +149,44 @@ fn prune_stale_tool_binaries(entry ToolCacheEntry) {
 }
 
 fn toolcache_test_dir(name string) string {
-	directory := os.join_path(os.vtmp_dir(), 'v_toolcache_test', '${name}_${os.getpid()}')
+	mut directory := os.join_path(os.vtmp_dir(), 'v_toolcache_test', '${name}_${os.getpid()}')
+	$if windows {
+		// The MSVC probe is not longPathAware. Leave room for a complete cache
+		// key, staging directory, executable name, and application manifest.
+		directory = os.join_path(os.vtmp_dir(), 'vtc_${os.getpid()}_${name}')
+	}
 	os.rmdir_all(directory) or {}
 	os.mkdir_all(directory) or { panic(err) }
 	// Make the test folder private (0700). The cache refuses folders that the group can
 	// write to, and a umask like 002 would create them that way.
 	os.chmod(directory, 0o700) or { panic(err) }
+	return directory
+}
+
+// private_toolcache_test_dir prepares a root that the real launcher can select. Windows
+// chmod does not change ACLs, and an elevated process can create an Administrators-owned
+// directory even when its token user is the account that will run the cached tool.
+fn private_toolcache_test_dir(name string) string {
+	directory := toolcache_test_dir(name)
+	$if windows {
+		system32 := os.join_path(os.getenv('SystemRoot'), 'System32')
+		identity := os.exec([os.join_path(system32, 'whoami.exe'), '/user', '/fo', 'csv', '/nh'])
+		assert identity.exit_code == 0, identity.output
+		sid := identity.output.trim_space().all_after_last(',').trim('"')
+		assert sid.starts_with('S-1-') && sid[4..].bytes().all(it.is_digit() || it == `-`), identity.output
+		icacls := os.join_path(system32, 'icacls.exe')
+		for arguments in [
+			['/setowner', '*${sid}'],
+			['/grant:r', '*${sid}:(OI)(CI)F'],
+			['/inheritancelevel:r'],
+		] {
+			mut command := [icacls, directory]
+			command << arguments
+			result := os.exec(command)
+			assert result.exit_code == 0, result.output
+		}
+	}
+	assert tool_cache_root_can_stage(directory), tool_cache_root_problem(directory)
 	return directory
 }
 
@@ -93,7 +208,7 @@ fn test_a_second_invocation_of_a_tool_reuses_the_compiled_binary() {
 		eprintln('> skipping, no V executable at `${vexe}`')
 		return
 	}
-	cache := toolcache_test_dir('reuse')
+	cache := private_toolcache_test_dir('reuse')
 	defer {
 		os.rmdir_all(cache) or {}
 	}
@@ -160,13 +275,12 @@ fn test_the_cache_key_covers_the_tool_sources_the_compiler_and_the_flags() {
 
 	// Touching the tool's own source must never let the previous binary be reused.
 	os.write_file(source, 'module main\n\nfn main() {}\n')!
-	assert tool_cache_key(vexe, 'vdemo', [source], ['-cc', 'clang']) != baseline, 'the tool source must be part of the key'
+	changed_source := tool_cache_key(vexe, 'vdemo', [source], ['-cc', 'clang'])
+	assert changed_source != baseline, 'the tool source must be part of the key'
 
 	// Neither may a rebuilt V executable, which is what makes `v self` pick up new tools.
-	os.write_file(source, 'module main\n')!
-	assert tool_cache_key(vexe, 'vdemo', [source], ['-cc', 'clang']) == baseline
 	os.write_file(vexe, 'a different pretend V executable')!
-	assert tool_cache_key(vexe, 'vdemo', [source], ['-cc', 'clang']) != baseline, 'the V executable must be part of the key'
+	assert tool_cache_key(vexe, 'vdemo', [source], ['-cc', 'clang']) != changed_source, 'the V executable must be part of the key'
 }
 
 fn test_the_cache_key_covers_vflags() {
@@ -189,6 +303,11 @@ fn test_the_cache_key_covers_vflags() {
 	assert tool_cache_key(vexe, 'vdemo', [source], []) != baseline, 'VFLAGS must be part of the key'
 }
 
+// toolcache_fixture_build_start places a synthetic build after its newly written inputs.
+fn toolcache_fixture_build_start() i64 {
+	return time.now().unix() + 1
+}
+
 // fresh_cache_fixture builds a cache entry whose recorded inputs are all still valid.
 fn fresh_cache_fixture(name string) (ToolCacheEntry, string) {
 	directory := toolcache_test_dir(name)
@@ -201,16 +320,13 @@ fn fresh_cache_fixture(name string) (ToolCacheEntry, string) {
 	os.mkdir_all(module_dir) or { panic(err) }
 	dependency := os.join_path(module_dir, 'demomod.v')
 	os.write_file(dependency, 'module demomod\n') or { panic(err) }
-	// The build has to look strictly newer than the sources it consumed, exactly like a
-	// real build does. `os.stat` only reports whole seconds, so wait for the next one.
-	time.sleep(1100 * time.millisecond)
 	entry := ToolCacheEntry{
 		name:        'vdemo'
 		binary:      binary
 		manifest:    binary + '.inputs'
 		unbuildable: binary + '.unbuildable'
 	}
-	manifest := encode_tool_cache_manifest([dependency], time.now().unix())
+	manifest := encode_tool_cache_manifest([dependency], toolcache_fixture_build_start())
 	os.write_file(entry.manifest, manifest) or { panic(err) }
 	assert tool_cache_is_fresh(entry), 'the fixture itself must start out fresh'
 	return entry, dependency
@@ -256,8 +372,7 @@ fn test_project_boundary_markers_invalidate_the_cache() {
 			os.mkdir(marker)!
 		}
 		assert !tool_cache_is_fresh(entry), 'adding ${marker_name} must force a rebuild'
-		time.sleep(1100 * time.millisecond)
-		os.write_file(entry.manifest, encode_tool_cache_manifest([dependency], time.now().unix()))!
+		os.write_file(entry.manifest, encode_tool_cache_manifest([dependency], toolcache_fixture_build_start()))!
 		assert tool_cache_is_fresh(entry)
 		if marker_name == '.v.mod.stop' {
 			os.write_file(marker, 'marker contents changed')!
@@ -309,7 +424,8 @@ fn test_a_dependency_touched_during_the_build_invalidates_the_cache() {
 		binary:   binary
 		manifest: binary + '.inputs'
 	}
-	os.write_file(entry.manifest, encode_tool_cache_manifest([dependency], time.now().unix()))!
+	started := os.stat(dependency)!.mtime
+	os.write_file(entry.manifest, encode_tool_cache_manifest([dependency], started))!
 	assert !tool_cache_is_fresh(entry)
 }
 
@@ -377,9 +493,7 @@ fn test_a_recorded_build_failure_is_retried_once_its_inputs_change() {
 	dumped := os.join_path(directory, 'sources')
 	os.write_file(dumped, dependency + '\n')!
 	entry := unbuildable_fixture(directory, 'a')
-	// The recorded build has to look strictly newer than the sources it read.
-	time.sleep(1100 * time.millisecond)
-	record_unbuildable_tool(entry, dumped, time.now().unix(), 'the compiler said no')
+	record_unbuildable_tool(entry, dumped, toolcache_fixture_build_start(), 'the compiler said no')
 
 	recorded := unbuildable_tool_failure(entry) or { '' }
 	assert recorded == 'the compiler said no', 'a just recorded failure must be reused'
@@ -544,9 +658,9 @@ fn test_pruning_preserves_other_fresh_keys_and_failures_until_their_inputs_chang
 			os.write_file(entry.unbuildable, 'error: rejected source')!
 		}
 	}
-	time.sleep(1100 * time.millisecond)
+	started := toolcache_fixture_build_start()
 	for index, entry in entries {
-		manifest := encode_tool_cache_manifest([dependencies[index]], time.now().unix())
+		manifest := encode_tool_cache_manifest([dependencies[index]], started)
 		os.write_file(if index < 2 { entry.manifest } else { entry.unbuildable_manifest }, manifest)!
 	}
 
@@ -925,8 +1039,7 @@ fn test_an_embedded_asset_is_recorded_and_invalidates_the_cache() {
 		binary:   binary
 		manifest: binary + '.inputs'
 	}
-	time.sleep(1100 * time.millisecond)
-	os.write_file(entry.manifest, encode_tool_cache_manifest(recorded, time.now().unix()))!
+	os.write_file(entry.manifest, encode_tool_cache_manifest(recorded, toolcache_fixture_build_start()))!
 	assert tool_cache_is_fresh(entry), 'the freshly built tool must not start out stale'
 
 	os.write_file(asset, 'second revision, a different length')!
@@ -1003,11 +1116,13 @@ fn test_a_native_input_is_recorded_and_invalidates_the_cache() {
 		binary:   binary
 		manifest: binary + '.inputs'
 	}
-	time.sleep(1100 * time.millisecond)
-	os.write_file(entry.manifest, encode_tool_cache_manifest(recorded, time.now().unix()))!
+	started := toolcache_fixture_build_start()
+	os.write_file(entry.manifest, encode_tool_cache_manifest(recorded, started))!
 	assert tool_cache_is_fresh(entry), 'the freshly built tool must not start out stale'
 
 	os.write_file(native_source, '#include "helper.h"\nint native_double(int x) { return x * 3; }\n')!
+	// The edit keeps the file size, so give it a different modification second.
+	os.utime(native_source, started, started)!
 	assert !tool_cache_is_fresh(entry), 'editing a compiled C source must force a rebuild'
 }
 
@@ -1182,7 +1297,7 @@ fn test_a_cached_tool_keeps_its_own_executable_name() {
 		eprintln('> skipping, no V executable at `${vexe}`')
 		return
 	}
-	cache := toolcache_test_dir('exe_name')
+	cache := private_toolcache_test_dir('exe_name')
 	defer {
 		os.rmdir_all(cache) or {}
 	}
@@ -1245,8 +1360,7 @@ fn test_a_restored_nested_module_invalidates_a_recorded_failure() {
 	os.write_file(dumped, '')!
 	details := 'x.v:2:1: builder error: cannot import module "db.sqlite" (not found)'
 
-	time.sleep(1100 * time.millisecond)
-	record_unbuildable_tool(entry, dumped, time.now().unix(), details)
+	record_unbuildable_tool(entry, dumped, toolcache_fixture_build_start(), details)
 	recorded := os.read_file(entry.unbuildable_manifest)!
 	assert recorded.contains(os.join_path(directory, 'vlib', 'db', 'sqlite')), 'the missing module path must be stamped, got:\n${recorded}'
 	assert unresolved_import_modules(details) == ['db.sqlite']
@@ -1305,8 +1419,7 @@ fn test_a_restored_vmodules_module_invalidates_a_recorded_failure() {
 	os.write_file(dumped, '')!
 	details := 'x.v:2:1: builder error: cannot import module "acme.widget" (not found)'
 
-	time.sleep(1100 * time.millisecond)
-	record_unbuildable_tool(entry, dumped, time.now().unix(), details)
+	record_unbuildable_tool(entry, dumped, toolcache_fixture_build_start(), details)
 	recorded := os.read_file(entry.unbuildable_manifest)!
 	assert recorded.contains(os.join_path(vmodules, 'acme', 'widget')), 'the vmodules path must be stamped, got:\n${recorded}'
 	assert unbuildable_tool_failure(entry) != none, 'the failure must stand while the module is missing'
@@ -1378,8 +1491,7 @@ fn test_adding_a_source_under_a_vmod_subdir_invalidates_a_recorded_failure() {
 	dumped := os.join_path(directory, 'sources.txt')
 	os.write_file(dumped, '')!
 	details := 'x.v:2:1: builder error: cannot import module "acme.widget" (not found)'
-	time.sleep(1100 * time.millisecond)
-	record_unbuildable_tool(entry, dumped, time.now().unix(), details)
+	record_unbuildable_tool(entry, dumped, toolcache_fixture_build_start(), details)
 	recorded := os.read_file(entry.unbuildable_manifest)!
 	real_module_manifest := os.real_path(module_manifest)
 	real_nested_dir := os.real_path(nested_dir)
@@ -1531,8 +1643,7 @@ fn test_restoring_an_existing_alias_target_invalidates_a_recorded_failure() {
 	dumped := os.join_path(directory, 'sources.txt')
 	os.write_file(dumped, '')!
 	details := 'x.v:2:1: builder error: cannot import module "foo.bar" (not found)'
-	time.sleep(1100 * time.millisecond)
-	record_unbuildable_tool(entry, dumped, time.now().unix(), details)
+	record_unbuildable_tool(entry, dumped, toolcache_fixture_build_start(), details)
 	mut alias_manifests := map[string]bool{}
 	assert module_alias_targets(os.real_path(search_root), 'foo.bar', mut alias_manifests) == [
 		target,
@@ -1583,8 +1694,7 @@ fn test_changing_an_ancestor_module_manifest_invalidates_a_recorded_failure() {
 	dumped := os.join_path(directory, 'sources.txt')
 	os.write_file(dumped, '')!
 	details := '${source}:3:1: builder error: cannot import module "foo.bar" (not found)'
-	time.sleep(1100 * time.millisecond)
-	record_unbuildable_tool(entry, dumped, time.now().unix(), details)
+	record_unbuildable_tool(entry, dumped, toolcache_fixture_build_start(), details)
 	recorded := os.read_file(entry.unbuildable_manifest)!
 	assert vmod_manifest_inputs(module_dir) == [
 		os.join_path(os.real_path(module_dir), 'v.mod'),
@@ -1645,8 +1755,13 @@ fn test_a_missing_embedded_asset_is_recorded_and_invalidates_the_cache() {
 
 	dumped := os.join_path(directory, 'sources.txt')
 	binary := os.join_path(directory, 'vdemo' + tool_exe_suffix())
-	build :=
-		os.exec([vexe, '-prod', '-dump-files', '${dumped}', '-o', binary, source])
+	mut build_args := [vexe, '-prod']
+	$if tinyc {
+		// Keep production embedding coverage when the test runner uses TinyCC.
+		cc := $if windows { 'gcc' } $else { 'cc' }
+		build_args << ['-cc', cc]
+	}
+	build := os.exec([...build_args, '-dump-files', dumped, '-o', binary, source])
 	assert build.exit_code == 0, build.output
 
 	recorded := (os.read_file(dumped) or { '' }).split_into_lines().filter(it != '')
@@ -1657,8 +1772,7 @@ fn test_a_missing_embedded_asset_is_recorded_and_invalidates_the_cache() {
 		binary:   binary
 		manifest: binary + '.inputs'
 	}
-	time.sleep(1100 * time.millisecond)
-	os.write_file(entry.manifest, encode_tool_cache_manifest(recorded, time.now().unix()))!
+	os.write_file(entry.manifest, encode_tool_cache_manifest(recorded, toolcache_fixture_build_start()))!
 	// An input that was absent when recorded and still is must read as unchanged. `os.stat`
 	// cannot date it, so a freshness check that trusted `last_modified` here would call it
 	// changed on every lookup and rebuild the tool forever.
@@ -1925,10 +2039,12 @@ fn test_tool_cache_unavailable_error_lists_rejected_candidates_and_workaround() 
 	assert formatted.contains('no usable tool cache folder was found:')
 	assert formatted.contains('is writable by group/others without the sticky bit')
 	assert formatted.contains('is owned by user id 65534, not by the current user or root')
-	assert formatted.contains('export VTOOLS_CACHE_DIR="\$HOME/.vtools"')
 	$if windows {
+		assert formatted.contains('The tool cache folder has to belong to you, and no other account may be allowed to change it.')
+		assert formatted.contains('Fix its permissions, or set VTOOLS_CACHE_DIR to a folder that only you can change.')
 		return
 	}
+	assert formatted.contains('export VTOOLS_CACHE_DIR="\$HOME/.vtools"')
 	directory := trusted_toolcache_test_dir('unavailable_diagnostics') or {
 		eprintln('> skipping, the system temporary folder is not private enough')
 		return
@@ -2092,7 +2208,7 @@ fn test_wipe_cache_options_and_selective_cleanup() {
 
 		// 1. `--dry-run --verbose` reports targets and candidates without deleting anything.
 		dry_opts := parse_wipe_cache_options([], ['--dry-run', '--verbose'])!
-		dry_output := wipe_caches(dry_opts).join('\n')
+		dry_output := wipe_caches(dry_opts)!.join('\n')
 		assert dry_output.contains('Tool cache candidates:'), dry_output
 		assert dry_output.contains('Would wipe V cache folder ${vcache_dir}.'), dry_output
 		assert dry_output.contains('Would wipe V tool cache folder ${cache_tools}.'), dry_output
@@ -2103,7 +2219,7 @@ fn test_wipe_cache_options_and_selective_cleanup() {
 
 		// 2. `--tools` wipes only tool caches and `.untrusted-*` folders.
 		tools_opts := parse_wipe_cache_options([], ['--tools'])!
-		tools_output := wipe_caches(tools_opts).join('\n')
+		tools_output := wipe_caches(tools_opts)!.join('\n')
 		assert tools_output.contains('V tool cache folder ${cache_tools} was wiped.'), tools_output
 		assert tools_output.contains('V tool cache folder ${home_tools} was wiped.'), tools_output
 		assert tools_output.contains('Moved-aside V tool cache folder ${untrusted_tools} was wiped.'), tools_output
@@ -2117,7 +2233,7 @@ fn test_wipe_cache_options_and_selective_cleanup() {
 		// 3. `--v3cache` with `V3CACHE` unset wipes only `v3_*` directories inside `VTMP`.
 		os.unsetenv('V3CACHE')
 		v3_opts := parse_wipe_cache_options([], ['--v3cache'])!
-		v3_output := wipe_caches(v3_opts).join('\n')
+		v3_output := wipe_caches(v3_opts)!.join('\n')
 		assert v3_output.contains('V3 cache folder ${os.join_path(vtmp_dir, 'v3_module_cache_deadbeef')} was wiped.'), v3_output
 		assert !os.exists(os.join_path(vtmp_dir, 'v3_module_cache_deadbeef'))
 		assert os.is_file(os.join_path(vtmp_dir, 'keep.txt'))
@@ -2126,7 +2242,7 @@ fn test_wipe_cache_options_and_selective_cleanup() {
 		os.setenv('V3CACHE', v3cache_dir, true)
 		os.mkdir_all(cache_tools)!
 		all_opts := parse_wipe_cache_options([], [])!
-		all_output := wipe_caches(all_opts).join('\n')
+		all_output := wipe_caches(all_opts)!.join('\n')
 		assert all_output.contains('V cache folder ${vcache_dir} was wiped.'), all_output
 		assert all_output.contains('V tmp.c and tests folder ${vtmp_dir} was wiped.'), all_output
 		assert all_output.contains('V3 cache folder ${v3cache_dir} was wiped.'), all_output
@@ -2135,5 +2251,58 @@ fn test_wipe_cache_options_and_selective_cleanup() {
 		assert !os.exists(os.join_path(vtmp_dir, 'keep.txt'))
 		assert !os.exists(os.join_path(v3cache_dir, 'mod.o'))
 		assert !os.exists(cache_tools)
+	})!
+}
+
+// This runs on every host; on Windows the copied child holds the actual image lock.
+fn test_cached_updater_wipes_caches_only_after_a_successful_child_exits() ! {
+	directory := toolcache_test_dir('deferred_updater_wipe')
+	defer { os.rmdir_all(directory) or {} }
+	mut previous := map[string]?string{}
+	for name in ['VCACHE', 'V3CACHE', vup_defer_cache_wipe_env, toolcache_updater_probe_env] {
+		previous[name] = os.getenv_opt(name)
+	}
+	defer {
+		for name, value in previous {
+			if v := value { os.setenv(name, v, true) } else { os.unsetenv(name) }
+		}
+	}
+	os.unsetenv(vup_defer_cache_wipe_env)
+	with_default_tool_cache_roots(directory, fn [directory] (_ string) ! {
+		cache := os.join_path(directory, 'modules')
+		os.setenv('VCACHE', cache, true)
+		os.setenv('V3CACHE', os.join_path(directory, 'v3cache'), true)
+		// In particular, VTMP cleanup must not run while its cached child is alive.
+		updater := os.join_path(os.vtmp_dir(), 'tools', 'cached-updater', 'vup.exe')
+		// Each mode uses the same probe; request mode removes it with the cache.
+		os.mkdir_all(os.dir(updater))!
+		os.cp(os.executable(), updater)!
+		os.chmod(updater, 0o755)!
+		for mode in ['help', 'failure', 'request'] {
+			os.mkdir_all(cache)!
+			marker := os.join_path(cache, 'object.o')
+			os.write_file(marker, 'cached object')!
+			os.setenv(toolcache_updater_probe_env, mode, true)
+			code := run_windows_cached_tool(updater, [])
+			assert code == if mode == 'failure' { 7 } else { 0 }
+			assert os.exists(updater) == (mode != 'request')
+			assert os.exists(marker) == (mode != 'request')
+		}
+		// A real cleanup failure must still reach the launcher's exit status.
+		os.mkdir_all(os.dir(updater))!
+		os.cp(os.executable(), updater)!
+		os.chmod(updater, 0o755)!
+		blocker := os.join_path(directory, 'not_a_directory')
+		os.write_file(blocker, 'file')!
+		os.setenv('VCACHE', os.join_path(blocker, 'cache'), true)
+		assert run_windows_cached_tool(updater, []) == 1
+		assert os.exists(updater)
+		// Other cached tools retain their exit status and do not request cleanup.
+		ordinary := os.join_path(directory, 'vtimeout.exe')
+		os.cp(os.executable(), ordinary)!
+		os.chmod(ordinary, 0o755)!
+		os.setenv(toolcache_updater_probe_env, 'ordinary', true)
+		assert run_windows_cached_tool(ordinary, []) == vup_deferred_wipe_exit_code
+		assert os.exists(updater)
 	})!
 }

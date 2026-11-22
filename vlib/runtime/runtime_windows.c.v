@@ -6,12 +6,12 @@ import os
 pub struct C.MEMORYSTATUS {
 	dwLength        u32
 	dwMemoryLoad    u32
-	dwTotalPhys     usize
-	dwAvailPhys     usize
-	dwTotalPageFile usize
-	dwAvailPageFile usize
-	dwTotalVirtual  usize
-	dwAvailVirtual  usize
+	dwTotalPhys     uint
+	dwAvailPhys     uint
+	dwTotalPageFile uint
+	dwAvailPageFile uint
+	dwTotalVirtual  uint
+	dwAvailVirtual  uint
 }
 
 fn C.GlobalMemoryStatus(&C.MEMORYSTATUS)
@@ -28,26 +28,26 @@ pub fn nr_cpus() int {
 }
 
 // total_memory returns total physical memory found on the system.
-pub fn total_memory() !usize {
+pub fn total_memory() !uint {
 	memory_status := windows_memory_status()!
 	return memory_status.dwTotalPhys
 }
 
 // free_memory returns free physical memory found on the system.
-pub fn free_memory() !usize {
+pub fn free_memory() !uint {
 	memory_status := windows_memory_status()!
 	return memory_status.dwAvailPhys
 }
 
 // total_virtual_memory returns the current Windows commit limit
 // (physical RAM plus pagefile), not just the per-process address space.
-pub fn total_virtual_memory() !usize {
+pub fn total_virtual_memory() !uint {
 	memory_status := windows_memory_status()!
 	return memory_status.dwTotalPageFile
 }
 
 // free_virtual_memory returns the remaining Windows commit/pagefile headroom.
-pub fn free_virtual_memory() !usize {
+pub fn free_virtual_memory() !uint {
 	memory_status := windows_memory_status()!
 	return memory_status.dwAvailPageFile
 }

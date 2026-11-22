@@ -716,13 +716,16 @@ fn test_clone_after_transform_keeps_cached_vlib_flag_ownership() {
 	source := os.join_path(@VEXEROOT, 'vlib', 'builtin', 'segfault_handler_nix.c.v')
 	mut a := flat.FlatAst.new()
 	a.cached_header_sources[header] = source
+	a.cached_header_module_sources[header] = [source]
 	a.add_node(flat.Node{ kind: .file, value: header })
 	a.add_node(flat.Node{ kind: .module_decl, value: 'builtin' })
 	a.add_node(flat.Node{ kind: .directive, value: 'flag', typ: flat.source_type_id('@VEXEROOT/vlib/builtin/segfault_handler_nix.o') })
 	cloned := clone_flat_ast_after_transform(&a)
 	// Changing the original map must not reclassify the clone's vlib directive.
 	a.cached_header_sources[header] = os.join_path(os.vtmp_dir(), 'project', 'main.v')
+	a.cached_header_module_sources[header] = [os.join_path(os.vtmp_dir(), 'project', 'main.v')]
 	assert cloned.cached_header_sources[header] == source
+	assert cloned.cached_header_module_sources[header] == [source]
 	flags := cgen.cache_project_flag_groups(cloned, @VEXEROOT, pref.host_target(),
 		map[string]string{}, map[string]bool{})
 	assert flags == []
@@ -734,15 +737,15 @@ fn test_scoped_type_metadata_preserves_generic_interface_parameters() {
 	}
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.interface_names['Store'] = true
+	tc.interface_names[flat.source_type_id('Store')] = true
 	tc.fn_ret_types['Store[T].get'] = types.Type(types.int_)
 	scope := prealloc_scope_begin_for_v3()
-	tc.interface_generic_params['Store'.clone()] = ['T'.clone()]
+	tc.interface_generic_params[flat.source_type_id('Store'.clone())] = types.generic_param_ids(['T'.clone()])
 	prealloc_scope_leave_for_v3(scope)
 	promote_scoped_type_metadata(mut tc)
-	params := tc.interface_generic_params['Store']
+	params := tc.interface_generic_params[flat.source_type_id('Store')]
 	assert !scoped_value_owned(scope, params.data)
-	assert !scoped_value_owned(scope, params[0].str)
+	assert params == [flat.source_type_id('T')]
 	prealloc_scope_free_for_v3(scope)
 	key := tc.interface_method_signature_key(flat.source_type_id('Store'), 'get') or { panic('missing interface method') }
 	assert key == 'Store[T].get'
@@ -767,7 +770,7 @@ fn test_scoped_ast_storage_copy_preserves_persistent_text_and_promotes_retiring_
 	mut a := flat.FlatAst.new()
 	_, canonical := a.intern_text('persistent value')
 	a.add_node(flat.Node{ kind: .ident, value: canonical })
-	persistent_ptr := usize(voidptr(a.nodes[0].value.str))
+	persistent_ptr := uint(voidptr(a.nodes[0].value.str))
 	constraints := ['persistent constraint'.clone()]
 	scope := prealloc_scope_begin_for_v3()
 	value := 'retiring value'.clone()
@@ -778,7 +781,7 @@ fn test_scoped_ast_storage_copy_preserves_persistent_text_and_promotes_retiring_
 	a.nodes << generated
 	prealloc_scope_leave_for_v3(scope)
 	cloned := clone_flat_ast_after_transform_from_scope(&a, scope)
-	assert usize(voidptr(cloned.nodes[0].value.str)) == persistent_ptr
+	assert uint(voidptr(cloned.nodes[0].value.str)) == persistent_ptr
 	assert !scoped_value_owned(scope, cloned.nodes.data)
 	assert !scoped_value_owned(scope, cloned.nodes[1].value.str)
 	assert !scoped_value_owned(scope, cloned.nodes[1].typ_text().str)
@@ -790,4 +793,37 @@ fn test_scoped_ast_storage_copy_preserves_persistent_text_and_promotes_retiring_
 	assert cloned.nodes[1].typ_text() == 'retiring type'
 	assert cloned.nodes[1].generic_params() == ['retiring parameter']
 	assert cloned.nodes[1].generic_constraints() == constraints
+}
+
+fn test_scoped_generic_constraint_ids_survive_all_payload_promotion_paths() {
+	$if !prealloc {
+		return
+	}
+	for mode in 0 .. 3 {
+		mut a := flat.FlatAst.new()
+		a.add_node(flat.Node{ kind: .fn_decl })
+		scope := prealloc_scope_begin_for_v3()
+		constraint := flat.source_type_id('support.Constraint[[]int]'.clone())
+		mut node := flat.Node{ kind: .fn_decl, value: 'generic'.clone() }
+		node.set_generic_params_and_constraint_ids(['T'.clone()], [constraint])
+		a.nodes[0] = node
+		prealloc_scope_leave_for_v3(scope)
+		match mode {
+			0 { promote_scoped_node(mut a.nodes[0], scope) }
+			1 { canonicalize_scoped_node(mut a, 0, scope) }
+			else {
+				mut cache_ptrs := [4096]voidptr{init: unsafe { nil }}
+				mut cache_values := [4096]string{}
+				canonicalize_scoped_node_cached(mut a, 0, scope, mut cache_ptrs, mut cache_values)
+			}
+		}
+		assert !scoped_value_owned(scope, a.nodes[0].payload_ptr())
+		assert !scoped_value_owned(scope, a.nodes[0].generic_params().data)
+		assert !scoped_value_owned(scope, a.nodes[0].generic_params()[0].str)
+		assert !scoped_value_owned(scope, a.nodes[0].generic_constraint_ids().data)
+		prealloc_scope_free_for_v3(scope)
+		assert a.nodes[0].generic_params() == ['T']
+		assert a.nodes[0].generic_constraint_ids() == [constraint]
+		assert a.nodes[0].generic_constraints() == ['support.Constraint[[]int]']
+	}
 }

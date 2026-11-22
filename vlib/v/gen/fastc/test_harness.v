@@ -160,6 +160,9 @@ fn fastc_synthesized_test_main(functions map[string]FastcFunctionSignature, func
 	out.writeln('\tv_fastc_test_fail_transfer();')
 	out.writeln('}')
 	out.writeln('int ${fastc_c_main_name(prefs)}(${fastc_c_main_parameters(prefs)}) {')
+	for line in fastc_c_main_binary_stdio_lines(prefs) {
+		out.writeln('\t${line}')
+	}
 	out.writeln('\tsetvbuf(stdout, NULL, _IONBF, 0);')
 	if selfhost {
 		out.writeln('\tg_main_argc = argc;')
@@ -184,14 +187,14 @@ fn fastc_synthesized_test_main(functions map[string]FastcFunctionSignature, func
 			out.writeln('\t\t\t${before_each}();')
 		}
 		out.writeln('\t\t\tif (v_fastc_test_failures == before) {')
-		return_type := flat.source_type_name(test.return_type)
-		if return_type in ['__v_result', 'Option'] {
+		if test.return_type in [fastc_type_result, fastc_type_option] {
 			// A test returning an error reports it as the C harness does.
-			message := if return_type == '__v_result' {
+			message := if test.return_type == fastc_type_result {
 				'builtin__IError_msg(v_fastc_test_result.err)'
 			} else {
 				'_S("none")'
 			}
+			return_type := flat.source_type_name(test.return_type)
 			path_literal := test.path.replace('\\', '\\\\').replace('"', '\\"')
 			out.writeln('\t\t\t\t${return_type} v_fastc_test_result = ${test.c_name}();')
 			out.writeln('\t\t\t\tif (v_fastc_test_result.state != 0) {')

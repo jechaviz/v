@@ -127,6 +127,9 @@ mut:
 	values_info []ValueInfo
 	checker_idx int // checker_idx is the current index of the decoder.
 	current_idx int // current_idx is the index in values_info of the value that is decoded next.
+	// checker_depth is the nesting depth reached by the current check_array/
+	// check_object call chain; see max_nesting_depth in check.v.
+	checker_depth int
 }
 
 // no_value_idx is the index of a value that is not there, such as the `_type` of an
@@ -438,6 +441,9 @@ fn decoder_for_text(val string, params DecoderOptions) !Decoder {
 // decode decodes a JSON string into a specified type.
 // By default, decoding is lenient. Use `strict: true` for strict type conversion
 // and `json5: true` to accept JSON5 syntax.
+// Use decode_standard to avoid generating JSON5 decoding code for the target type.
+// Input nested deeper than 512 array/object levels errors; the limit applies to
+// standard JSON only, the separate JSON5 parser is not covered by it.
 @[manualfree]
 pub fn decode[T](val string, params DecoderOptions) !T {
 	if params.json5 {
@@ -447,6 +453,15 @@ pub fn decode[T](val string, params DecoderOptions) !T {
 		}
 		return decode_json5[T](val, mut buffer, params)
 	}
+	return decode_standard[T](val, params)
+}
+
+// decode_standard decodes standard JSON into a specified type without generating
+// JSON5 decoding code. It is lenient by default; use `strict: true` for strict
+// type conversion. The `json5` option is ignored; JSON5 syntax is always rejected.
+// Input nested deeper than 512 array/object levels errors.
+@[manualfree]
+pub fn decode_standard[T](val string, params DecoderOptions) !T {
 	mut decoder := decoder_for_text(val, params)!
 	// Nothing that is decoded refers to values_info, so it is released right away.
 	defer {
@@ -462,6 +477,8 @@ pub fn decode[T](val string, params DecoderOptions) !T {
 // buffer's token allocation and growing it during validation instead of counting
 // values in a separate pass. Returned values remain valid when buffer is reused,
 // including after an error. The caller must provide exclusive access to buffer.
+// Input nested deeper than 512 array/object levels errors; the limit applies to
+// standard JSON only, the separate JSON5 parser is not covered by it.
 @[manualfree]
 pub fn decode_reuse[T](val string, mut buffer DecodeBuffer, params DecoderOptions) !T {
 	if params.json5 {
@@ -520,7 +537,7 @@ fn (mut decoder Decoder) decode_new_pointer[P](_ P) !P {
 // new_pointer_to returns a new heap pointer to `value`: one more level of
 // indirection, for decoding `&&T`, `&&&T`, ... values.
 fn new_pointer_to[T](value T) &T {
-	mut ptr := unsafe { &T(vcalloc(sizeof(T))) }
+	mut ptr := unsafe { &T(vcalloc(int(sizeof(T)))) }
 	unsafe {
 		*ptr = value
 	}
@@ -1921,12 +1938,10 @@ fn parse_integer_number[T](str string) !T {
 		return T(strconv.atou64(int_str)!)
 	} $else $if T is int {
 		return int(strconv.atoi64(int_str)!)
-	} $else $if T.unaliased_typ is int {
+	} $else $if T.unaliased_typ is int || T.unaliased_typ is isize {
 		return T(int(strconv.atoi64(int_str)!))
-	} $else $if T.unaliased_typ is isize {
-		return T(isize(strconv.atoi64(int_str)!))
-	} $else $if T.unaliased_typ is usize {
-		return T(usize(strconv.atou64(int_str)!))
+	} $else $if T.unaliased_typ is uint {
+		return T(uint(strconv.atou64(int_str)!))
 	} $else {
 		return error('`parse_integer_number` cannot decode ${T.name} type')
 	}
@@ -1990,7 +2005,7 @@ fn (mut decoder Decoder) decode_number[T](val &T) ! {
 		u64 { *val = parse_integer_number[T](str)! }
 		int { *val = parse_int_number(str)! }
 		isize { *val = parse_integer_number[T](str)! }
-		usize { *val = parse_integer_number[T](str)! }
+		uint { *val = parse_integer_number[T](str)! }
 		f32 { *val = parse_float_number[T](str)! }
 		f64 { *val = parse_float_number[T](str)! }
 		$else { return error('`decode_number` can not decode ${T.name} type') }
@@ -2025,11 +2040,9 @@ fn (mut decoder Decoder) decode_number_from_string[T]() !T {
 		return parse_integer_number[T](str)!
 	} $else $if T is int {
 		return parse_int_number(str)!
-	} $else $if T.unaliased_typ is int {
+	} $else $if T.unaliased_typ is int || T.unaliased_typ is isize {
 		return parse_integer_number[T](str)!
-	} $else $if T.unaliased_typ is isize {
-		return parse_integer_number[T](str)!
-	} $else $if T.unaliased_typ is usize {
+	} $else $if T.unaliased_typ is uint {
 		return parse_integer_number[T](str)!
 	} $else $if T.unaliased_typ is f32 {
 		return parse_float_number[T](str)!

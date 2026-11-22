@@ -13,7 +13,7 @@ mut:
 	buffers [][]char
 	// indicators for each column. Use a V pointer-sized integer to avoid arrays
 	// of C typedefs in generated code while still matching SQLLEN width.
-	indicators []isize
+	indicators []int
 }
 
 // new_hstmt constructs a new statement handle
@@ -51,7 +51,8 @@ fn (h HStmt) exec(sql_ string) ! {
 // retrieve_affected_rows returns number of rows affected/modified by the last operation. -1 if not applicable.
 fn (h HStmt) retrieve_affected_rows() !int {
 	count_ret := C.SQLLEN(0)
-	retcode := C.SQLRowCount(h.hstmt, &count_ret)
+	// SQLLEN is pointer-wide; bypass the adapter for 32-bit C int out-parameters.
+	retcode := C.SQLRowCount(h.hstmt, voidptr(&count_ret))
 	check_error(retcode, 'SQLRowCount()', C.SQLHANDLE(h.hstmt), C.SQLSMALLINT(C.SQL_HANDLE_STMT))!
 	return int(count_ret)
 }
@@ -95,14 +96,14 @@ fn (mut h HStmt) prepare_read() ! {
 	h.column_count = column_count // remember the count because read will need it
 
 	h.buffers = [][]char{len: h.column_count}
-	h.indicators = []isize{len: h.column_count}
+	h.indicators = []int{len: h.column_count}
 
 	for i := 0; i < h.column_count; i++ {
 		i_col := C.SQLUSMALLINT(i + 1) // col number starts with 1
 		size_ret := C.SQLLEN(0)
 		// find out buffer size needed to read data in this column
 		retcode = C.SQLColAttribute(h.hstmt, i_col, C.SQLUSMALLINT(C.SQL_DESC_LENGTH),
-			C.SQLPOINTER(0), C.SQLSMALLINT(0), C.SQLSMALLINT(0), &size_ret)
+			C.SQLPOINTER(0), C.SQLSMALLINT(0), C.SQLSMALLINT(0), voidptr(&size_ret))
 		check_error(retcode, 'SQLColAttribute()', C.SQLHANDLE(h.hstmt),
 			C.SQLSMALLINT(C.SQL_HANDLE_STMT))!
 

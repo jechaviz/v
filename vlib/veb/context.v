@@ -39,6 +39,8 @@ mut:
 	content_type string
 	// done is set to true when a response can be sent over `conn`
 	done bool
+	// Set only on the writer snapshot; shared GC bodies must not be freed manually.
+	shared_response_body bool
 	// If the `Connection: close` header is present the connection should always be closed
 	client_wants_to_close bool
 	// Configuration for static file compression (set by serve_if_static)
@@ -49,8 +51,10 @@ mut:
 	static_compression_mime_types []string
 	// controls whether veb should automatically send the response or whether the handler
 	// takes over response writing.
-	takeover_mode         ContextTakeoverMode
-	return_file           string
+	takeover_mode ContextTakeoverMode
+	return_file   string
+	// Keep the clone alive until handoff, so address reuse cannot fake ownership.
+	owned_response_body   &u8                = unsafe { nil }
 	custom_mime_types_ref &map[string]string = unsafe { nil }
 	// raw client file descriptor, used by the fasthttp backend to create a TcpConn
 	// on demand when takeover_conn() is called
@@ -63,6 +67,14 @@ mut:
 	// requests a middleware refuses skip the after-middleware, so an
 	// after-middleware could not free them reliably.
 	throttle_leases []ThrottleLease
+	// Deferred response state, armed by `Context.after`: `deferred_cb` runs no
+	// sooner than `deferred_ms` milliseconds after the handler returns, with
+	// `deferred_arg`. `handle_request_and_route` spawns the timer thread once
+	// the handled context is preserved on the heap.
+	deferred     bool
+	deferred_ms  int
+	deferred_arg u64
+	deferred_cb  AfterCallback = unsafe { nil }
 	// trusted_proxies are the socket peer addresses whose forwarding headers
 	// `ip()` may believe. The framework copies this from a `trusted_proxies`
 	// field on the app struct into every request context; an app that does not
@@ -115,16 +127,69 @@ fn clone_response_writer_header(header http.Header) http.Header {
 	return cloned
 }
 
-fn (mut ctx Context) preserve_for_response_writer(user_context Context) {
-	unsafe {
-		*ctx = user_context
+fn (mut ctx Context) preserve_for_response_writer(mut user_context Context) {
+	if !response_body_can_share_gc_buffer() {
+		ctx.copy_for_response_writer(user_context)
+		return
 	}
+	// The retained owner keeps this exact GC buffer alive during the handler.
+	// A direct body replacement therefore cannot match a recycled allocation.
+	share_body := user_context.owned_response_body != unsafe { nil }
+		&& user_context.owned_response_body == user_context.res.body.str
+	unsafe { *ctx = user_context }
+	if share_body {
+		ctx.shared_response_body = true
+	} else {
+		ctx.res.body = user_context.res.body.clone()
+		ctx.shared_response_body = false
+	}
+	// Only the response string and application aliases keep the body after handoff.
+	ctx.owned_response_body = unsafe { nil }
+	user_context.owned_response_body = unsafe { nil }
+	ctx.res.header = clone_response_writer_header(user_context.res.header)
+	ctx.res.status_msg = user_context.res.status_msg.clone()
+	ctx.res.http_version = user_context.res.http_version.clone()
+	ctx.req.header = clone_response_writer_header(user_context.req.header)
+	ctx.return_file = user_context.return_file.clone()
+}
+
+// Preserve the original copying contract outside ordinary Boehm GC builds.
+fn (mut ctx Context) copy_for_response_writer(user_context Context) {
+	unsafe { *ctx = user_context }
 	ctx.res.body = user_context.res.body.clone()
 	ctx.res.header = clone_response_writer_header(user_context.res.header)
 	ctx.res.status_msg = user_context.res.status_msg.clone()
 	ctx.res.http_version = user_context.res.http_version.clone()
 	ctx.req.header = clone_response_writer_header(user_context.req.header)
 	ctx.return_file = user_context.return_file.clone()
+	ctx.owned_response_body = unsafe { nil }
+	ctx.shared_response_body = false
+}
+
+fn response_body_can_share_gc_buffer() bool {
+	$if gcboehm ? {
+		$if prealloc {
+			return false
+		}
+		$if autofree ? {
+			return false
+		}
+		$if ownership ? {
+			return false
+		}
+		return true
+	} $else {
+		return false
+	}
+}
+
+fn (mut ctx Context) release_response_body() {
+	ctx.owned_response_body = unsafe { nil }
+	if ctx.res.body.len > 0 && !ctx.shared_response_body {
+		unsafe { ctx.res.body.free() }
+	}
+	ctx.res.body = ''
+	ctx.shared_response_body = false
 }
 
 // returns the request header data from the key
@@ -157,10 +222,7 @@ pub fn (mut ctx Context) send_response_to_client(mimetype string, response strin
 	// ctx.done is only set in this function, so in order to sent a response over the connection
 	// this value has to be set to true. Assuming the user doesn't use `ctx.conn` directly.
 	ctx.done = true
-	if ctx.res.body.len > 0 {
-		unsafe { ctx.res.body.free() }
-		ctx.res.body = ''
-	}
+	ctx.release_response_body()
 	$if veb_livereload ? {
 		if mimetype == 'text/html' {
 			ctx.res.body = response.replace('</html>',
@@ -171,6 +233,7 @@ pub fn (mut ctx Context) send_response_to_client(mimetype string, response strin
 	} $else {
 		ctx.res.body = response.clone()
 	}
+	if response_body_can_share_gc_buffer() { ctx.owned_response_body = ctx.res.body.str }
 	// Prefer explicit overrides from Context state or a pre-set response header.
 	mut custom_mimetype := ctx.content_type
 	if custom_mimetype.len == 0 {
@@ -179,7 +242,7 @@ pub fn (mut ctx Context) send_response_to_client(mimetype string, response strin
 	if custom_mimetype != '' {
 		ctx.res.header.set(.content_type, custom_mimetype)
 	}
-	if !ctx.res.header.contains(.content_length) {
+	if !ctx.res.header.contains(.content_length) && ctx.res.status_code != int(http.Status.not_modified) {
 		ctx.res.header.set(.content_length, ctx.res.body.len.str())
 	}
 	// send veb's closing headers
@@ -196,8 +259,7 @@ pub fn (mut ctx Context) send_response_to_client(mimetype string, response strin
 	}
 	if ctx.takeover_mode != .none && ctx.conn != unsafe { nil } {
 		fast_send_resp(mut ctx.conn, ctx.res) or {}
-		unsafe { ctx.res.body.free() }
-		ctx.res.body = ''
+		ctx.release_response_body()
 	}
 	// result is send in `veb.v`, `handle_route`
 	return Result{}
@@ -260,8 +322,24 @@ pub fn (mut ctx Context) file(file_path string) Result {
 		}
 	}
 	if content_type.len == 0 {
-		eprintln('[veb] no MIME type found for extension "${ext}"')
-		return ctx.server_error('')
+		// Unknown extension: sniff the content instead of failing, so
+		// extension-less downloads and captures still serve. Known types
+		// always win; sniffed output is never relabelled afterwards.
+		mut f := os.open(file_path) or {
+			eprintln('[veb] error while trying to open file: ${err.msg()}')
+			return ctx.server_error('could not open resource')
+		}
+		defer {
+			f.close()
+		}
+		// Include up to three continuation bytes for a UTF-8 sequence crossing byte 512.
+		mut head := []u8{len: 515}
+		n := f.read(mut head) or { 0 }
+		content_type = if n > 0 {
+			http.detect_content_type(head[..n])
+		} else {
+			'text/plain; charset=utf-8'
+		}
 	}
 	return ctx.send_file(content_type, file_path)
 }
@@ -283,9 +361,9 @@ fn (mut ctx Context) send_file(content_type string, file_path string) Result {
 	}
 	file.close()
 	// Check which encodings the client accepts
-	accept_encoding := ctx.req.header.get(.accept_encoding) or { '' }
-	client_accepts_zstd := accept_encoding.contains('zstd')
-	client_accepts_gzip := accept_encoding.contains('gzip')
+	accept_encoding := ctx.req.header.values(.accept_encoding).join(',')
+	client_accepts_zstd := client_accepts_encoding(accept_encoding, 'zstd')
+	client_accepts_gzip := client_accepts_encoding(accept_encoding, 'gzip')
 	max_size_bytes := ctx.static_compression_max_size
 	should_use_static_compression := ctx.should_use_static_compression_for_mime(content_type)
 	// Determine which compression modes are enabled
@@ -325,11 +403,29 @@ fn (mut ctx Context) send_file(content_type string, file_path string) Result {
 					return result
 				}
 			}
-			// Compression failed: serve uncompressed in streaming mode
-			ctx.return_type = .file
-			ctx.return_file = file_path
-			ctx.res.header.set(.content_length, file_size.str())
-			return ctx.send_response_to_client(content_type, '')
+			// Compression failed: continue with the identity representation below.
+		}
+	}
+	// Identity validators never apply to the encoded representations above.
+	ctx.vary_static_encoding()
+	mtime := os.file_last_mod_unix(file_path)
+	etag := static_file_etag(file_path) or { return ctx.server_error('could not read resource') }
+	last_modified := time.unix(mtime).http_header_string()
+	// A validator the client already has skips the whole transfer (RFC 7232).
+	// If-None-Match takes precedence over If-Modified-Since.
+	if_none_match_values := ctx.req.header.values(.if_none_match)
+	is_retrieval := ctx.req.method in [.get, .head]
+	if if_none_match_values.len > 0 {
+		if etag_matches(if_none_match_values.join(','), etag) {
+			if is_retrieval {
+				return ctx.send_not_modified(etag, last_modified)
+			}
+			ctx.res.set_status(.precondition_failed)
+			return ctx.send_response_to_client('text/plain', '')
+		}
+	} else if if_modified_since := ctx.req.header.get(.if_modified_since) {
+		if is_retrieval && static_not_modified_since(if_modified_since, mtime) {
+			return ctx.send_not_modified(etag, last_modified)
 		}
 	}
 	// Takeover mode: load file in memory (backward compatibility)
@@ -338,12 +434,34 @@ fn (mut ctx Context) send_file(content_type string, file_path string) Result {
 			eprintln('[veb] error while trying to read file: ${err.msg()}')
 			return ctx.server_error('could not read resource')
 		}
+		// A satisfiable single range is served as 206 straight from the
+		// identity bytes, skipping the compression machinery below.
+		if range_header := ctx.req.header.get(.range) {
+			if ctx.req.method == .get
+				&& if_range_holds(ctx.req.header.get(.if_range) or { '' }, etag, mtime) {
+				if rng := parse_range_header(range_header, i64(data.len)) {
+					if rng.start >= i64(data.len) {
+						return ctx.send_range_not_satisfiable(i64(data.len))
+					}
+					return ctx.send_file_range(content_type, file_path, rng, etag,
+						last_modified)
+				}
+			}
+		}
+		ctx.res.header.set(.etag, etag)
+		ctx.res.header.set(.last_modified, last_modified)
+		ctx.res.header.set(.accept_ranges, 'bytes')
 		return ctx.send_response_to_client(content_type, data)
 	}
-	// Default: serve uncompressed file in streaming mode (zero-copy sendfile)
+	// Default: serve uncompressed file in streaming mode (zero-copy sendfile).
+	// Range requests fall through to the full 200 body here: the streaming
+	// transports have no offset support yet, and a full response is always legal.
 	ctx.return_type = .file
 	ctx.return_file = file_path
 	ctx.res.header.set(.content_length, file_size.str())
+	ctx.res.header.set(.etag, etag)
+	ctx.res.header.set(.last_modified, last_modified)
+	ctx.res.header.set(.accept_ranges, 'bytes')
 	return ctx.send_response_to_client(content_type, '')
 }
 
@@ -396,6 +514,9 @@ fn (mut ctx Context) serve_compressed_path_if_fresh(content_type string, compres
 	if compressed_mtime < orig_mtime {
 		return false
 	}
+	if _ := ctx.encoded_if_none_match_star() {
+		return true
+	}
 	// Serve existing compressed file in streaming mode (zero-copy)
 	ctx.return_type = .file
 	ctx.return_file = compressed_path
@@ -435,6 +556,9 @@ fn (mut ctx Context) serve_compressed_static(content_type string, file_path stri
 			c := gzip.compress(data.bytes()) or { return none }
 			c, '.gz', 'gzip'
 		}
+	}
+	if result := ctx.encoded_if_none_match_star() {
+		return result
 	}
 
 	compressed_path := static_compression_cache_path(file_path, ext)

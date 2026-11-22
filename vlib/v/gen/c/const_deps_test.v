@@ -160,6 +160,40 @@ fn test_const_helper_does_not_recurse_into_shadowed_fn_callee() {
 	assert 'wrong_dep' !in g.const_get_deps(call)
 }
 
+fn test_const_helper_does_not_resolve_native_call_to_v_method() {
+	mut a := flat.FlatAst.new()
+	add_const_deps_test_node(mut a, .module_decl, 'main', [])
+	value := add_const_deps_test_node(mut a, .int_literal, '41', [])
+	wrong_read := const_deps_test_read(mut a, 'wrong_dep')
+	method := const_deps_test_fn(mut a, 'File.close', [wrong_read])
+	base := add_const_deps_test_node(mut a, .ident, 'C', [])
+	callee := add_const_deps_test_node(mut a, .selector, 'close', [base])
+	argument := add_const_deps_test_node(mut a, .ident, 'fd', [])
+	call := add_const_deps_test_node(mut a, .call, '', [callee, argument])
+
+	mut tc := types.TypeChecker.new(&a)
+	tc.cur_module = 'main'
+	mut g := FlatGen.new()
+	g.a = &a
+	g.tc = &tc
+	g.const_vals = {
+		'wrong_dep': value
+		'fd':        value
+	}
+	g.const_modules = {
+		'wrong_dep': 'main'
+		'fd':        'main'
+	}
+	assert g.const_get_deps(call) == ['fd']
+
+	// Cover the indexed lookup used by full program generation as well as
+	// the AST scan used before its declaration indexes are populated.
+	g.fn_decl_nodes_by_name['File.close'] = method
+	g.fn_decl_nodes_by_short['close'] = method
+	g.fn_decl_nodes_by_module_short['main\x01close'] = method
+	assert g.const_get_deps(call) == ['fd']
+}
+
 fn test_const_helper_deps_resolve_receiver_method_before_suffix_fallback() {
 	mut a := flat.FlatAst.new()
 	wrong_value := add_const_deps_test_node(mut a, .int_literal, '7', [])
@@ -267,4 +301,42 @@ fn test_const_helper_dependency_cache_keeps_initializer_module_context() {
 	}
 	g.const_init_order = ['first.value', 'first.dep', 'second.value', 'second.dep']
 	assert g.const_emission_order() == ['first.dep', 'second.dep', 'first.value', 'second.value']
+}
+
+fn test_deferred_const_dependencies_keep_initializer_module_context() {
+	mut a := flat.FlatAst.new()
+	read := const_deps_test_read(mut a, 'dep')
+	helper := const_deps_test_fn(mut a, 'make', [read])
+	call := const_deps_test_call(mut a, 'make')
+	seed := add_const_deps_test_node(mut a, .ident, 'seed', [])
+	value := add_const_deps_test_node(mut a, .int_literal, '41', [])
+	mut tc := types.TypeChecker.new(&a)
+	tc.cur_module = 'main'
+	tc.cur_file = 'main.v'
+	mut g := FlatGen.new()
+	g.a = &a
+	g.tc = &tc
+	g.fn_decl_nodes_by_name['make'] = helper
+	g.const_vals = {
+		'first.value': call
+		'first.dep':   seed
+		'first.seed':  value
+		'second.dep':  value
+	}
+	g.const_modules = {
+		'first.value': 'first'
+		'first.dep':   'first'
+		'first.seed':  'first'
+		'second.dep':  'second'
+	}
+	g.const_files = {
+		'first.value': 'first.v'
+		'first.dep':   'first.v'
+		'first.seed':  'first.v'
+		'second.dep':  'second.v'
+	}
+	g.const_init_order = ['first.value', 'first.dep', 'first.seed', 'second.dep']
+	assert g.const_emission_order() == ['first.seed', 'second.dep', 'first.dep', 'first.value']
+	assert tc.cur_module == 'main'
+	assert tc.cur_file == 'main.v'
 }

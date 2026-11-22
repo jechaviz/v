@@ -3,6 +3,45 @@ module c
 import os
 import v.cmdexec
 
+// run_headerless_v keeps CI's inherited VFLAGS out of the literal-output probe.
+fn run_headerless_v(args []string) os.Result {
+	return cmdexec.run_in_merged_with_env(@VEXE, args, '', {
+		'VEXE':   @VEXE
+		'VFLAGS': ''
+	})
+}
+
+fn headerless_linux_bootstrap_path() string {
+	return os.join_path(os.vtmp_dir(), 'headerless_linux_bootstrap_${os.getpid()}.c')
+}
+
+fn testsuite_begin() {
+	os.rm(headerless_linux_bootstrap_path()) or {}
+}
+
+fn testsuite_end() {
+	os.rm(headerless_linux_bootstrap_path()) or {}
+}
+
+fn generate_headerless_self_c(c_file string, flags []string) ! {
+	mut args := ['-nocache']
+	args << flags
+	args << ['-o', c_file, os.join_path(@VEXEROOT, 'cmd', 'v')]
+	generated := cmdexec.run(@VEXE, args)
+	if generated.exit_code != 0 {
+		os.rm(c_file) or {}
+		return error('${flags.join(' ')}: ${generated.output}')
+	}
+}
+
+fn headerless_linux_bootstrap_c() !string {
+	c_file := headerless_linux_bootstrap_path()
+	if !os.is_file(c_file) {
+		generate_headerless_self_c(c_file, ['-os', 'linux', '-cross'])!
+	}
+	return c_file
+}
+
 fn test_brotli_binding_retains_its_native_headers() {
 	$if !macos {
 		return
@@ -54,20 +93,20 @@ fn test_posix_hello_world_c_has_no_includes() {
 	c_file := os.join_path(root, 'hello_world.c')
 	os.write_file(source, "println('Hello, World!')\n")!
 	for gc in ['none', 'boehm', 'boehm_leak'] {
-		generated := cmdexec.run(@VEXE, ['-nocache', '-gc', gc, '-o', c_file, source])
+		generated := run_headerless_v(['-nocache', '-gc', gc, '-o', c_file, source])
 		assert generated.exit_code == 0, generated.output
 		code := os.read_file(c_file)!
 		assert !code.contains('#include'), gc
 		assert code.len < 256, '${gc}: ${code.len} bytes'
 		assert code.contains('int puts(const char*'), gc
 		assert !code.contains('malloc') && !code.contains('GC_') && !code.contains('gc_'), gc
-		run := cmdexec.run(@VEXE, ['-nocache', '-no-retry-compilation', '-gc', gc, 'run', source])
+		run := run_headerless_v(['-nocache', '-no-retry-compilation', '-gc', gc, 'run', source])
 		assert run.exit_code == 0, run.output
 		assert run.output == 'Hello, World!\n', run.output
 	}
 	for target in ['linux', 'macos', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'haiku',
 		'qnx', 'serenity', 'termux', 'wasm32_emscripten', 'windows'] {
-		generated := cmdexec.run(@VEXE, ['-nocache', '-os', target, '-o', c_file, source])
+		generated := run_headerless_v(['-nocache', '-os', target, '-o', c_file, source])
 		assert generated.exit_code == 0, generated.output
 		assert !os.read_file(c_file)!.contains('#include'), target
 	}
@@ -83,7 +122,7 @@ fn test_bodyless_libc_bindings_compile_without_headers() {
 		os.rmdir_all(root) or {}
 	}
 	source := os.join_path(root, 'main.c.v')
-	os.write_file(source, 'fn C.strlen(const_s &char) usize
+	os.write_file(source, 'fn C.strlen(const_s &char) uint
 fn C.puts(const_s &char) i32
 
 fn main() {
@@ -220,7 +259,25 @@ fn main() {
 	assert run.output == 'OK\n', run.output
 }
 
-fn test_self_c_has_no_include_directives() {
+fn assert_self_c_directory_bindings(code string) {
+	$if !windows {
+		assert code.starts_with('DIR* fdopendir(') || code.contains('\nDIR* fdopendir('), 'the CLI needs the pointer-returning POSIX fdopendir binding'
+		assert code.starts_with('DIR* opendir(') || code.contains('\nDIR* opendir('), 'the CLI needs the pointer-returning POSIX opendir binding'
+	}
+}
+
+fn assert_self_c_compiler_owned_includes(code string) {
+	allowed := '#include "${os.join_path(@VEXEROOT, 'vlib', 'builtin', 'track_heap_checks.h').replace('\\', '/')}"'
+	for line in code.split_into_lines() {
+		// Compiler string literals still contain text used to generate other C files.
+		trimmed := line.trim_space()
+		if trimmed.starts_with('#include') {
+			assert trimmed == allowed, line
+		}
+	}
+}
+
+fn test_self_c_keeps_only_the_compiler_owned_guard_include() {
 	$if !(macos || linux || windows || freebsd || openbsd || dragonfly || android || termux || ios) || freestanding {
 		return
 	}
@@ -228,32 +285,28 @@ fn test_self_c_has_no_include_directives() {
 	os.mkdir_all(root)!
 	defer { os.rmdir_all(root) or {} }
 	c_file := os.join_path(root, 'v.c')
-	for mode in [['-gc', 'none', '-prealloc', '-compile-backend', 'fastc'], ['-cross'],
-		['-os', 'cross']] {
-		mut args := ['-nocache']
-		args << mode
-		args << ['-o', c_file, os.join_path(@VEXEROOT, 'cmd', 'v')]
-		generated := cmdexec.run(@VEXE, args)
-		assert generated.exit_code == 0, generated.output
-		code := os.read_file(c_file)!
-		$if !windows {
-			assert code.split_into_lines().any(it.starts_with('DIR* fdopendir(')), 'the CLI needs the pointer-returning POSIX fdopendir binding'
-			assert code.split_into_lines().any(it.starts_with('DIR* opendir(')), 'the CLI needs the pointer-returning POSIX opendir binding'
-		}
-		mut headerless := code
-		if '-cross' in mode || 'cross' in mode {
-			// Portable snapshots also carry a header-based variant for 32-bit hosts.
-			headerless = libc_variant_source(code, true)
-			headers := libc_variant_source(code, false)
-			assert headerless.contains('#define CUSTOM_DEFINE_v3_headerless_bootstrap'), mode.join(' ')
-			assert !headers.contains('#define CUSTOM_DEFINE_v3_headerless_bootstrap'), mode.join(' ')
-			assert headers.contains('\n#include <stdint.h>\n'), mode.join(' ')
-		}
-		for line in headerless.split_into_lines() {
-			// Compiler string literals still contain text used to generate other C files.
-			assert !line.trim_space().starts_with('#include'), line
-		}
+	generate_headerless_self_c(c_file, ['-gc', 'none', '-prealloc', '-compile-backend', 'fastc'])!
+	native := os.read_file(c_file)!
+	assert_self_c_directory_bindings(native)
+	assert_self_c_compiler_owned_includes(native)
+
+	// The literal-output suite already exercises both spellings of portable C.
+	// On Linux the compiler snapshot is also used by the target syntax checks.
+	portable_file := $if linux {
+		headerless_linux_bootstrap_c()!
+	} $else {
+		generate_headerless_self_c(c_file, ['-cross'])!
+		c_file
 	}
+	portable := os.read_file(portable_file)!
+	assert_self_c_directory_bindings(portable)
+	// Portable snapshots also carry a header-based variant for 32-bit hosts.
+	headerless := libc_variant_source(portable, true)
+	headers := libc_variant_source(portable, false)
+	assert headerless.contains('#define CUSTOM_DEFINE_v3_headerless_bootstrap')
+	assert !headers.contains('#define CUSTOM_DEFINE_v3_headerless_bootstrap')
+	assert headers.contains('\n#include <stdint.h>\n')
+	assert_self_c_compiler_owned_includes(headerless)
 }
 
 // vc/v.c is generated on Linux (gen_vc_ci.yml), and every non-Windows `make` compiles
@@ -266,13 +319,7 @@ fn test_linux_generated_self_c_compiles_for_bootstrap_targets() {
 		return
 	}
 	clang := os.find_abs_path_of_executable('clang') or { return }
-	root := os.join_path(os.vtmp_dir(), 'headerless_self_targets_${os.getpid()}')
-	os.mkdir_all(root)!
-	defer { os.rmdir_all(root) or {} }
-	c_file := os.join_path(root, 'v.c')
-	generated := cmdexec.run(@VEXE, ['-nocache', '-os', 'linux', '-cross', '-o', c_file,
-		os.join_path(@VEXEROOT, 'cmd', 'v')])
-	assert generated.exit_code == 0, generated.output
+	c_file := headerless_linux_bootstrap_c()!
 	for target in ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-linux-android24',
 		'arm64-apple-macos13', 'x86_64-apple-macos12', 'x86_64-unknown-freebsd14',
 		'x86_64-unknown-openbsd7', 'x86_64-unknown-netbsd10', 'x86_64-unknown-dragonfly6'] {
@@ -314,7 +361,7 @@ fn test_headerless_standard_modules_and_native_helpers() {
 	c_file := os.join_path(root, 'main.c')
 	generated := cmdexec.run(@VEXE, ['-nocache', '-o', c_file, source])
 	assert generated.exit_code == 0, generated.output
-	assert !os.read_file(c_file)!.contains('#include')
+	assert os.read_file(c_file)!.split_into_lines().all(!it.starts_with('#include') || it == '#include "${os.join_path(@VEXEROOT, 'vlib', 'builtin', 'track_heap_checks.h').replace('\\', '/')}"')
 	for cc in ['tcc', 'clang'] {
 		run := cmdexec.run(@VEXE, ['-nocache', '-cc', cc, '-thread-stack-size', '65536',
 			'-no-retry-compilation', 'run', source])

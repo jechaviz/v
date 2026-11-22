@@ -156,7 +156,15 @@ fn (c &Checker) check_number(num ast.Number) ! {
 		}
 	}
 
-	if has_repeating(lit, [`_`, `.`, `b`, `o`, `x`]) {
+	// `b` is a valid hex digit that may repeat (e.g. `0xbbbbbb`),
+	// so it is only checked as a repeating character in non-hex numbers.
+	// Repeats of `o` and `x` are invalid in any base and repeats of `b`
+	// in binary numbers are rejected by is_valid_binary_literal.
+	mut repeating_chars := [`_`, `.`, `b`, `o`, `x`]
+	if lit_sans_sign.starts_with('0x') {
+		repeating_chars = [`_`, `.`, `o`, `x`]
+	}
+	if has_repeating(lit, repeating_chars) {
 		return error(@MOD + '.' + @STRUCT + '.' + @FN +
 			' numbers like "${lit}" can not have ${scanner.digit_extras} as repeating characters in ...${c.excerpt(num.pos)}...')
 	}
@@ -240,6 +248,19 @@ fn (c &Checker) check_number(num ast.Number) ! {
 			ascii = u8(lit[0]).ascii_str()
 			return error(@MOD + '.' + @STRUCT + '.' + @FN +
 				' numbers like "${lit}" can not start with `${ascii}` in ...${c.excerpt(num.pos)}...')
+		}
+	}
+	if hex_bin_oct || (!is_float && !has_exponent_notation
+		&& lit !in ['inf', '+inf', '-inf', 'nan', '+nan', '-nan']) {
+		if lit.starts_with('-') {
+			strconv.common_parse_int(lit, 0, 64, true, true) or {
+				return error('TOML integer `${lit}` cannot be represented losslessly')
+			}
+		} else {
+			unsigned := if lit.starts_with('+') { lit[1..] } else { lit }
+			strconv.parse_uint(unsigned, 0, 64) or {
+				return error('TOML integer `${lit}` cannot be represented losslessly')
+			}
 		}
 	}
 }

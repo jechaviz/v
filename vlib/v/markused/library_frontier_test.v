@@ -1,10 +1,43 @@
 module markused
 
 import os
+import strings
 import v.flat
 import v.parser
 import v.pref
 import v.types
+
+fn test_cached_callers_keep_source_interface_implementations_and_their_helpers() {
+	root := os.join_path(os.vtmp_dir(), 'v3_cache_source_interface_${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or { panic(err) } }
+	main_path := os.join_path(root, 'main.v')
+	library_path := os.join_path(root, 'dependency.v')
+	os.write_file(main_path, 'module main
+import dependency
+struct Value {}
+fn (_ Value) read() int { return helper() }
+fn helper() int { return 42 }
+fn main() {}
+') or { panic(err) }
+	os.write_file(library_path, 'module dependency
+pub interface Reader { read() int }
+') or { panic(err) }
+	mut p := parser.Parser.new(pref.new_preferences())
+	a := p.parse_files([main_path, library_path])
+	mut tc := types.TypeChecker.new(a)
+	tc.collect(a)
+	tc.check_semantics()
+	assert tc.errors.len == 0, tc.errors.str()
+	ordinary, _ := mark_used_with_generic_usage(a, &tc)
+	assert !ordinary['Value.read']
+	assert !ordinary['helper']
+	used := mark_used_for_cache(a, &tc, []string{}, {
+		'dependency': true
+	})
+	assert used['Value.read']
+	assert used['helper']
+}
 
 fn test_mark_all_preserves_library_generic_calls_for_literal_output() {
 	root := os.join_path(os.vtmp_dir(), 'v3_mark_all_literal_${os.getpid()}')
@@ -35,6 +68,10 @@ fn helper() int { return identity(42) }
 }
 
 fn library_frontier_source(tail_body string) (&flat.FlatAst, &types.TypeChecker) {
+	return library_frontier_large_source(tail_body, 0)
+}
+
+fn library_frontier_large_source(tail_body string, unused_count int) (&flat.FlatAst, &types.TypeChecker) {
 	root := os.join_path(os.vtmp_dir(), 'v3_library_frontier_${os.getpid()}')
 	os.mkdir_all(root) or { panic(err) }
 	defer { os.rmdir_all(root) or { panic(err) } }
@@ -47,7 +84,8 @@ fn main() {
 	_ := item.str()
 }
 ') or { panic(err) }
-	os.write_file(library_path, 'module dependency
+	mut library := strings.new_builder(256 + unused_count * 64)
+	library.write_string('module dependency
 pub struct Item {}
 struct Unused {}
 pub fn (item Item) str() string { return middle() }
@@ -57,7 +95,11 @@ fn (item Unused) str() string {
 	\$compile_error("unused formatter")
 	return "unused"
 }
-') or { panic(err) }
+')
+	for i in 0 .. unused_count {
+		library.writeln('fn unreachable_${i}() int { return ${i} }')
+	}
+	os.write_file(library_path, library.str()) or { panic(err) }
 	mut p := parser.Parser.new(pref.new_preferences())
 	a := p.parse_files([main_path, library_path])
 	assert p.diagnostics.len == 0, p.diagnostics.str()
@@ -74,7 +116,6 @@ fn (item Unused) str() string {
 fn test_library_frontier_checks_transitive_bodies_before_collecting_their_calls() {
 	a, checker := library_frontier_source('return "value"')
 	mut tc := checker
-	assert can_check_library_body_frontiers(a, tc)
 	assert !tc.reachable_library_fns['dependency.Item.str']
 	assert !tc.reachable_library_fns['dependency.middle']
 	assert !tc.reachable_library_fns['dependency.tail']
@@ -296,5 +337,28 @@ fn tail() int { return 42 }
 		assert selected == eager
 		assert selected_generic == eager_generic
 		assert tc.skips_library_bodies
+	}
+}
+
+fn test_large_library_frontier_checks_only_reached_bodies() {
+	for parallel in [false, true] {
+		a, checker := library_frontier_large_source('return "value"', min_eager_markused_bodies)
+		mut tc := checker
+		defer { a.close_workers() }
+		if parallel { a.ensure_workers(2) }
+		used, generic := mark_used_checking_library_bodies(a, mut tc, parallel)
+		assert tc.errors.len == 0, tc.errors.str()
+		assert tc.library_body_convergence_complete
+		assert tc.library_bodies_checked_late() == 3
+		for name in ['Item.str', 'middle', 'tail'] {
+			assert used['dependency.${name}'], name
+		}
+		assert !used['dependency.Unused.str']
+		assert !used['dependency.unreachable_0']
+		assert !used['dependency.unreachable_${min_eager_markused_bodies - 1}']
+		fresh, fresh_generic := mark_used_with_generic_usage(a, tc)
+		assert used == fresh
+		assert generic == fresh_generic
+		assert tc.check_reached_library_bodies(used, parallel) == 0
 	}
 }

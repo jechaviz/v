@@ -588,6 +588,78 @@ fn test_formatter_preserves_loop_labels_debugger_and_enum_groups() {
 	assert vfmt('loop_label_debugger_enum_groups_twice', out) == out
 }
 
+fn test_formatter_splits_enum_value_alignment_at_standalone_comments() {
+	source := 'pub enum Grouped as u8 {
+	s = 0
+	// long is an enum field
+	long = 1
+	x = 2
+	// another group
+	// with two comments
+	a = 3
+	bb = 4
+	/* block comment
+	separates groups */
+	long_name = 5
+	c = 6
+
+	d = 7
+	ee = 8
+}
+'
+	expected := 'pub enum Grouped as u8 {
+	s = 0
+	// long is an enum field
+	long = 1
+	x    = 2
+	// another group
+	// with two comments
+	a  = 3
+	bb = 4
+	/* block comment
+	separates groups */
+	long_name = 5
+	c         = 6
+
+	d  = 7
+	ee = 8
+}
+'
+	for newline in ['\n', '\r\n'] {
+		out := vfmt('enum_comment_alignment_groups', source.replace('\n', newline))
+		assert out == expected, out
+		assert vfmt('enum_comment_alignment_groups_twice', out) == out
+	}
+}
+
+fn test_formatter_keeps_enum_alignment_across_trailing_comments() {
+	source := 'enum Trailing {
+	a = 1 // trailing comment
+	long_name = 2
+	bb = 3 /* trailing block comment
+	continued */
+	c = 4
+	implicit_member_with_a_long_name
+	d = 5 /* inline block comment */
+	ee = 6
+}
+'
+	expected := 'enum Trailing {
+	a         = 1 // trailing comment
+	long_name = 2
+	bb        = 3 /* trailing block comment
+	continued */
+	c         = 4
+	implicit_member_with_a_long_name
+	d         = 5 /* inline block comment */
+	ee        = 6
+}
+'
+	out := vfmt('enum_trailing_comment_alignment', source)
+	assert out == expected, out
+	assert vfmt('enum_trailing_comment_alignment_twice', out) == out
+}
+
 fn test_formatter_preserves_or_block_layout_and_lock_comments() {
 	source := "fn block_boundaries() {\n\tempty_or_block() or {}\n\tempty_or_block() or {\n\t}\n\tfn_with_option() or { return }\n\tfn_with_option() or {\n\t\treturn\n\t}\n\tlock value {\n\t\tprintln('inside')\n\t\t// trailing lock\n\t}\n\tlock value {\n\t\t// comment only\n\t}\n}\n"
 	out := vfmt('or_layout_lock_comments', source)
@@ -883,6 +955,20 @@ fn test_formatter_resolves_implied_imports_in_selector_scope() {
 	assert vfmt('scope_aware_implied_import_twice', out) == out
 }
 
+fn test_formatter_does_not_infer_imports_for_translated_selectors() {
+	// A translated project declares its C globals in another source file.
+	// `trace.x` must keep referring to that global, not the vlib trace module.
+	source := '@[translated]\nmodule main\n\nimport os\n\nfn read_value() int {\n\treturn trace.x + os.args.len\n}\n'
+	out := vfmt('translated_global_selector', source)
+	assert out.count('import os') == 1, out
+	assert !out.contains('import trace'), out
+	assert out.contains('trace.x + os.args.len'), out
+	assert vfmt('translated_global_selector_twice', out) == out
+	// Ordinary V files retain the existing implied-import behavior.
+	native := vfmt('native_global_selector', source.replace('@[translated]\n', ''))
+	assert native.contains('import trace'), native
+}
+
 fn test_formatter_does_not_duplicate_a_conditional_import() {
 	source := 'module builtin\n\n\$if !nofloat ? {\n\timport strconv\n}\n\nfn format_float(x f64) string {\n\treturn strconv.f64_to_str_l(x)\n}\n'
 	out := vfmt('conditional_implied_import', source)
@@ -913,6 +999,14 @@ fn test_formatter_preserves_anonymous_aggregate_types() {
 	assert out.contains('value struct{ foo string }'), out
 	assert out.contains("accept(struct { foo: 'ok' })"), out
 	assert vfmt('anonymous_aggregate_types_twice', out) == out
+}
+
+fn test_formatter_preserves_anonymous_union_literals() {
+	source := 'struct Box {\n\tvalue union { number int }\n}\n\nfn main() {\n\t_ = Box{ value: union { number: 42 } }\n}\n'
+	out := vfmt('anonymous_union_literal', source)
+	assert out.contains('union { number: 42 }'), out
+	assert !out.contains('AnonUnion_'), out
+	assert vfmt('anonymous_union_literal_twice', out) == out
 }
 
 fn test_formatter_fixes_indented_anonymous_union() {
@@ -1434,8 +1528,8 @@ fn test_formatter_ignores_vfmt_directives_inside_strings() {
 }
 
 fn test_formatter_preserves_go_legacy_dollar_builtins_and_bodyless_functions() {
-	bodyless := vfmt('bodyless_functions', 'fn plain(value usize) usize\nfn C.c_call(value int) int\nfn JS.js_call(value int) int\n')
-	assert bodyless.contains('fn plain(value usize) usize'), bodyless
+	bodyless := vfmt('bodyless_functions', 'fn plain(value uint) uint\nfn C.c_call(value int) int\nfn JS.js_call(value int) int\n')
+	assert bodyless.contains('fn plain(value uint) uint'), bodyless
 	assert bodyless.contains('fn C.c_call(value int) int'), bodyless
 	assert bodyless.contains('fn JS.js_call(value int) int'), bodyless
 	assert !bodyless.contains('fn C.plain'), bodyless
@@ -1752,6 +1846,7 @@ fn test_json_migration_matches_formatter_fixtures() {
 		expected := os.read_file(expected_path) or { panic(err) }
 		actual := vfmt_file_with_json_migration(input)
 		assert actual == expected, os.file_name(input)
+		assert vfmt('json_fixed_point', actual) == actual, os.file_name(input)
 	}
 }
 
@@ -1789,6 +1884,17 @@ fn test_formatter_writes_embed_defaults_without_an_empty_type_column() {
 	formatted := vfmt('embed_default_input', input)
 	assert formatted == expected
 	assert vfmt('embed_default_twice', formatted) == formatted
+}
+
+// `typeof(expr)` in a type position is linked to its expression by the
+// compiler's parser; vfmt must write back the source spelling, not the link.
+fn test_formatter_round_trips_typeof_types() {
+	fixture := os.join_path(@VEXEROOT, 'vlib/v/fmt/tests/typeof_as_type_keep.vv')
+	source := os.read_file(fixture) or { panic(err) }
+	out := vfmt('typeof_as_type', source)
+	assert out == source
+	assert !out.contains('__expr_')
+	assert reparse_diagnostics('typeof_as_type_reparse', out) == 0
 }
 
 fn test_channel_ops() {
@@ -2991,4 +3097,23 @@ fn test_formatter_multiline_parenthesized_condition_with_comments() {
 		assert formatted.count('// ' + comment) == 1
 	}
 	assert vfmt('commented_parenthesized_condition_again', formatted) == formatted
+}
+
+// test_json_migration_expands_long_encode_calls checks that a migrated `json2.encode`
+// call too long for one line gets the named arguments one per line, as the formatter
+// gives any call, so formatting the result again changes nothing.
+fn test_json_migration_expands_long_encode_calls() {
+	source := "import json\n\nstruct Config {\n\tname string\n}\n\nfn main() {\n\tconfig_with_a_long_name := Config{\n\t\tname: 'x'\n\t}\n\tprintln(json.encode_pretty(config_with_a_long_name))\n}\n"
+	out := vfmt_with_json_migration('long_encode_pretty', source)
+	assert out.contains('json2.encode(config_with_a_long_name,\n\t\tprettify:       true\n'), out
+	assert vfmt('long_encode_pretty_twice', out) == out
+	// A multi-line struct literal argument: the width counts from the call's first line, as
+	// call_args_layout_source does, not from the literal's closing line.
+	literal := "import json\n\nstruct Response {\n\tstatus string\n}\n\nfn reply() string {\n\treturn json.encode_pretty(Response{\n\t\tstatus: 'ok'\n\t})\n}\n"
+	literal_out := vfmt_with_json_migration('long_encode_pretty_literal', literal)
+	assert vfmt('long_encode_pretty_literal_twice', literal_out) == literal_out, literal_out
+	// Without arguments the options alone push the call past 100 columns.
+	empty := 'import json\n\nfn reply() string {\n\treturn json.encode_pretty()\n}\n'
+	empty_out := vfmt_with_json_migration('encode_pretty_no_args', empty)
+	assert vfmt('encode_pretty_no_args_twice', empty_out) == empty_out, empty_out
 }

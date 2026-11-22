@@ -16,6 +16,8 @@ fn test_collision_lookup_length_boundary() {
 	assert c_name('volatilex') == 'volatilex'
 	assert c_name('snprintf') == 'v_snprintf'
 	assert c_name('snprintfx') == 'snprintfx'
+	assert c_name('canonicalize') == 'v_canonicalize'
+	assert c_name('canonicalizex') == 'canonicalizex'
 	assert c_name('_str_12345') == 'v__str_12345'
 	assert c_name('_str_1234x') == '_str_1234x'
 }
@@ -76,6 +78,17 @@ fn test_fn_ptr_encoded_round_trips_nested_keys() {
 	assert fn_ptr_encoded_params(nested_params) == [inner, 'i64']
 }
 
+// A GNU feature macro exposes libc basename(), which conflicts with a plain
+// V `fn basename(...)` unless C generation uses a disjoint identifier.
+fn test_basename_libc_collision_under_gnu_source() {
+	assert is_libc_collision('basename')
+	assert plain_name_may_be_reserved('basename')
+	assert c_name('basename') == '${internal_symbol_c_prefix}libc_basename'
+	assert c_name('basename') != c_name('v_basename')
+	assert c_name('basename') != c_name(c_name('basename'))
+	assert c_name('C.basename') == 'basename'
+}
+
 fn test_file_function_names_do_not_collide_with_libc() {
 	assert c_name('mktemp') == '${internal_symbol_c_prefix}libc_mktemp'
 	assert c_name('truncate') == '${internal_symbol_c_prefix}libc_truncate'
@@ -94,6 +107,15 @@ fn test_gnu_predefined_macro_names_are_escaped() {
 	assert c_name('unix') == 'v_unix'
 }
 
+fn test_alloca_intrinsic_name_cannot_be_shadowed() {
+	assert c_name('alloca') == '${internal_symbol_c_prefix}libc_alloca'
+	assert c_name('@alloca') == '_v_alloca'
+	assert c_name('alloca') != c_name('v_alloca')
+	assert c_name('alloca') != c_name(c_name('alloca'))
+	assert c_name('alloca_value') == 'alloca_value'
+	assert c_name('C.alloca') == 'alloca'
+}
+
 fn test_complex_header_macro_name_is_escaped() {
 	assert c_name('complex') == '${internal_symbol_c_prefix}macro_complex'
 	assert c_name('@complex') == c_name('complex')
@@ -101,6 +123,16 @@ fn test_complex_header_macro_name_is_escaped() {
 	assert c_name('complex') != c_name('${internal_symbol_c_prefix}macro_complex')
 	assert c_name('complex_value') == 'complex_value'
 	assert c_name('C.complex') == 'complex'
+}
+
+fn test_windows_header_macro_names_are_escaped() {
+	for name in ['near', 'far', 'pascal', 'cdecl', 'min', 'max'] {
+		assert c_name(name) == '${internal_symbol_c_prefix}macro_${name}'
+		assert c_name(name) != c_name('v_${name}')
+		assert c_name(name) != c_name(c_name(name))
+		assert c_name('${name}_value') == '${name}_value'
+		assert c_name('C.${name}') == name
+	}
 }
 
 fn test_operator_method_c_names_are_disjoint_from_source_names() {
@@ -128,4 +160,31 @@ fn test_is_operator_method_name_only_matches_operator_methods() {
 	for name in ['Vec.+', 'Vec.**', 'Vec.[]', 'Vec.[]=', 'mod.Vec[mod.T].<=', 'Vec_int.%'] {
 		assert is_operator_method_name(name), name
 	}
+}
+
+fn test_word_name_needs_internal_namespace_matches_the_general_check() {
+	for name in ['main', 'strings__Builder__write', 'os.File.write', '__v3_internal_symbol_x',
+		'__v3_internal_symbol_a__b', 'a__v3_internal_symbol_', '_', 'a.b__c', '__v3_internal_symbol'] {
+		assert word_name_needs_internal_namespace(name) == c_name_needs_internal_namespace(name), name
+	}
+}
+
+fn test_plain_name_filter_admits_every_reserved_word_and_libc_collision() {
+	for name, _ in reserved_words {
+		assert plain_name_may_be_reserved(name), name
+	}
+	for name, _ in cpp_reserved_words {
+		assert plain_name_may_be_reserved(name), name
+	}
+	for name, _ in libc_collisions {
+		assert plain_name_may_be_reserved(name), name
+	}
+	mut passed := 0
+	for name in ['node', 'idx', 'value', 'result', 'i', 'name', 'typ', 'expr_id', 'lhs', 'rhs'] {
+		if !plain_name_may_be_reserved(name) {
+			assert !is_reserved_word(name) && !is_libc_collision(name), name
+			passed++
+		}
+	}
+	assert passed > 0
 }

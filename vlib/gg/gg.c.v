@@ -7,7 +7,7 @@ import os
 import os.font
 import time
 import sokol.sapp
-import sokol.sgl
+import gg.render
 import sokol.gfx
 import sync.stdatomic as _
 
@@ -53,8 +53,7 @@ $if windows {
 #flag wasm32_emscripten --embed-file @VEXEROOT/examples/assets/fonts/RobotoMono-Regular.ttf@/assets/fonts/RobotoMono-Regular.ttf
 
 $if macos {
-	fn C.gg_macos_resize_window(window voidptr, width int, height int)
-	fn C.gg_macos_set_window_resizable(window voidptr, resizable bool)
+	// gg_macos_* are defined in gg_darwin.c.v
 }
 
 $if windows {
@@ -171,11 +170,16 @@ pub:
 @[heap]
 pub struct PipelineContainer {
 pub mut:
-	alpha sgl.Pipeline
-	add   sgl.Pipeline
+	alpha    render.Pipeline
+	add      render.Pipeline
+	multiply render.Pipeline
+	screen   render.Pipeline
+	// font draws the text atlas: the same alpha blend as `alpha`, but with the
+	// font shader that reads the r8 atlas's red channel as coverage.
+	font render.Pipeline
 }
 
-fn (mut container PipelineContainer) init_pipeline() {
+fn (mut container PipelineContainer) init_pipeline(r &render.Context) {
 	// FIXME(FireRedz): this looks kinda funny, find a better way to initialize pipeline.
 
 	// Alpha
@@ -189,7 +193,7 @@ fn (mut container PipelineContainer) init_pipeline() {
 			dst_factor_rgb: .one_minus_src_alpha
 		}
 	}
-	container.alpha = sgl.make_pipeline(&alpha_pipdesc)
+	container.alpha = r.make_pipeline(alpha_pipdesc)
 
 	// Add
 	mut add_pipdesc := gfx.PipelineDesc{}
@@ -202,7 +206,51 @@ fn (mut container PipelineContainer) init_pipeline() {
 			dst_factor_rgb: .one
 		}
 	}
-	container.add = sgl.make_pipeline(&add_pipdesc)
+	container.add = r.make_pipeline(add_pipdesc)
+
+	// Multiply
+	mut mul_pipdesc := gfx.PipelineDesc{}
+	unsafe { vmemset(&mul_pipdesc, 0, int(sizeof(mul_pipdesc))) }
+	mul_pipdesc.label = c'multiply-pipeline'
+	mul_pipdesc.colors[0] = gfx.ColorTargetState{
+		blend: gfx.BlendState{
+			enabled:        true
+			src_factor_rgb: .dst_color
+			dst_factor_rgb: .one_minus_src_alpha
+		}
+	}
+	container.multiply = r.make_pipeline(mul_pipdesc)
+
+	// Screen
+	mut screen_pipdesc := gfx.PipelineDesc{}
+	unsafe { vmemset(&screen_pipdesc, 0, int(sizeof(screen_pipdesc))) }
+	screen_pipdesc.label = c'screen-pipeline'
+	screen_pipdesc.colors[0] = gfx.ColorTargetState{
+		blend: gfx.BlendState{
+			enabled:        true
+			src_factor_rgb: .one_minus_dst_color
+			dst_factor_rgb: .one
+		}
+	}
+	container.screen = r.make_pipeline(screen_pipdesc)
+
+	// Font: alpha blend with the font shader, which treats the r8 text atlas's
+	// red channel as alpha coverage. The generic shader multiplies the sampled
+	// vec4 into the color, which renders white glyphs red (r8 samples as
+	// vec4(r, 0, 0, 1)) and empty texels black.
+	if gfx.is_valid() {
+		mut font_pipdesc := gfx.PipelineDesc{}
+		unsafe { vmemset(&font_pipdesc, 0, int(sizeof(font_pipdesc))) }
+		font_pipdesc.label = c'font-pipeline'
+		font_pipdesc.colors[0] = gfx.ColorTargetState{
+			blend: gfx.BlendState{
+				enabled:        true
+				src_factor_rgb: .src_alpha
+				dst_factor_rgb: .one_minus_src_alpha
+			}
+		}
+		container.font = r.make_pipeline_with_shader(font_pipdesc, render.make_font_shader())
+	}
 }
 
 @[heap]
@@ -227,6 +275,7 @@ pub mut:
 	bg_color    Color
 	window      sapp.Desc
 	pipeline    &PipelineContainer = unsafe { nil }
+	r           &render.Context    = unsafe { nil }
 	config      Config
 	user_data   voidptr
 	ft          &FT = unsafe { nil }
@@ -260,6 +309,11 @@ fn gg_init_sokol_window(user_data voidptr) {
 	mut ctx := unsafe { &Context(user_data) }
 	gg_claim_gfx_render_owner(.legacy_context, user_data) or { panic(err.msg()) }
 	desc := sapp.create_desc()
+	$if macos && !darwin_sokol_glcore33 ? {
+		if desc.environment.metal.device == unsafe { nil } {
+			panic('gg: macOS has no Metal device (MTLCreateSystemDefaultDevice returned nil), so sokol cannot draw. Virtual machines without GPU access have none.')
+		}
+	}
 	/*
 	desc := gfx.Desc{
 		mtl_device: sapp.metal_get_device()
@@ -272,8 +326,15 @@ fn gg_init_sokol_window(user_data voidptr) {
 	}
 	*/
 	gfx.setup(&desc)
-	sgl_desc := sgl.Desc{}
-	sgl.setup(&sgl_desc)
+	ctx.r = render.new_context(render.Desc{
+		max_vertices: 1 << 17
+		max_commands: 1 << 15
+		face_winding: .ccw
+		// Pipelines have to match the window framebuffer's sample count, or
+		// sg_apply_pipeline rejects every draw of the default pass.
+		sample_count: if ctx.config.sample_count > 0 { ctx.config.sample_count } else { 1 }
+	})
+	ctx.r.defaults()
 	ctx.set_scale()
 	if !ctx.config.resizable {
 		gg_apply_window_resizable()
@@ -287,7 +348,7 @@ fn gg_init_sokol_window(user_data voidptr) {
 	exists := $if !android { os.is_file(ctx.config.font_path) } $else { true }
 	if ctx.config.font_path != '' && exists {
 		// t := time.ticks()
-		ctx.ft = new_ft(
+		ctx.ft = new_ft(ctx,
 			font_path:             ctx.config.font_path
 			custom_bold_font_path: ctx.config.custom_bold_font_path
 			scale:                 ctx.scale
@@ -296,7 +357,7 @@ fn gg_init_sokol_window(user_data voidptr) {
 		ctx.font_inited = true
 	} else {
 		if ctx.config.font_bytes_normal.len > 0 {
-			ctx.ft = new_ft(
+			ctx.ft = new_ft(ctx,
 				bytes_normal: ctx.config.font_bytes_normal
 				bytes_bold:   ctx.config.font_bytes_bold
 				bytes_mono:   ctx.config.font_bytes_mono
@@ -310,7 +371,7 @@ fn gg_init_sokol_window(user_data voidptr) {
 				eprintln('font file "${ctx.config.font_path}" does not exist, the system font (${sfont}) was used instead.')
 			}
 
-			ctx.ft = new_ft(
+			ctx.ft = new_ft(ctx,
 				font_path:             sfont
 				custom_bold_font_path: ctx.config.custom_bold_font_path
 				scale:                 sapp.dpi_scale()
@@ -321,7 +382,7 @@ fn gg_init_sokol_window(user_data voidptr) {
 
 	// Pipeline
 	ctx.pipeline = &PipelineContainer{}
-	ctx.pipeline.init_pipeline()
+	ctx.pipeline.init_pipeline(ctx.r)
 
 	ctx.timer = time.new_stopwatch()
 	ctx.update_timer = time.new_stopwatch()
@@ -542,7 +603,10 @@ fn gg_event_fn(ce voidptr, user_data voidptr) {
 			}
 		}
 		.resized {
-			ctx.scale = dpi_scale()
+			// set_scale re-fits on Android, where a rotation changes the
+			// framebuffer the design size was fitted to; dpi_scale would
+			// reset that fit to 1.
+			ctx.set_scale()
 			ctx.ft.scale = ctx.scale
 			ctx.set_cached_window_size(e.window_width, e.window_height)
 			if ctx.config.resized_fn != unsafe { nil } {
@@ -559,9 +623,10 @@ fn gg_event_fn(ce voidptr, user_data voidptr) {
 		}
 	}
 
-	$if windows || (linux && !sokol_wayland ?) {
+	$if windows || ((linux || freebsd || openbsd || netbsd || dragonfly || solaris) && !sokol_wayland ?) {
 		if e.typ == .key_down && e.key_code in [.backspace, .delete, .enter, .tab] {
-			// with Win32 and X11, sokol does not send .char events for some keys;
+			// with Win32 and X11 (the BSDs and Solaris have no Wayland
+			// build), sokol does not send .char events for some keys;
 			// we will emulate them for consistency here:
 			// NOTE: on Wayland (sokol_wayland), the backend already sends real CHAR events for these
 			// keys via xkb_state_key_get_utf8, so this block must not run there or events double-fire.
@@ -591,6 +656,9 @@ fn gg_cleanup_fn(user_data voidptr) {
 	mut ctx := unsafe { &Context(user_data) }
 	if ctx.config.cleanup_fn != unsafe { nil } {
 		ctx.config.cleanup_fn(ctx.user_data)
+	}
+	if ctx.r != unsafe { nil } {
+		ctx.r.destroy()
 	}
 	gfx.shutdown()
 	gg_release_gfx_render_owner(.legacy_context, user_data)
@@ -671,7 +739,7 @@ fn gg_apply_window_resizable() {
 	$if macos {
 		window := sapp.macos_get_window()
 		if window != unsafe { nil } {
-			C.gg_macos_set_window_resizable(window, false)
+			gg_macos_set_window_resizable(window, false)
 		}
 	} $else $if windows {
 		hwnd := sapp.win32_get_hwnd()
@@ -695,7 +763,7 @@ fn gg_resize_window(width int, height int) {
 	$if macos {
 		window := sapp.macos_get_window()
 		if window != unsafe { nil } {
-			C.gg_macos_resize_window(window, width, height)
+			gg_macos_resize_window(window, width, height)
 		}
 	} $else $if windows {
 		hwnd := sapp.win32_get_hwnd()
@@ -723,7 +791,7 @@ fn gg_resize_window(width int, height int) {
 			u32(C.SWP_NOZORDER | C.SWP_NOACTIVATE))
 	} $else $if linux && !sokol_wayland ? {
 		display := sapp.x11_get_display()
-		window := u64(usize(sapp.x11_get_window()))
+		window := u64(uint(sapp.x11_get_window()))
 		if display == unsafe { nil } || window == 0 {
 			return
 		}
@@ -777,12 +845,9 @@ pub fn (mut ctx Context) refresh_ui() {
 
 // begin prepares the context for drawing.
 pub fn (ctx &Context) begin() {
-	if ctx.render_text && ctx.font_inited {
-		ctx.ft.flush()
-	}
-	sgl.defaults()
-	sgl.matrix_mode_projection()
-	sgl.ortho(0.0, f32(sapp.width()), f32(sapp.height()), 0.0, -1.0, 1.0)
+	ctx.r.defaults()
+	ctx.r.matrix_mode_projection()
+	ctx.r.ortho(0.0, f32(sapp.width()), f32(sapp.height()), 0.0, -1.0, 1.0)
 	if ctx.bg_color.a < 255 && ctx.last_bg_overlay_frame != ctx.frame {
 		mut ctx_mut := unsafe { &Context(ctx) }
 		ctx_mut.last_bg_overlay_frame = ctx.frame
@@ -879,10 +944,15 @@ pub fn (ctx &Context) end(options EndOptions) {
 	// is mutated, and Sokol consumes its descriptor before this call returns.
 	mut frame_ctx := unsafe { &Context(ctx) }
 	frame_ctx.prepare_end_pass(options, sapp.glue_swapchain())
+	// Include every glyph rasterized this frame, including the FPS overlay,
+	// in the single atlas upload before this commit's pass.
+	if ctx.render_text && ctx.font_inited {
+		ctx.ft.flush()
+	}
 	// sg_begin_pass copies its descriptor synchronously. The next pass can
 	// reuse this Context-owned storage without retaining a frame-local value.
 	gfx.begin_pass(&frame_ctx.frame_pass)
-	sgl.draw()
+	ctx.r.draw()
 	gfx.end_pass()
 	gfx.commit()
 	/*
@@ -940,9 +1010,9 @@ pub fn (ctx &Context) show_fps() {
 		return
 	}
 	frame_duration := sapp.frame_duration()
-	sgl.defaults()
-	sgl.matrix_mode_projection()
-	sgl.ortho(0.0, f32(sapp.width()), f32(sapp.height()), 0.0, -1.0, 1.0)
+	ctx.r.defaults()
+	ctx.r.matrix_mode_projection()
+	ctx.r.ortho(0.0, f32(sapp.width()), f32(sapp.height()), 0.0, -1.0, 1.0)
 	ctx.set_text_cfg(ctx.fps.text_config)
 	fps_text := int(0.5 + 1.0 / frame_duration).str()
 	if ctx.fps.width == 0 {
@@ -1021,7 +1091,7 @@ pub fn high_dpi() bool {
 // screen_size returns the size of the active screen.
 pub fn screen_size() Size {
 	$if macos {
-		return C.gg_get_screen_size()
+		return gg_get_screen_size()
 	}
 	$if windows {
 		return Size{

@@ -16,7 +16,7 @@ fn (mut g Parser) promote_spawn_parameter_storage() {
 		g.locals[name] = FastcLocal{
 			...local
 			is_reference: true
-			typ:          flat.source_type_id(local.typ_text() + '*')
+			typ:          flat.source_type_composition_two(.concat, local.typ, flat.source_type_id('*'))
 			c_name:       storage
 		}
 	}
@@ -49,7 +49,7 @@ fn (g &Parser) spawn_escaping_parameters() []string {
 				call_tok = call.scan()
 				if call_tok == .dot {
 					if local := g.locals[callee] {
-						if !local.is_reference && !flat.source_type_name(g.underlying_alias_type(local.typ)).ends_with('*') && callee !in names {
+						if !local.is_reference && !flat.source_type_query(g.underlying_alias_type(local.typ)).has(.c_pointer_suffix) && callee !in names {
 							names << callee
 						}
 					}

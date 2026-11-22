@@ -110,6 +110,36 @@ fn test_cp_all_copies_a_tree_and_rejects_a_missing_source() {
 	assert false, 'cp_all() on a missing source should have failed'
 }
 
+// If a child copy fails, cleanup can also fail because the destination already
+// contains files. Report the copy error, not that secondary cleanup error.
+fn test_cp_all_preserves_child_error_when_destination_is_nonempty() {
+	$if windows {
+		return
+	}
+	root := file_meta_root()
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	src := os.join_path(root, 'src')
+	dst := os.join_path(root, 'dst')
+	src_child := os.join_path(src, 'child')
+	dst_child := os.join_path(dst, 'child')
+	os.mkdir_all(src_child) or { panic(err) }
+	os.mkdir_all(dst_child) or { panic(err) }
+	os.write_file(os.join_path(dst_child, 'sentinel.txt'), 'retained') or { panic(err) }
+	// A dangling source entry fails while copying child. The populated
+	// destination child makes the outer cleanup rmdir fail with ENOTEMPTY.
+	os.symlink(os.join_path(src_child, 'missing.txt'), os.join_path(src_child, 'dangling')) or {
+		panic(err)
+	}
+	os.cp_all(src, dst, true) or {
+		assert err.msg() == "Source path doesn't exist", err.msg()
+		assert os.read_file(os.join_path(dst_child, 'sentinel.txt'))! == 'retained'
+		return
+	}
+	assert false, 'a copy of a dangling symlink should fail'
+}
+
 fn test_mv_by_cp_moves_files_and_folders() {
 	root := file_meta_root()
 	defer {
@@ -144,4 +174,37 @@ fn test_disk_usage_reports_free_and_total_space() {
 		return
 	}
 	assert false, 'disk_usage() on a missing path should have failed'
+}
+
+// statvfs counts f_blocks in f_frsize units. f_bsize, the preferred I/O size, is
+// far larger on macOS, FreeBSD and Solaris, so a total computed from it overstates
+// the disk size. The total must match the 1024-blocks column of `df -Pk`.
+fn test_disk_usage_total_matches_df() {
+	$if windows {
+		return
+	}
+	dir := os.vtmp_dir()
+	res := os.exec(['df', '-Pk', dir])
+	if res.exit_code != 0 {
+		eprintln('skipping: `df -Pk` failed: ${res.output}')
+		return
+	}
+	lines := res.output.trim_space().split_into_lines()
+	fields := lines.last().fields()
+	// Find the capacity column (`NN%`); the 1024-blocks column is three before it.
+	// Searching for it keeps spaces in the file system name or mount point harmless.
+	mut df_total := u64(0)
+	for i, field in fields {
+		if i >= 3 && field.len > 1 && field.ends_with('%') && field#[..-1].is_int() {
+			df_total = fields[i - 3].u64() * 1024
+			break
+		}
+	}
+	if df_total == 0 {
+		eprintln('skipping: cannot parse `df -Pk` output: ${res.output}')
+		return
+	}
+	total := os.disk_usage(dir)!.total
+	diff := if total > df_total { total - df_total } else { df_total - total }
+	assert diff * 100 <= df_total, 'disk_usage total ${total} vs df ${df_total}'
 }

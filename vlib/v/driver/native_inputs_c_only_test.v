@@ -22,6 +22,7 @@ fn test_uncached_c_output_does_not_probe_native_headers() {
 	os.chmod(c_compiler, 0o755)!
 	header := os.join_path(root, 'native.h')
 	os.write_file(header, '#define V_TEST_NATIVE_VALUE 7\n')!
+	canonical_header := os.real_path(header)
 	source := os.join_path(root, 'main.c.v')
 	output := os.join_path(root, 'main.c')
 	for serial in [false, true] {
@@ -38,7 +39,7 @@ fn test_uncached_c_output_does_not_probe_native_headers() {
 			generated := os.read_file(output)!
 			assert generated.contains('v3_')
 			assert generated.contains('sha3__sum512')
-			assert generated.contains(header)
+			assert generated.contains(canonical_header)
 		}
 	}
 }
@@ -52,7 +53,12 @@ fn test_native_typedef_binding_is_explicit_in_cached_and_uncached_builds() {
 	source := os.join_path(root, 'main.c.v')
 	output := os.join_path(root, 'main')
 	mut compilers := [[]string{}]
-	if (os.find_abs_path_of_executable('clang') or { '' }) != '' { compilers << ['-cc', 'clang'] }
+	// A Windows `clang` usually targets the MSVC ABI, which V cannot build Windows
+	// programs with, so use the MinGW gcc there.
+	explicit_cc := $if windows { 'gcc' } $else { 'clang' }
+	if (os.find_abs_path_of_executable(explicit_cc) or { '' }) != '' {
+		compilers << ['-cc', explicit_cc]
+	}
 	for directive in ['include', 'insert'] {
 		os.write_file(source, 'module main\n#${directive} "@VMODROOT/foo.h"\n@[typedef]\nstruct C.Foo { x int }\nfn C.foo_get(f &C.Foo) int\nfn main() { f := C.Foo{x: 3}; println(C.foo_get(&f)) }\n')!
 		for uncached in [false, true] {

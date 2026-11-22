@@ -168,21 +168,21 @@ pub fn (ctx Context) take_input_response(key string) ?string {
 // `key`, if this request already carries one.
 pub fn (ctx Context) take_elicit_result(key string) ?ElicitResult {
 	raw := ctx.take_input_response(key) or { return none }
-	return json.decode[ElicitResult](raw) or { none }
+	return json.decode_standard[ElicitResult](raw) or { none }
 }
 
 // take_roots_result returns the roots answer the client supplied for `key`, if
 // this request already carries one.
 pub fn (ctx Context) take_roots_result(key string) ?ListRootsResult {
 	raw := ctx.take_input_response(key) or { return none }
-	return json.decode[ListRootsResult](raw) or { none }
+	return json.decode_standard[ListRootsResult](raw) or { none }
 }
 
 // take_sampling_result returns the sampling answer the client supplied for
 // `key`, if this request already carries one.
 pub fn (ctx Context) take_sampling_result(key string) ?CreateMessageResult {
 	raw := ctx.take_input_response(key) or { return none }
-	return json.decode[CreateMessageResult](raw) or { none }
+	return json.decode_standard[CreateMessageResult](raw) or { none }
 }
 
 // require_elicit signals that this request cannot finish without an
@@ -232,7 +232,7 @@ fn extract_input_responses(params string) map[string]string {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return responses
 	}
-	wrapper := json.decode[RetryParams](trimmed) or { return responses }
+	wrapper := json.decode_standard[RetryParams](trimmed) or { return responses }
 	for key, value in wrapper.input_responses {
 		responses[key] = json.encode(value)
 	}
@@ -245,7 +245,7 @@ fn extract_request_state(params string) string {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return ''
 	}
-	wrapper := json.decode[RetryParams](trimmed) or { return '' }
+	wrapper := json.decode_standard[RetryParams](trimmed) or { return '' }
 	return wrapper.request_state
 }
 
@@ -1651,10 +1651,18 @@ fn (mut s Server) serve_stdio_transport(mut reader io.Reader, mut writer io.Writ
 	defer {
 		s.set_stdio_output(unsafe { nil })
 	}
+	// The client's requests and notifications are handled in order on a thread of
+	// their own, so that this loop goes on reading while a handler runs: a handler
+	// that asks the client (list_roots, sampling, elicitation) waits for an answer
+	// only this loop can read, and it delivers it.
+	work := chan string{cap: 64}
+	handler := spawn s.handle_stdio_messages(work, mut output, session_id, transport)
 	mut buffer := ''
 	for {
 		frame := try_extract_stdio_message(buffer) or {
 			if err.msg() != NoFrameError{}.msg() {
+				work.close()
+				handler.wait()!
 				error_response := Response{
 					error: normalize_response_error(err)
 				}.encode()
@@ -1665,22 +1673,15 @@ fn (mut s Server) serve_stdio_transport(mut reader io.Reader, mut writer io.Writ
 		}
 		if frame.message.len != 0 {
 			buffer = frame.remaining
-			dispatch_result := s.dispatch_message(frame.message, session_id, transport) or {
-				error_response := Response{
-					error: normalize_response_error(err)
-				}.encode()
-				output.write(mut s, session_id, error_response)!
-				continue
+			if !s.deliver_stdio_response(frame.message, session_id) {
+				work <- frame.message
 			}
-			output.write(mut s, session_id, if dispatch_result.has_response {
-				dispatch_result.response
-			} else {
-				''
-			})!
 			continue
 		}
 		mut chunk := []u8{len: 4096}
 		bytes_read := reader.read(mut chunk) or {
+			work.close()
+			handler.wait()!
 			if err is os.Eof {
 				return s.finish_stdio_stream(mut output)
 			}
@@ -1690,10 +1691,68 @@ fn (mut s Server) serve_stdio_transport(mut reader io.Reader, mut writer io.Writ
 			return err
 		}
 		if bytes_read == 0 {
+			work.close()
+			handler.wait()!
 			return s.finish_stdio_stream(mut output)
 		}
 		buffer += chunk[..bytes_read].bytestr()
 	}
+}
+
+// handle_stdio_messages handles the client's messages that serve_stdio_transport
+// reads, in the order it reads them, and writes the answers, until `work` is closed.
+// A failed write ends the transport: the rest are read and dropped, and the error is
+// returned.
+fn (mut s Server) handle_stdio_messages(work chan string, mut output StdioOutput, session_id string, transport SessionTransport) ! {
+	for {
+		message := <-work or { return }
+		dispatch_result := s.dispatch_message(message, session_id, transport) or {
+			error_response := Response{
+				error: normalize_response_error(err)
+			}.encode()
+			output.write(mut s, session_id, error_response) or {
+				drain_stdio_messages(work)
+				return err
+			}
+			continue
+		}
+		output.write(mut s, session_id, if dispatch_result.has_response {
+			dispatch_result.response
+		} else {
+			''
+		}) or {
+			drain_stdio_messages(work)
+			return err
+		}
+	}
+}
+
+// drain_stdio_messages reads `work` until it is closed, so that the read loop that
+// fills it never waits on a handler that has stopped.
+fn drain_stdio_messages(work chan string) {
+	for {
+		_ := <-work or { return }
+	}
+}
+
+// deliver_stdio_response delivers `raw` to the server request it answers, when it is
+// the client's answer to one, and reports whether it was. The read loop delivers it
+// itself, at once, as a handler may be waiting for it (handle_stdio_messages).
+fn (mut s Server) deliver_stdio_response(raw string, session_id string) bool {
+	trimmed := raw.trim_space()
+	if trimmed.len == 0 || trimmed[0] != `{` {
+		return false
+	}
+	envelope := decode_envelope(trimmed) or { return false }
+	if envelope.method.len != 0 || is_notification_id(envelope.id) {
+		return false
+	}
+	s.deliver_response(session_id, Response{
+		id:     envelope.id
+		result: envelope.result
+		error:  envelope.error
+	})
+	return true
 }
 
 // finish_stdio_stream closes the transport and terminates any listen stream
@@ -3204,7 +3263,7 @@ fn extract_progress_token(params string) string {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return ''
 	}
-	wrapper := json.decode[MetaParams](trimmed) or { return '' }
+	wrapper := json.decode_standard[MetaParams](trimmed) or { return '' }
 	return wrapper.meta.progress_token.trim_space()
 }
 
@@ -3226,7 +3285,7 @@ fn extract_stateless_meta(params string) StatelessMeta {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return StatelessMeta{}
 	}
-	wrapper := json.decode[MetaParams](trimmed) or { return StatelessMeta{} }
+	wrapper := json.decode_standard[MetaParams](trimmed) or { return StatelessMeta{} }
 	meta := wrapper.meta
 	return StatelessMeta{
 		protocol_version:    meta.protocol_version.trim_space()
@@ -3244,7 +3303,7 @@ fn decode_client_info(raw string) Implementation {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return Implementation{}
 	}
-	return json.decode[Implementation](trimmed) or { Implementation{} }
+	return json.decode_standard[Implementation](trimmed) or { Implementation{} }
 }
 
 fn decode_optional_params[T](raw string) !T {
@@ -3369,19 +3428,16 @@ fn normalize_response_error(err IError) ResponseError {
 }
 
 fn build_sse_response(message string) string {
-	mut lines := []string{}
-	for line in message.split('\n') {
-		lines << 'data: ${line}'
-	}
-	return lines.join('\n') + '\n\n'
+	return http.SSEEvent{
+		data: message
+	}.encode()
 }
 
 fn build_sse_event(event LoggedEvent) string {
-	mut lines := ['id: ${event.id}']
-	for line in event.body.split('\n') {
-		lines << 'data: ${line}'
-	}
-	return lines.join('\n') + '\n\n'
+	return http.SSEEvent{
+		id:   event.id.str()
+		data: event.body
+	}.encode()
 }
 
 fn build_sse_stream(events []LoggedEvent) string {

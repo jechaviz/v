@@ -18,7 +18,7 @@ struct AlignedSumHolder {
 fn test_explicit_sum_references_inherit_variant_alignment() {
 	for i in 0 .. 64 {
 		value := &AlignedSum(SumSmallValue{i})
-		assert usize(voidptr(value)) % 64 == 0
+		assert uint(voidptr(value)) % 64 == 0
 		assert value is SumSmallValue
 		assert value.value == i
 	}
@@ -26,16 +26,16 @@ fn test_explicit_sum_references_inherit_variant_alignment() {
 
 fn test_sum_aliases_and_containing_values_inherit_alignment() {
 	value := &AlignedSumAlias(SumSmallValue{5})
-	assert usize(voidptr(value)) % 64 == 0
+	assert uint(voidptr(value)) % 64 == 0
 	holder := &AlignedSumHolder{ value: SumSmallValue{7} }
-	assert usize(voidptr(holder)) % 64 == 0
+	assert uint(voidptr(holder)) % 64 == 0
 	assert holder.value is SumSmallValue
 	assert holder.value.value == 7
 }
 
 fn test_fixed_arrays_of_sums_inherit_alignment() {
 	values := &[2]AlignedSum{init: SumSmallValue{3}}
-	assert usize(voidptr(values)) % 64 == 0
+	assert uint(voidptr(values)) % 64 == 0
 	for i in 0 .. 2 {
 		assert (*values)[i] is SumSmallValue
 		assert (*values)[i].value == 3
@@ -95,18 +95,19 @@ fn test_fixed_sum_array_conversion_preserves_element_alignment() {
 }
 
 fn test_maps_preserve_sum_alignment_across_storage_operations() {
+	// Checked entry pointers borrow each map only until its next mutation.
 	mut values := map[int]AlignedSum{}
 	for i in 0 .. 40 {
 		values[i] = SumSmallValue{i}
 	}
 	values.reserve(200)
 	for i in 0 .. 40 {
-		assert aligned_sum_value(values[i]) == i
+		assert aligned_sum_value(unsafe { &values[i] or { panic('missing entry') } }) == i
 	}
 	mut cloned := values.clone()
 	values.clear()
 	values[50] = SumSmallValue{50}
-	assert aligned_sum_value(values[50]) == 50
+	assert aligned_sum_value(unsafe { &values[50] or { panic('missing entry') } }) == 50
 	cloned.delete(0)
 	exported := cloned.values()
 	assert exported.len == 39
@@ -116,18 +117,18 @@ fn test_maps_preserve_sum_alignment_across_storage_operations() {
 	mut empty := map[int]AlignedSum{}
 	mut copied_empty := empty.clone()
 	copied_empty[1] = SumSmallValue{51}
-	assert aligned_sum_value(copied_empty[1]) == 51
+	assert aligned_sum_value(unsafe { &copied_empty[1] or { panic('missing entry') } }) == 51
 	moved := empty.move()
 	empty[2] = SumSmallValue{52}
-	assert aligned_sum_value(empty[2]) == 52
+	assert aligned_sum_value(unsafe { &empty[2] or { panic('missing entry') } }) == 52
 	mut reserved := map[int]AlignedSum{}
 	reserved.reserve(100)
 	reserved[1] = SumSmallValue{54}
-	assert aligned_sum_value(reserved[1]) == 54
+	assert aligned_sum_value(unsafe { &reserved[1] or { panic('missing entry') } }) == 54
 	literal := {
 		1: AlignedSum(SumSmallValue{53})
 	}
-	assert aligned_sum_value(literal[1]) == 53
+	assert aligned_sum_value(unsafe { &literal[1] or { panic('missing entry') } }) == 53
 	unsafe {
 		values.free()
 		cloned.free()
@@ -151,5 +152,6 @@ fn test_default_collections_preserve_sum_alignment() {
 	holder.values << SumSmallValue{61}
 	holder.lookup[1] = SumSmallValue{62}
 	assert aligned_sum_value(holder.values[0]) == 61
-	assert aligned_sum_value(holder.lookup[1]) == 62
+	// No map mutation occurs while its entry is borrowed.
+	assert aligned_sum_value(unsafe { &holder.lookup[1] or { panic('missing entry') } }) == 62
 }

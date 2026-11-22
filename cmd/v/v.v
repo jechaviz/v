@@ -114,6 +114,14 @@ fn retry_state(value &RetryState) &RetryState {
 }
 
 fn main() {
+	$if windows {
+		disable_windows_loader_dialogs()
+	}
+	$if prealloc {
+		// The compiler's arenas live until the process ends; the OS reclaims them
+		// with less work than unmapping each block in the exit handler.
+		unsafe { prealloc_keep_memory_at_exit() }
+	}
 	vexe := os.real_path(os.executable())
 	// Ownership helpers reset VEXE for their own tool dispatch, but module cache
 	// isolation must keep identifying the primary compiler that launched them.
@@ -125,7 +133,7 @@ fn main() {
 	}, true)
 	os.setenv('VEXE', vexe, true)
 	os.setenv('VCHILD', 'true', true)
-	mut args := merged_v_args()
+	mut args := remove_obsolete_skip_unused_flag(merged_v_args())
 	if args.len == 0 {
 		run_external_tool(args, -1, 'repl')
 		return
@@ -144,10 +152,6 @@ fn main() {
 	// Reject the removed flag before compatibility fallback or tool dispatch can accept it.
 	if compiler_option_requested(option_args, '-usecache') {
 		eprintln('unknown option `-usecache`; caching is enabled by default, use `-nocache` to disable it')
-		exit(1)
-	}
-	if native_backend_rejected(command, option_args) {
-		eprintln(pref.native_backend_replacement_message)
 		exit(1)
 	}
 	// TinyCC is not a -prod compiler. Refuse the pair before any compiler starts, including the
@@ -214,12 +218,24 @@ fn main() {
 	if command in external_commands
 		|| command in ['new', 'init', 'generate', 'install', 'link', 'list', 'outdated', 'remove',
 			'registry', 'search', 'show', 'unlink', 'update', 'upgrade', 'vlib-docs'] {
+		if command == 'test' {
+			runs := project_test_runs(args, command_index)
+			if runs.len > 1 {
+				exit(run_project_tests(runs))
+			}
+			run_external_tool(runs[0], command_index + runs[0].len - args.len, command)
+			return
+		}
 		run_external_tool(args, command_index, command)
 		return
 	}
 	args = clean_compiler_selection_flags(args)
+	args = with_project_backend(args)
 	if v3_exact_output_fixture_args(args) && '-nocache' !in args {
 		args.prepend('-nocache')
+	}
+	if full_compiler_is_required(compiler_args_before_program(args)) {
+		launch_full_compiler(args)
 	}
 	if ownership_compiler_is_required(compiler_args_before_program(args))
 		&& !ownership_checker_is_compiled() {
@@ -239,6 +255,10 @@ fn race_build_requested(args []string) bool {
 // driver runs the input of `run` and `crun`, a `.vsh` script, and the input that follows
 // `-raw-vsh-tmp-prefix`; `-` is the input that reads the program from stdin.
 fn compiler_option_requested(args []string, option string) bool {
+	return compiler_option_index(args, option) >= 0
+}
+
+fn compiler_option_index(args []string, option string) int {
 	mut option_value_follows := false
 	mut runs_input := false
 	mut input_seen := false
@@ -248,10 +268,10 @@ fn compiler_option_requested(args []string, option string) bool {
 			continue
 		}
 		if is_inline_source_option(arg) {
-			return false
+			return -1
 		}
 		if arg == option {
-			return true
+			return i
 		}
 		if arg in ['-prof', '-profile'] {
 			option_value_follows = v1_fallback_profile_option_consumes_value(args, i)
@@ -267,19 +287,43 @@ fn compiler_option_requested(args []string, option string) bool {
 		if arg.starts_with('-') && arg != '-' {
 			continue
 		}
-		if !input_seen && arg in ['run', 'crun'] {
+		if !input_seen && !runs_input && arg in ['run', 'crun'] {
 			runs_input = true
 			continue
 		}
-		if !input_seen && arg in ['build', 'test'] {
+		if !input_seen && !runs_input && arg in ['build', 'test'] {
 			continue
 		}
 		if runs_input || arg.ends_with('.vsh') {
-			return false
+			return -1
 		}
 		input_seen = true
 	}
-	return false
+	return -1
+}
+
+// remove_obsolete_skip_unused_flag keeps the old spelling as a notice-only no-op.
+// Option values, tool arguments and arguments of the executed program are preserved.
+fn remove_obsolete_skip_unused_flag(args []string) []string {
+	mut result := args.clone()
+	mut noticed := false
+	for {
+		command_index, command := find_command(result)
+		options := if command in external_commands || command == 'help' {
+			result[..command_index]
+		} else {
+			result
+		}
+		index := compiler_option_index(options, '-skip-unused')
+		if index < 0 {
+			return result
+		}
+		if !noticed {
+			eprintln('notice: `-skip-unused` is no longer needed; unused code is skipped by default. Use `-no-skip-unused` to retain it.')
+			noticed = true
+		}
+		result.delete(index)
+	}
 }
 
 fn ownership_checker_is_compiled() bool {
@@ -363,49 +407,55 @@ fn launch_ownership_compiler(args []string) {
 			exit(1)
 		}
 	}
-	compiler_source := os.join_path(vroot, 'cmd', 'v')
 	// A regular V3 compiler is deliberately allowed to create the ownership-enabled
 	// executable. Do not recursively dispatch that bootstrap compilation to itself.
 	if ownership_bootstrap_can_use_current_compiler(args, vroot) {
 		driver.run(args)
 		exit(0)
 	}
+	launch_optional_compiler(vexe, vroot, 'v3_ownership', 'V3 ownership', ownership_compiler_build_args, args)
+}
+
+// launch_optional_compiler shares source validation, locking, and cache publication with tools.
+@[noreturn]
+fn launch_optional_compiler(vexe string, vroot string, name string, description string, build_args []string, args []string) {
+	compiler_source := os.join_path(vroot, 'cmd', 'v')
 	if tool_cache_is_disabled() {
-		run_uncached_ownership_compiler(vexe, compiler_source, args)
+		run_uncached_optional_compiler(vexe, compiler_source, name, description, build_args, args)
 	}
-	entry := tool_cache_entry(vexe, vroot, 'v3_ownership', compiler_source, ownership_compiler_build_args) or {
-		eprintln('cannot find a writable cache for the V3 ownership compiler')
+	entry := tool_cache_entry(vexe, vroot, name, compiler_source, build_args) or {
+		eprintln('cannot find a writable cache for the ${description} compiler')
 		eprintln(err.msg())
 		exit(1)
 	}
 	reason := tool_cache_stale_reason(entry)
 	if reason != '' {
 		if tool_cache_is_verbose() {
-			eprintln('> recompiling `v3_ownership`, because ${reason}')
+			eprintln('> recompiling `${name}`, because ${reason}')
 		}
 		build_tool_binary(vexe, entry) or {
-			eprintln('cannot build the V3 ownership compiler:\n${err.msg().trim_space()}')
+			eprintln('cannot build the ${description} compiler:\n${err.msg().trim_space()}')
 			exit(1)
 		}
 	}
 	exec_cached_tool(entry.binary, args)
 }
 
-// run_uncached_ownership_compiler honours `VTOOLS_NO_CACHE` for the ownership compiler, the way
+// run_uncached_optional_compiler honours `VTOOLS_NO_CACHE` for optional compilers, the way
 // `launch_external_tool` does for the other tools: nothing is read from or written to the tool
 // cache. The compiler is built into a new private folder in `VTMP`, where every compilation
 // already keeps its generated C, run once with `args`, and removed again.
 @[noreturn]
-fn run_uncached_ownership_compiler(vexe string, compiler_source string, args []string) {
+fn run_uncached_optional_compiler(vexe string, compiler_source string, name string, description string, compiler_build_args []string, args []string) {
 	stage_dir := create_tool_cache_stage_dir(os.vtmp_dir()) or {
-		eprintln('cannot build the V3 ownership compiler: ${err.msg()}')
+		eprintln('cannot build the ${description} compiler: ${err.msg()}')
 		exit(1)
 	}
-	binary := os.join_path(stage_dir, 'v3_ownership${tool_exe_suffix()}')
+	binary := os.join_path(stage_dir, '${name}${tool_exe_suffix()}')
 	if tool_cache_is_verbose() {
-		eprintln('> ${tool_cache_disable_env} is set, building `v3_ownership` in `${stage_dir}`')
+		eprintln('> ${tool_cache_disable_env} is set, building `${name}` in `${stage_dir}`')
 	}
-	mut build_args := ownership_compiler_build_args.clone()
+	mut build_args := compiler_build_args.clone()
 	build_args << ['-o', binary, compiler_source]
 	mut environment := os.environ()
 	// As in `build_tool_binary`: the build has to fail loudly rather than retry with the
@@ -419,8 +469,8 @@ fn run_uncached_ownership_compiler(vexe string, compiler_source string, args []s
 	build_code := build.code
 	build.close()
 	if build_code != 0 || !os.is_file(binary) {
-		os.rmdir_all(stage_dir) or {}
-		eprintln('cannot build the V3 ownership compiler')
+		remove_tool_stage_dir(stage_dir)
+		eprintln('cannot build the ${description} compiler')
 		exit(1)
 	}
 	mut compiler := os.new_process(binary)
@@ -428,7 +478,7 @@ fn run_uncached_ownership_compiler(vexe string, compiler_source string, args []s
 	compiler.wait()
 	code := compiler.code
 	compiler.close()
-	os.rmdir_all(stage_dir) or {}
+	remove_tool_stage_dir(stage_dir)
 	exit(code)
 }
 
@@ -600,9 +650,9 @@ fn find_external_tool_source(base string) ?string {
 // file (`v fmt -verify`, `v vet`) are unusable without this.
 fn launch_external_tool(vroot string, tool_name string, tool_source string, prefix_args []string, tool_args []string) {
 	compile_args := external_tool_compile_args(tool_name, prefix_args)
+	build_args := external_tool_build_args(tool_name, prefix_args)
 	if !tool_cache_is_disabled() {
 		vexe := os.real_path(os.executable())
-		build_args := external_tool_build_args(tool_name, prefix_args)
 		if entry := tool_cache_entry(vexe, vroot, tool_name, tool_source, build_args) {
 			reason := tool_cache_stale_reason(entry)
 			if reason == '' {
@@ -635,11 +685,49 @@ fn launch_external_tool(vroot string, tool_name string, tool_source string, pref
 		}
 	}
 	install_external_tool_modules(tool_name, tool_source, compile_args)
-	mut driver_args := []string{}
-	driver_args << compile_args
-	driver_args << ['run', tool_source]
-	driver_args << tool_args
-	driver.run(driver_args)
+	exit(run_uncached_external_tool(os.executable(), tool_name, tool_source, build_args, tool_args))
+}
+
+// run_uncached_external_tool keeps directory inputs from publishing a shared executable
+// beside their sources. Wait for both children so Windows has released their image locks
+// before removing the private build, including when compilation or the tool fails.
+fn run_uncached_external_tool(vexe string, tool_name string, tool_source string, compiler_build_args []string, tool_args []string) int {
+	stage_dir := create_tool_cache_stage_dir(os.vtmp_dir()) or {
+		eprintln('cannot build `${tool_name}`: ${err.msg()}')
+		return 1
+	}
+	defer { remove_tool_stage_dir(stage_dir) }
+	binary := os.join_path(stage_dir, '${tool_name}${tool_exe_suffix()}')
+	mut build_args := compiler_build_args.clone()
+	build_args << ['-o', binary, tool_source]
+	mut environment := os.environ()
+	// The prefix already includes VFLAGS. Keep the original environment for the tool,
+	// but do not prepend the flags twice or retry its build with another compiler.
+	environment['VFLAGS'] = ''
+	environment[v3_no_fallback_env] = '1'
+	mut build := os.new_process(vexe)
+	build.set_args(build_args)
+	build.set_environment(environment)
+	build.wait()
+	build_code := build.code
+	build.close()
+	if build_code != 0 {
+		return build_code
+	}
+	if !os.is_file(binary) {
+		eprintln('compiler exited successfully but did not produce `${binary}`')
+		return 1
+	}
+	$if windows {
+		// `v up` must defer wiping VTMP until its executable has been closed too.
+		return run_windows_cached_tool(binary, tool_args)
+	}
+	mut tool := os.new_process(binary)
+	tool.set_args(tool_args)
+	tool.wait()
+	code := tool.code
+	tool.close()
+	return code
 }
 
 // install_external_tool_modules installs the modules from outside vlib that a tool imports,
@@ -668,9 +756,9 @@ fn install_external_tool_modules(tool_name string, tool_source string, compile_a
 // they can start even when libgc cannot allocate executable pages or cannot be loaded.
 fn external_tool_compile_args(tool_name string, prefix_args []string) []string {
 	mut compile_args := clean_compiler_selection_flags(prefix_args)
-	if tool_name in ['vfmt', 'vself'] {
-		// Backend/target options describe formatting rules or the replacement
-		// compiler. The launcher helper itself must run on the host C backend.
+	if tool_name in ['vfmt', 'vself', 'vtest'] {
+		// Backend/target options describe formatting rules, the replacement
+		// compiler, or test programs. Build the helper for the host C backend.
 		_, native_args := split_tool_backend_args(compile_args)
 		compile_args = external_tool_args_without_target(native_args)
 	}
@@ -712,9 +800,15 @@ fn external_tool_args_without_prod(args []string) []string {
 fn external_tool_args_without_target(args []string) []string {
 	mut result := []string{cap: args.len}
 	mut skip_target_value := false
-	for arg in args {
+	mut value_follows := false
+	for i, arg in args {
 		if skip_target_value {
 			skip_target_value = false
+			continue
+		}
+		if value_follows {
+			result << arg
+			value_follows = false
 			continue
 		}
 		if arg in ['-os', '-arch'] {
@@ -725,6 +819,11 @@ fn external_tool_args_without_target(args []string) []string {
 			continue
 		}
 		result << arg
+		value_follows = if arg in ['-prof', '-profile'] {
+			v1_fallback_profile_option_consumes_value(args, i)
+		} else {
+			arg == '-cf' || pref.option_may_consume_value(arg)
+		}
 	}
 	return result
 }
@@ -733,8 +832,12 @@ fn split_tool_backend_args(args []string) ([]string, []string) {
 	mut backend_args := []string{}
 	mut other_args := []string{}
 	mut backend_value_follows := false
-	for arg in args {
-		if backend_value_follows {
+	mut value_follows := false
+	for i, arg in args {
+		if value_follows {
+			other_args << arg
+			value_follows = false
+		} else if backend_value_follows {
 			backend_args << arg
 			backend_value_follows = false
 		} else if arg in ['-b', '-backend'] {
@@ -742,8 +845,15 @@ fn split_tool_backend_args(args []string) ([]string, []string) {
 			backend_value_follows = true
 		} else if arg.starts_with('-b=') || arg.starts_with('-backend=') {
 			backend_args << arg
+		} else if arg == '-native' {
+			backend_args << ['-b', 'native']
 		} else {
 			other_args << arg
+			value_follows = if arg in ['-prof', '-profile'] {
+				v1_fallback_profile_option_consumes_value(args, i)
+			} else {
+				arg == '-cf' || pref.option_may_consume_value(arg)
+			}
 		}
 	}
 	return backend_args, other_args
@@ -771,10 +881,11 @@ fn external_tool_args_without_gc(args []string) []string {
 
 // external_tool_build_args keeps compiler options that affect a tool binary while dropping
 // modes that deliberately do not produce one. Those modes still apply to the requested tool
-// command, but passing `-check` to the private cache build makes the compiler exit successfully
+// command, but passing `-check` to the private tool build makes the compiler exit successfully
 // without creating the executable that the launcher must run.
 fn external_tool_build_args(tool_name string, prefix_args []string) []string {
-	return external_tool_compile_args(tool_name, prefix_args).filter(it !in ['-check', '-c'])
+	return external_tool_compile_args(tool_name, prefix_args).filter(it !in ['-check', '-check-syntax',
+		'-c'])
 }
 
 fn print_help(args []string, command_index int) {
@@ -903,7 +1014,7 @@ fn launch_v1(args []string, reason string, report_state RetryState) {
 	if diagnostics != '' {
 		eprint(diagnostics)
 	}
-	fallback := ensure_v1_fallback(reason, vls_mode) or {
+	fallback := ensure_v1_fallback(reason, transparent_fixture_fallback) or {
 		report_v3_fallback_unavailable(args, reason, report_state, err.msg(), diagnostics != '')
 		exit(1)
 	}
@@ -1158,7 +1269,9 @@ fn v1_fallback_selected_backend(args []string) string {
 
 fn selected_backend(args []string, include_compile_backends bool) string {
 	mut backend := 'c'
+	mut target_arch := pref.host_arch()
 	mut backend_value_follows := false
+	mut arch_value_follows := false
 	mut option_value_follows := false
 	for i, arg in args {
 		if backend_value_follows {
@@ -1166,8 +1279,21 @@ fn selected_backend(args []string, include_compile_backends bool) string {
 			backend_value_follows = false
 			continue
 		}
+		if arch_value_follows {
+			target_arch = arg
+			arch_value_follows = false
+			continue
+		}
 		if option_value_follows {
 			option_value_follows = false
+			continue
+		}
+		if arg == '-arch' {
+			arch_value_follows = true
+			continue
+		}
+		if arg == '-native' {
+			backend = 'native'
 			continue
 		}
 		if arg in ['-b', '-backend']
@@ -1192,7 +1318,11 @@ fn selected_backend(args []string, include_compile_backends bool) string {
 			option_value_follows = true
 		}
 	}
-	return if backend in ['js_browser', 'js_node'] { 'js' } else { backend }
+	return match backend {
+		'js_browser', 'js_node' { 'js' }
+		'native' { pref.native_backend_for_arch(target_arch) }
+		else { backend }
+	}
 }
 
 // v1_fallback_profile_option_consumes_value mirrors the driver's compatibility
@@ -1366,8 +1496,8 @@ fn ensure_v1_fallback(reason string, quiet_install bool) !string {
 		process.set_environment(v1_fallback_make_environment(os.real_path(os.executable()), cache_parent, cached_launcher))
 		process.set_work_folder(vroot)
 		if quiet_install {
-			// Mini-VLS responses use the diagnostic stream. Keep installer progress
-			// out of that protocol, but retain it if installation fails.
+			// Mini-VLS responses and exact-output fixtures use the diagnostic stream.
+			// Keep installer progress out of it, but retain it if installation fails.
 			process.set_redirect_stdio_merged()
 			process.run()
 			install_output = process.stdout_slurp()
@@ -1570,15 +1700,4 @@ fn v1_fallback_make_hint() string {
 		return 'On Windows, install GNU make in MSYS2 (`make` or `mingw32-make`) and put its tools, including `sh`, on PATH.'
 	}
 	return 'Install make.'
-}
-
-// native_backend_rejected reports whether the removed `-b native` backend has to
-// be refused for `command`. `vfmt` is the one tool that still accepts the alias,
-// because it maps `native` onto the C formatter, so the launcher must let it
-// through instead of rejecting the flag before the tool ever sees it.
-fn native_backend_rejected(command string, option_args []string) bool {
-	if command == 'fmt' {
-		return false
-	}
-	return selected_backend(compiler_args_before_program(option_args), false) == 'native'
 }

@@ -1,25 +1,10 @@
 name: Websockets CI
 
 on:
-  push:
-    branches:
-      - master
-    paths-ignore:
-      - '**.md'
-      - '**.yml'
-      - '!**/websockets_ci.yml'
-      - 'cmd/tools/**'
-      - '!cmd/tools/builders/**.v'
-  pull_request:
-    paths-ignore:
-      - '**.md'
-      - '**.yml'
-      - '!**/websockets_ci.yml'
-      - 'cmd/tools/**'
-      - '!cmd/tools/builders/**.v'
+  workflow_call:
 
 concurrency:
-  group: websockets-${{ github.workflow }}-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
+  group: websockets-websockets_ci-${{ github.ref == 'refs/heads/master' && github.sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -37,11 +22,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/cache-apt-packages-action
       - name: Build v
+        uses: ./.github/actions/setup-v
+      - name: Expose the bundled TCC
         run: |
           echo "$VFLAGS"
           sudo ln -s "$PWD/thirdparty/tcc/tcc.exe" /usr/local/bin/tcc ## TODO: remove
-          make -j4 && ./v symlink
-          ./v -g -o v cmd/v
       - name: Install dependencies
         run: v retry -- sudo apt install --quiet -y libssl-dev
       - name: v doctor
@@ -74,9 +59,11 @@ jobs:
       - name: Copy reports wss
         run: docker cp autobahn_server_wss:/reports ${{github.workspace}}/reports_wss
       - name: Test success
-        run: docker exec autobahn_server "python" "/check_results.py"
+        run: |
+          ./v -silent test cmd/tools/check_autobahn_results/
+          ./v run cmd/tools/check_autobahn_results/main.v ${{github.workspace}}/reports
       - name: Test success WSS
-        run: docker exec autobahn_server_wss "python" "/check_results.py"
+        run: ./v run cmd/tools/check_autobahn_results/main.v ${{github.workspace}}/reports_wss --clients-only
 
       - name: Publish all reports
         uses: actions/upload-artifact@v7

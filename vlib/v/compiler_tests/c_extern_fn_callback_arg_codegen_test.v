@@ -53,8 +53,8 @@ static int native_register_const_int(int (*callback)(const unsigned char *, int)
 
 #insert "${header}"
 
-fn C.native_send(voidptr, &u8, usize) i32
-fn C.native_register(fn (voidptr, &u8, usize) i32) i32
+fn C.native_send(voidptr, &u8, uint) i32
+fn C.native_register(fn (voidptr, &u8, uint) i32) i32
 fn C.native_send_int(voidptr, &u8, int) i32
 fn C.native_register_int(fn (voidptr, &u8, int) i32) i32
 
@@ -62,7 +62,7 @@ type NativeConstIntCallback = fn (const_buf &u8, len int) int
 
 fn C.native_register_const_int(NativeConstIntCallback) int
 
-fn v_send(ctx voidptr, buf &u8, len usize) i32 {
+fn v_send(ctx voidptr, buf &u8, len uint) i32 {
 	return i32(len) + i32(unsafe { buf[0] }) + i32(ctx != unsafe { nil })
 }
 
@@ -92,7 +92,10 @@ fn test_c_extern_fn_callback_arg_is_not_cast() {
 	src := extern_cb_write_source()
 	c_path := src + '.c'
 	header := src + '.h'
-	exe := src + '.out'
+	mut exe := src + '.out'
+	$if windows {
+		exe += '.exe'
+	}
 	defer {
 		os.rm(v3_bin) or {}
 		os.rm(src) or {}
@@ -134,6 +137,7 @@ fn test_c_extern_fn_callback_arg_is_not_cast() {
 
 	build_program := os.exec([v3_bin, '-o', exe, '${src}'])
 	assert build_program.exit_code == 0, build_program.output
+	assert os.is_file(exe), 'compiler did not produce ${exe}: ${build_program.output}'
 	run := os.exec([exe])
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space().split_into_lines() == ['8', '8', '8', '8', '3', '3', '2', '9']

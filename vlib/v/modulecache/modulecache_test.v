@@ -152,11 +152,46 @@ fn test_cached_relative_flag_paths_preserve_path_selection_expressions() {
 fn test_cached_dependency_inputs_restore_empty_variable_value() {
 	expected_head := 'format=test\n'
 	stamp := expected_head + 'dependency=fixed\tvalue\n' + 'dependency=external-root-owner:c:0\t\n'
-	restored := cached_dependency_inputs_from_stamp(stamp, expected_head, {
+	restored := cached_dependency_inputs_from_stamp('', stamp, expected_head, {
 		'fixed': 'value'
 	}, ['external-root-owner:']) or { panic('expected cache dependency restore') }
 	assert 'external-root-owner:c:0' in restored
 	assert restored['external-root-owner:c:0'] == ''
+}
+
+// Stamps name the headers in the cache relative to it, so a copy of the cache at
+// another path stays valid, while a changed header still invalidates it.
+fn test_object_stamp_stays_valid_in_a_copy_of_the_cache() {
+	root := os.join_path(os.vtmp_dir(), 'v3_modulecache_relocated_${os.getpid()}')
+	os.rmdir_all(root) or {}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	original := os.join_path(root, 'original')
+	copy := os.join_path(root, 'copy')
+	os.mkdir_all(original)!
+	os.write_file(os.join_path(original, 'dep.vh'), 'pub fn f()\n')!
+	signature := file_signature(os.join_path(original, 'dep.vh'))
+	stamp := object_entry_stamp(original, 'salt', 'source', {
+		os.join_path(original, 'dep.vh'): signature
+	}, 'compile')
+	assert stamp.contains('dependency=${cache_dir_dependency_prefix}dep.vh\t')
+	assert !stamp.contains(original)
+	expected := entry_stamp('salt', 'source')
+	assert object_stamp_valid(original, stamp, expected)
+	os.cp_all(original, copy, true)!
+	os.rmdir_all(original)!
+	assert object_stamp_valid(copy, stamp, expected)
+	assert object_stamp_dependencies_match(copy, stamp, {
+		os.join_path(copy, 'dep.vh'): signature
+	})
+	assert cgen_entry_stamp(original, 'salt', 'source', {
+		os.join_path(original, 'dep.vh'): signature
+	}, 'generation') == cgen_entry_stamp(copy, 'salt', 'source', {
+		os.join_path(copy, 'dep.vh'): signature
+	}, 'generation')
+	os.write_file(os.join_path(copy, 'dep.vh'), 'pub fn f(x int)\n')!
+	assert !object_stamp_valid(copy, stamp, expected)
 }
 
 fn test_native_declaration_api_macro_definition_is_not_localized() {
@@ -254,11 +289,11 @@ static string _v3_lit_1_44bd54d473cd3d44 = {"/", 1, 1};
 fn test_cached_runtime_literal_rewrite_preserves_const_storage_and_sharing() {
 	old_symbol := cached_c_string_symbol('cold')
 	new_symbol := cached_c_string_symbol('done')
-	source := 'static const string ${old_symbol} = {"cold", 4, 1};\n${c_body_begin}\nvoid main(void) { use(${old_symbol}); use(${old_symbol}); }\n'
+	source := 'static const string ${old_symbol} = {(u8*)"cold", 4, 1};\n${c_body_begin}\nvoid main(void) { use(${old_symbol}); use(${old_symbol}); }\n'
 	rewritten := rewrite_cached_runtime_strings(source, ['cold', 'cold'], ['done', 'done']) or {
 		panic('expected both occurrences of the shared literal to be rewritten')
 	}
-	definition := 'static const string ${new_symbol} = {"done", 4, 1};'
+	definition := 'static const string ${new_symbol} = {(u8*)"done", 4, 1};'
 	assert rewritten.count(definition) == 1
 	assert !rewritten.contains('"cold"')
 	assert !rewritten.contains(old_symbol)
@@ -643,170 +678,6 @@ fn test_cached_source_signature_keeps_per_file_sha256_digests() {
 	assert cached.source_digests == details.source_digests
 }
 
-fn test_cached_source_signature_tracks_vml_inputs() {
-	root := os.join_path(os.vtmp_dir(), 'v3_modulecache_vml_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	source := os.join_path(root, 'main.v')
-	vml := os.join_path(root, 'form.vml')
-	os.write_file(source, "module main\n\nfn build() { _ = \$vml('form.vml') }\n")!
-	os.write_file(vml, 'Label { text: "A" }')!
-	cache_dir := os.join_path(root, 'cache')
-
-	first := cached_source_signature(cache_dir, 'vml', [source])
-	assert first.len > 0
-	assert source_signature_details([source], '', '').cacheable
-	os.write_file(vml, 'Label { text: "Changed" }')!
-	second := cached_source_signature(cache_dir, 'vml', [source])
-	assert second.len > 0
-	assert second != first
-	ignored_paths, ignored_lookups, ignored_candidates, ignored_unresolved := compile_time_vml_paths('// \$vml(\'ignored.vml\')\nconst s = "\$vml(\'also_ignored.vml\')"', source)
-	assert ignored_paths.len == 0
-	assert ignored_lookups.len == 0
-	assert ignored_candidates.len == 0
-	assert !ignored_unresolved
-
-	os.write_file(source, "module main\n\nconst form_path = 'form.vml'\nfn build() { _ = \$vml(form_path) }\n")!
-	before_cache_entries := os.ls(cache_dir)!.len
-	dynamic := cached_source_signature_details_with_build_values(cache_dir, 'dynamic-vml', [
-		source,
-	], '', '')
-	assert dynamic.signature.len > 0
-	assert !dynamic.cacheable
-	assert os.ls(cache_dir)!.len == before_cache_entries
-	dynamic_paths, dynamic_lookups, dynamic_candidates, dynamic_unresolved := compile_time_vml_paths(os.read_file(source)!, source)
-	assert dynamic_paths.len == 0
-	assert dynamic_lookups.len == 0
-	assert dynamic_candidates.len == 0
-	assert dynamic_unresolved
-	concat_paths, concat_lookups, concat_candidates, concat_unresolved := compile_time_vml_paths("fn build() { _ = \$vml(template_dir + '/form.vml') }", source)
-	assert concat_paths.len == 0
-	assert concat_lookups.len == 0
-	assert concat_candidates.len == 0
-	assert concat_unresolved
-	os.write_file(os.join_path(root, 'form'), 'not the selected template')!
-	os.write_file(source, "module main\n\nfn build() { _ = \$vml('form' + '.vml') }\n")!
-	literal_concat := source_signature_details([source], '', '')
-	assert literal_concat.signature.len > 0
-	assert !literal_concat.cacheable
-	literal_paths, literal_lookups, literal_candidates, literal_unresolved := compile_time_vml_paths(os.read_file(source)!, source)
-	assert literal_paths.len == 0
-	assert literal_lookups.len == 0
-	assert literal_candidates.len == 0
-	assert literal_unresolved
-	manager := Manager{
-		dir:     os.join_path(root, 'module-cache')
-		enabled: true
-		salt:    'dynamic-vml-test'
-	}
-	manager.write_header('dynamic_vml', [source], '// generated header')!
-	if _ := manager.valid_header('dynamic_vml', [source]) {
-		assert false, 'an unresolved compile-time VML path must disable cache reuse'
-	}
-}
-
-fn test_vml_signature_scanner_preserves_raw_paths() {
-	call := r'$' + r"vml(r'C:\views\form.vml')"
-	raw_path, next_pos, ok, is_raw := signature_string_call_arg(call, 4)
-	assert ok
-	assert is_raw
-	assert next_pos == call.len
-	assert raw_path == r'C:\views\form.vml'
-
-	target, expected_candidates := resolve_signature_vml_path(raw_path, @FILE)
-	paths, lookups, candidates, unresolved := compile_time_vml_paths(call, @FILE)
-	assert paths == [os.real_path(target)]
-	assert lookups == [target]
-	assert candidates == expected_candidates.map(os.real_path(it))
-	assert !unresolved
-
-	root := os.join_path(os.vtmp_dir(), 'v3_modulecache_vml_raw_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	source := os.join_path(root, 'main.v')
-	relative_call := r'$' + r"vml(r'views\form.vml')"
-	os.write_file(source, 'module main\n\nfn build() { _ = ' + relative_call + ' }\n')!
-	vml_path, _ := resolve_signature_vml_path(r'views\form.vml', source)
-	os.mkdir_all(os.dir(vml_path))!
-	os.write_file(vml_path, 'Label { text: "Raw" }')!
-	cache_dir := os.join_path(root, 'cache')
-	first := cached_source_signature(cache_dir, 'vml-raw', [source])
-	assert first.len > 0
-	assert source_signature_details([source], '', '').cacheable
-	assert cached_source_signature(cache_dir, 'vml-raw', [source]) == first
-}
-
-fn test_cached_source_signature_tracks_shadowing_vml_paths() {
-	root := os.join_path(os.vtmp_dir(), 'v3_modulecache_vml_shadow_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(os.join_path(root, 'templates')) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	source := os.join_path(root, 'main.v')
-	direct_vml := os.join_path(root, 'form.vml')
-	direct_candidate := os.join_path(os.real_path(root), 'form.vml')
-	template_vml := os.join_path(root, 'templates', 'form.vml')
-	os.write_file(source, "module main\n\nfn build() { _ = \$vml('form.vml') }\n")!
-	os.write_file(template_vml, 'Label { text: "Template" }')!
-	cache_dir := os.join_path(root, 'cache')
-
-	first := cached_source_signature(cache_dir, 'vml-shadow', [source])
-	assert first.len > 0
-	paths, lookups, candidates, unresolved := compile_time_vml_paths(os.read_file(source)!, source)
-	assert paths == [os.real_path(template_vml)]
-	assert lookups == [os.join_path(os.real_path(root), 'templates', 'form.vml')]
-	assert candidates == [direct_candidate]
-	assert !unresolved
-	details := source_signature_details([source], '', '')
-	assert details.validation.any(it == 'vmlcandidate=${direct_candidate}\tmissing')
-
-	os.write_file(direct_vml, 'Label { text: "Direct" }')!
-	second := cached_source_signature(cache_dir, 'vml-shadow', [source])
-	assert second.len > 0
-	assert second != first
-	shadowing_paths, shadowing_lookups, shadowing_candidates, _ := compile_time_vml_paths(os.read_file(source)!, source)
-	assert shadowing_paths == [os.real_path(direct_vml)]
-	assert shadowing_lookups == [direct_candidate]
-	assert shadowing_candidates.len == 0
-}
-
-fn test_cached_source_signature_tracks_vml_symlink_target() {
-	root := os.join_path(os.vtmp_dir(), 'v3_modulecache_vml_symlink_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	source := os.join_path(root, 'main.v')
-	first_target := os.join_path(root, 'first.vml')
-	second_target := os.join_path(root, 'second.vml')
-	vml_link := os.join_path(root, 'form.vml')
-	os.write_file(source, "module main\n\nfn build() { _ = \$vml('form.vml') }\n")!
-	os.write_file(first_target, 'Label { text: "First" }')!
-	os.write_file(second_target, 'Label { text: "Second" }')!
-	os.symlink(first_target, vml_link) or { return }
-	cache_dir := os.join_path(root, 'cache')
-
-	first := cached_source_signature(cache_dir, 'vml-symlink', [source])
-	assert first.len > 0
-	lookup_path := os.join_path(os.real_path(root), 'form.vml')
-	details := source_signature_details([source], '', '')
-	assert details.validation.any(it.starts_with('vmllookup=${lookup_path}\t${os.real_path(first_target)}\t'))
-
-	os.rm(vml_link)!
-	os.symlink(second_target, vml_link)!
-	second := cached_source_signature(cache_dir, 'vml-symlink', [source])
-	assert second.len > 0
-	assert second != first
-}
-
 // without_file_metadata makes file_metadata_signature report nothing for
 // `paths`, as it does for a file without a usable identity, and returns the
 // previous setting for restore_file_metadata.
@@ -832,9 +703,9 @@ fn test_file_change_signature_falls_back_to_the_contents() {
 	defer {
 		os.rmdir_all(root) or {}
 	}
-	with_metadata := os.join_path(root, 'with_metadata.vml')
-	without_metadata := os.join_path(root, 'without_metadata.vml')
-	absent := os.join_path(root, 'absent.vml')
+	with_metadata := os.join_path(root, 'with_metadata.txt')
+	without_metadata := os.join_path(root, 'without_metadata.txt')
+	absent := os.join_path(root, 'absent.txt')
 	os.write_file(with_metadata, 'first')!
 	os.write_file(without_metadata, 'first')!
 	old, was_set := without_file_metadata([without_metadata, absent])
@@ -852,45 +723,6 @@ fn test_file_change_signature_falls_back_to_the_contents() {
 	assert file_change_signature(absent) == 'missing'
 	os.write_file(absent, 'appeared')!
 	assert !file_change_signature_matches(absent, 'missing')
-}
-
-// A source file on a file system with file identities can depend on inputs on one
-// without them. Edits to those inputs, and inputs that appear there, must still
-// invalidate the memoized source signature.
-fn test_cached_source_signature_tracks_vml_inputs_without_file_metadata() {
-	root := os.join_path(os.vtmp_dir(), 'v3_modulecache_vml_no_metadata_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(os.join_path(root, 'templates')) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	source := os.join_path(root, 'main.v')
-	template_vml := os.join_path(root, 'templates', 'form.vml')
-	direct_vml := os.join_path(root, 'form.vml')
-	os.write_file(source, "module main\n\nfn build() { _ = \$vml('form.vml') }\n")!
-	os.write_file(template_vml, 'Label { text: "First" }')!
-	old, was_set := without_file_metadata([template_vml, direct_vml])
-	defer {
-		restore_file_metadata(old, was_set)
-	}
-	assert file_metadata_signature(source) != ''
-	assert file_metadata_signature(template_vml) == ''
-	cache_dir := os.join_path(root, 'cache')
-
-	first := cached_source_signature(cache_dir, 'vml-no-metadata', [source])
-	assert first.len > 0
-	assert source_signature_details([source], '', '').cacheable
-	assert cached_source_signature(cache_dir, 'vml-no-metadata', [source]) == first
-
-	os.write_file(template_vml, 'Label { text: "Other" }')!
-	second := cached_source_signature(cache_dir, 'vml-no-metadata', [source])
-	assert second.len > 0
-	assert second != first
-
-	os.write_file(direct_vml, 'Label { text: "Direct" }')!
-	third := cached_source_signature(cache_dir, 'vml-no-metadata', [source])
-	assert third.len > 0
-	assert third != second
 }
 
 fn test_cached_source_signature_tracks_vmod_edits_without_file_metadata() {
@@ -931,20 +763,15 @@ fn test_cached_source_signature_tracks_edits_within_a_coarse_timestamp_step() {
 		os.rmdir_all(root) or {}
 	}
 	source := os.join_path(root, 'main.v')
-	template_vml := os.join_path(root, 'form.vml')
-	os.write_file(source, "module main\n\nfn build() { _ = \$vml('form.vml') }\n")!
-	old_time := time.utc().unix() - 600
-	os.utime(source, old_time, old_time)!
-	assert file_metadata_signature(source) != ''
 	step := time.utc().unix()
-	os.write_file(template_vml, 'Label { text: "First" }')!
-	os.utime(template_vml, step, step)!
+	os.write_file(source, "module main\n\nconst label = 'First'\n")!
+	os.utime(source, step, step)!
 	cache_dir := os.join_path(root, 'cache')
 
 	first := cached_source_signature(cache_dir, 'coarse-mtime', [source])
 	assert first.len > 0
-	os.write_file(template_vml, 'Label { text: "Other" }')!
-	os.utime(template_vml, step, step)!
+	os.write_file(source, "module main\n\nconst label = 'Other'\n")!
+	os.utime(source, step, step)!
 	second := cached_source_signature(cache_dir, 'coarse-mtime', [source])
 	assert second.len > 0
 	assert second != first
@@ -1212,6 +1039,28 @@ fn header_of_source(root string, name string, source string) string {
 	assert p.diagnostics.len == 0, p.diagnostics.str()
 	tc := vtypes.TypeChecker.new(a)
 	return module_header(a, &tc, name, '', map[string]string{})
+}
+
+fn test_cached_struct_c_string_default_remains_a_c_string() ! {
+	root := os.join_path(os.vtmp_dir(), 'cached_c_string_${os.getpid()}')
+	os.mkdir_all(root)!
+	defer { os.rmdir_all(root) or {} }
+	header := header_of_source(root, 'selector', "module selector\npub struct Options {\npub:\n selector &char = c'#canvas'\n}\n")
+	assert header.contains('c"#canvas"'), header
+	path := os.join_path(root, 'selector.vh')
+	os.write_file(path, header)!
+	mut p := parser.Parser.new(pref.new_preferences())
+	a := p.parse_file(path)
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	assert a.nodes.any(it.kind == .char_literal && it.value == 'c:#canvas')
+}
+
+fn test_cached_c_string_spelling_keeps_escapes_and_quotes() {
+	assert c_string_expr_text(r'\0') == r'c"\0"'
+	assert c_string_expr_text(r'\\') == r'c"\\"'
+	assert c_string_expr_text("it's") == 'c"it\'s"'
+	assert c_string_expr_text(r"it\'s") == 'c"it\'s"'
+	assert c_string_expr_text('say "hi"') == r'c"say \"hi\""'
 }
 
 fn test_cached_struct_field_attributes_round_trip_without_warnings() ! {

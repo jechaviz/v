@@ -51,28 +51,53 @@ fn fastc_c_module_name(module_name string) string {
 // query, allocating each candidate's C spelling on the way; that scan dominated
 // selfhost code generation. The first key registered for a spelling wins,
 // matching the old first-match scan over the insertion-ordered key list.
-fn fastc_declared_type_c_names(declared_types map[string]bool) flat.TypeTextBindings {
+fn fastc_declared_type_c_names(declared_types map[u32]bool) flat.TypeTextBindings {
 	mut index := flat.TypeTextBindings{}
 	for key in declared_types.keys() {
-		c_name := fastc_c_declared_type_name(key)
+		c_name := fastc_c_declared_type_name(flat.source_type_name(key))
 		if !index.contains(c_name) {
-			index.set(c_name, key)
+			index.set_id(c_name, key)
 		}
 	}
 	return index
 }
 
-fn fastc_declared_type_key_by_name(declared_types map[string]bool) flat.TypeTextBindings {
-	mut index := flat.TypeTextBindings{}
+fn fastc_declared_type_key_by_name(declared_types map[u32]bool) flat.SourceTypeBindings {
+	mut index := flat.SourceTypeBindings{}
 	for key in declared_types.keys() {
-		name := key.all_after_last('.')
+		name := flat.source_type_id(flat.source_type_name(key).all_after_last('.'))
 		if index.contains(name) {
 			index.set_id(name, 0)
 		} else {
-			index.set(name, key)
+			index.set_id(name, key)
 		}
 	}
 	return index
+}
+
+// Lookup-only scanner probes must not retain spellings that are not declared.
+@[inline]
+fn fastc_source_type_key_exists(types map[u32]bool, name string) bool {
+	id := flat.source_type_existing_id(name) or { return false }
+	return id in types
+}
+
+@[inline]
+fn fastc_source_type_key_value(types map[u32]bool, name string) bool {
+	id := flat.source_type_existing_id(name) or { return false }
+	return types[id]
+}
+
+@[inline]
+fn fastc_declared_kind_exists(kinds map[u32]FastcDeclaredTypeKind, name string) bool {
+	id := flat.source_type_existing_id(name) or { return false }
+	return id in kinds
+}
+
+@[inline]
+fn fastc_declared_kind_value(kinds map[u32]FastcDeclaredTypeKind, name string) FastcDeclaredTypeKind {
+	id := flat.source_type_existing_id(name) or { return .struct_ }
+	return kinds[id]
 }
 
 fn fastc_function_key(module_name string, name string) string {
@@ -105,7 +130,7 @@ fn fastc_c_global_name(key string) string {
 	if key == 'byte' {
 		return 'main__byte'
 	}
-	return fastc_c_identifier(key.replace('.', '__'))
+	return fastc_c_value_identifier(key.replace('.', '__'))
 }
 
 fn fastc_c_function_name(module_name string, name string) string {
@@ -146,7 +171,18 @@ fn (g &Parser) unqualified_function_key(name string) string {
 // site. The mapping does not depend on the parser's context, so the memo
 // is never reset.
 fn (g &Parser) c_function_name_for_key(key string) string {
+	if cached := g.c_function_name_memo[key] {
+		return cached
+	}
 	return g.c_function_name_or(key, fastc_c_function_name_for_key(key))
+}
+
+// c_method_name formats the conventional spelling only on a memo miss.
+fn (g &Parser) c_method_name(key string, module_name string, receiver_type string, name string) string {
+	if cached := g.c_function_name_memo[key] {
+		return cached
+	}
+	return g.c_function_name_or(key, fastc_method_c_name(module_name, receiver_type, name))
 }
 
 // c_function_name_or resolves the C symbol of function `key` for both its
@@ -158,7 +194,9 @@ fn (g &Parser) c_function_name_or(key string, conventional string) string {
 	if cached := g.c_function_name_memo[key] {
 		return cached
 	}
-	c_name := if key == 'main' && !g.prefs.is_test {
+	c_name := if key in g.globals && key in g.functions && g.functions[key].is_global {
+		g.globals[key]
+	} else if key == 'main' && !g.prefs.is_test {
 		fastc_c_main_name(g.prefs)
 	} else if compact_name := g.function_c_names[key] {
 		compact_name
@@ -195,7 +233,8 @@ fn fastc_signature_c_name(key string, signature FastcFunctionSignature) string {
 	}
 	name := key.all_after_last('.')
 	prefix := key.all_before_last('.')
-	return if prefix == '' || prefix == signature.module_name {
+	// An undotted key is a main-module function: `all_before_last` returns it whole.
+	return if !key.contains('.') || prefix == '' || prefix == signature.module_name {
 		fastc_c_function_name(signature.module_name, name)
 	} else {
 		fastc_method_c_name(signature.module_name, fastc_c_declared_type_name(prefix), name)
@@ -223,9 +262,9 @@ fn fastc_c_function_name_for_key(key string) string {
 	return c_name
 }
 
-fn fastc_disabled_call_expression(return_type string) string {
-	if return_type in ['', 'void'] {
+fn fastc_disabled_call_expression(return_type u32) string {
+	if return_type in [u32(0), flat.source_type_void] {
 		return '((void)0)'
 	}
-	return '((${return_type}){0})'
+	return '((${flat.source_type_name(return_type)}){0})'
 }

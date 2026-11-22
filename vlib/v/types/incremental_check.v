@@ -375,6 +375,51 @@ fn (tc &TypeChecker) incremental_write_tree(mut b strings.Builder, root flat.Nod
 	}
 }
 
+// incremental_legacy_node_params renders lowered source identities in their historical marker slots.
+// Cache signatures depend on spelling bytes, never on process-local source ID allocation order.
+fn incremental_legacy_node_params(node &flat.Node) []string {
+	if node.payload == 0 {
+		return []string{}
+	}
+	payload := node.payload_ptr()
+	params := payload.generic_params
+	if payload.fn_value_type == 0 && payload.generated_variant_type == 0 && payload.mut_optional_arg_view_type == 0 {
+		return params
+	}
+	mut rendered := []string{cap: params.len + 6}
+	mut fn_seen := false
+	mut variant_seen := false
+	mut optional_seen := false
+	for param in params {
+		rendered << param
+		if param == '__v3_comptime_method_selector' && payload.fn_value_type != 0 {
+			rendered << '__v3_comptime_method_selector_fn_type:' + flat.source_type_name(payload.fn_value_type)
+			fn_seen = true
+		} else if param == '__v3_generated_variant_access' && payload.generated_variant_type != 0 {
+			rendered << flat.source_type_name(payload.generated_variant_type)
+			variant_seen = true
+		} else if param == '__v3_mut_optional_arg' && payload.mut_optional_arg_view_type != 0 {
+			rendered << flat.source_type_name(payload.mut_optional_arg_view_type)
+			optional_seen = true
+		}
+	}
+	// Keep missing recognition markers distinct from marker-bearing metadata.
+	// The reserved tags contain a colon so ordinary generic names cannot match them.
+	if payload.fn_value_type != 0 && !fn_seen {
+		rendered << '__v3_unmarked_fn_value_type:'
+		rendered << '__v3_comptime_method_selector_fn_type:' + flat.source_type_name(payload.fn_value_type)
+	}
+	if payload.generated_variant_type != 0 && !variant_seen {
+		rendered << '__v3_unmarked_generated_variant_type:'
+		rendered << flat.source_type_name(payload.generated_variant_type)
+	}
+	if payload.mut_optional_arg_view_type != 0 && !optional_seen {
+		rendered << '__v3_unmarked_mut_optional_arg_view_type:'
+		rendered << flat.source_type_name(payload.mut_optional_arg_view_type)
+	}
+	return rendered
+}
+
 // incremental_write_node writes into `b` what the node `node` holds, with
 // `children` children that count, but its place and where its children are.
 fn incremental_write_node(mut b strings.Builder, node &flat.Node, children int) {
@@ -388,19 +433,27 @@ fn incremental_write_node(mut b strings.Builder, node &flat.Node, children int) 
 	b.write_u8(0)
 	b.write_string(node.typ_text())
 	b.write_u8(0)
-	b.write_string(node.value)
+	b.write_string(node.value_text())
 	b.write_u8(0)
 	if node.payload != 0 {
 		payload := flat.node_payload_at(node.payload)
-		if !isnil(payload) {
+		// Call type arguments previously occupied value; a payload with only those
+		// arguments must not introduce an empty metadata section in the signature.
+		call_args_only := node.call_type_args().len > 0 && !isnil(payload)
+			&& payload.generic_params.len == 0 && payload.generic_constraints.ids.len == 0
+			&& payload.enum_backing_type == 0 && payload.debugger_value_types.ids.len == 0
+			&& payload.fn_value_type == 0 && payload.generated_variant_type == 0
+			&& payload.mut_optional_arg_view_type == 0
+		if !isnil(payload) && !call_args_only {
+			params := incremental_legacy_node_params(node)
 			// Keep enum backing bytes at the same position in the stable source signature.
-			if node.kind == .enum_decl && (payload.enum_backing_type != 0 || payload.generic_params.len > 0) {
+			if node.kind == .enum_decl && (payload.enum_backing_type != 0 || params.len > 0) {
 				b.write_string(flat.source_type_name(payload.enum_backing_type))
 				b.write_u8(1)
 			}
 			debugger_types := node.debugger_value_type_ids()
-			debugger_layout := debugger_types.len == int(children) && payload.generic_params.len == 1 + debugger_types.len * 2
-			for i, param in payload.generic_params {
+			debugger_layout := debugger_types.len == int(children) && params.len == 1 + debugger_types.len * 2
+			for i, param in params {
 				b.write_string(param)
 				b.write_u8(1)
 				if debugger_layout && i > 0 && i % 2 == 1 {
@@ -845,7 +898,7 @@ pub fn (mut tc TypeChecker) complete_incremental_check_for_instances() {
 	for i in state.skipped {
 		f := state.functions[i]
 		if state.earlier.entries[f.earlier].generic
-			|| tc.infer_decl_generic_param_names(tc.a.nodes[f.item.fn_idx]).len > 0 {
+			|| tc.infer_decl_generic_param_ids(tc.a.nodes[f.item.fn_idx]).len > 0 {
 			state.to_complete << i
 		}
 	}
@@ -952,7 +1005,7 @@ fn (tc &TypeChecker) incremental_instances_reason(by_key map[string]int) string 
 // incremental_body_is_generic reports whether `f` is the body of a generic
 // function, or holds an anonymous generic function: its text makes instances.
 fn (tc &TypeChecker) incremental_body_is_generic(f IncrementalFunction) bool {
-	if tc.infer_decl_generic_param_names(tc.a.nodes[f.item.fn_idx]).len > 0 {
+	if tc.infer_decl_generic_param_ids(tc.a.nodes[f.item.fn_idx]).len > 0 {
 		return true
 	}
 	for idx in f.item.range_lo .. f.item.fn_idx {
@@ -999,7 +1052,8 @@ fn (tc &TypeChecker) incremental_touches_generics(f IncrementalFunction, generic
 		if node.kind in [.ident, .selector] && incremental_names_generic_fn(node.value, generic_fns) {
 			return true
 		}
-		if type_text_mentions_generic_application(node.typ_text()) {
+		if flat.source_type_shape(node.typ).has(.bracketed)
+			&& flat.source_type_syntax(node.typ).incremental_generic_application() {
 			return true
 		}
 		id := flat.NodeId(idx)
@@ -1041,10 +1095,12 @@ fn incremental_names_generic_fn(name string, generic_fns map[string]bool) bool {
 // instance of a generic type, as `Box[int]` and `[]Box[int]` do.
 fn type_mentions_generic_application(typ &Type) bool {
 	return match typ {
-		Struct { typ.name().contains('[') }
-		Interface { typ.name().contains('[') }
-		SumType { typ.name().contains('[') }
-		Alias { typ.name().contains('[') || type_mentions_generic_application(typ.base_type) }
+		Struct { flat.source_type_shape(typ.source_type_id()).has(.bracketed) }
+		Interface { flat.source_type_shape(typ.source_type_id()).has(.bracketed) }
+		SumType { flat.source_type_shape(typ.source_type_id()).has(.bracketed) }
+		Alias {
+			flat.source_type_shape(typ.source_type_id()).has(.bracketed) || type_mentions_generic_application(typ.base_type)
+		}
 		Array { type_mentions_generic_application(typ.elem_type) }
 		ArrayFixed { type_mentions_generic_application(typ.elem_type) }
 		Channel { type_mentions_generic_application(typ.elem_type) }
@@ -1062,30 +1118,6 @@ fn type_mentions_generic_application(typ &Type) bool {
 		MultiReturn { typ.types.any(type_mentions_generic_application(it)) }
 		else { false }
 	}
-}
-
-// type_text_mentions_generic_application reports whether the type text `text`
-// applies a generic type, as `Box[int]` and `[]Box[int]` do and `[]int`, `[3]int`
-// and `map[string]int` do not: a `[` right after a name other than `map`.
-fn type_text_mentions_generic_application(text string) bool {
-	for i := 1; i < text.len; i++ {
-		if text[i] != `[` || !incremental_is_name_byte(text[i - 1]) {
-			continue
-		}
-		mut start := i - 1
-		for start > 0 && incremental_is_name_byte(text[start - 1]) {
-			start--
-		}
-		if !(i - start == 3 && text[start] == `m` && text[start + 1] == `a`
-			&& text[start + 2] == `p`) {
-			return true
-		}
-	}
-	return false
-}
-
-fn incremental_is_name_byte(c u8) bool {
-	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`) || c == `_`
 }
 
 // verify_incremental_check compares what the bodies left out reported once
@@ -1186,7 +1218,7 @@ pub fn (tc &TypeChecker) incremental_record(unhandled_start int) string {
 			skipped_at++
 			// Its lines, as they were.
 			stored := state.earlier.entries[f.earlier]
-			unsafe { b.write_ptr(state.earlier.text.str + stored.start, stored.end - stored.start) }
+			b.write_string(state.earlier.text[stored.start..stored.end])
 			continue
 		}
 		mut entry := IncrementalEntry{

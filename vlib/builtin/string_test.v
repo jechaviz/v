@@ -866,6 +866,35 @@ fn test_replace_each() {
 	assert 'abc'.replace_each(['a', '', 'b', '']) == 'c'
 }
 
+fn test_replace_each_preserves_nul_bytes_and_match_precedence() {
+	assert 'a\r\nQ\x00UIT'.replace_each(['\r', '', '\n', '', '\x00', '']) == 'aQUIT'
+	assert 'abc'.replace_each(['b', '', '\x00', 'XYZ']) == 'ac'
+	assert 'a\x00b\x00'.replace_each(['\x00', 'XYZ', 'b', '']) == 'aXYZXYZ'
+	assert 'a\x00b\x00'.replace_each(['a\x00', '', '\x00', '!']) == 'b!'
+	assert 'a\x00\x00b'.replace_each(['\x00\x00', '\x00']) == 'a\x00b'
+	assert 'a\x00b'.replace_each(['a', '\x00', '\x00', 'X']) == '\x00Xb'
+	assert '\x00\x00\x00'.replace_each(['\x00\x00', 'X', '\x00', 'Y']) == 'XY'
+	assert 'aaaa'.replace_each(['aa', 'X', 'aaa', 'Y']) == 'XX'
+	// A rejected overlapping match must not hide a later disjoint match.
+	assert 'abcbcb'.replace_each(['ab', 'X', 'bc', 'Y']) == 'XcYb'
+	assert 'abca'.replace_each(['b', '', 'ac', 'X']) == 'aca'
+	assert 'abcabc'.replace_each(['bc', 'X', 'abc', 'Y']) == 'aXaX'
+	assert 'ABCD'.replace_each(['B', 'C/', 'C', 'D', 'D', 'C']) == 'AC/DC'
+	original := 'a\x00b'
+	assert original.replace_each(['a', 'A', '\x00', '']) == 'Ab'
+	assert original.bytes() == [u8(97), 0, 98]
+}
+
+fn test_replace_each_skips_consumed_spans() {
+	n := 8192
+	run := 'a'.repeat(n)
+	needle := 'a'.repeat(n / 2)
+	assert run.replace_each(['a', 'X', needle, 'Y']) == 'X'.repeat(n)
+	assert (run + '\x00' + run).replace_each(['\x00', 'X', needle, 'Y']) == 'YYXYY'
+	assert ('a\x00'.repeat(n) + run).replace_each(['\x00', 'X', needle, 'Y']) ==
+		'aX'.repeat(n) + 'YY'
+}
+
 fn test_format() {
 	template := 'First: {0}, First again: {0}, Second: {1}, Third: {2}'
 	assert template.format('A', 'B', 'C') == 'First: A, First again: A, Second: B, Third: C'
@@ -1084,6 +1113,8 @@ fn test_hash() {
 }
 
 fn test_trim() {
+	assert ''.trim(' ') == ''
+	assert ''.trim('あ') == ''
 	assert 'banana'.trim('bna') == ''
 	assert 'abc'.trim('ac') == 'b'
 	assert 'aaabccc'.trim('ac') == 'b'
@@ -1092,6 +1123,8 @@ fn test_trim() {
 
 fn test_trim_indexes() {
 	mut left, mut right := 0, 0
+	left, right = ''.trim_indexes(' \n\t')
+	assert left == 0 && right == 0
 	left, right = '- -- - '.trim_indexes(' -')
 	assert left == 0 && right == 0
 	left, right = '- hello-world!\t'.trim_indexes(' -\t')
@@ -1101,6 +1134,8 @@ fn test_trim_indexes() {
 }
 
 fn test_trim_left() {
+	assert ''.trim_left('x') == ''
+	assert ''.trim_left('あ') == ''
 	mut s := 'module main'
 	assert s.trim_left(' ') == 'module main'
 	s = ' module main'
@@ -1113,6 +1148,8 @@ fn test_trim_left() {
 }
 
 fn test_trim_right() {
+	assert ''.trim_right('x') == ''
+	assert ''.trim_right('あ') == ''
 	mut s := 'module main'
 	assert s.trim_right(' ') == 'module main'
 	s = 'module main '

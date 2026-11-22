@@ -85,15 +85,15 @@ fn test_final_cached_signatures_declare_tuple_payloads_before_wrappers() {
 		mut a := flat.FlatAst.new()
 		fn_id := a.add_node(flat.Node{ kind: .fn_decl, value: 'pair' })
 		mut tc := types.TypeChecker.new(&a)
-		tc.structs['dep.Box'] = [types.StructField{
+		tc.structs[flat.source_type_id('dep.Box')] = [types.StructField{
 			name: 'child'
 			typ:  types.Struct{ name_id: flat.source_type_id('dep.Child') }
 		}]
-		tc.structs['dep.Child'] = [types.StructField{
+		tc.structs[flat.source_type_id('dep.Child')] = [types.StructField{
 			name: 'value'
 			typ:  types.int_
 		}]
-		tc.structs['dep.Unused'] = []types.StructField{}
+		tc.structs[flat.source_type_id('dep.Unused')] = []types.StructField{}
 		payload := types.Type(types.MultiReturn{
 			types: [
 				types.Type(types.Struct{ name_id: flat.source_type_id('dep.Box') }),
@@ -145,6 +145,63 @@ fn test_cached_header_retains_its_vlib_source_classification() {
 	assert !g.c_source_file_is_in_vlib('/repo/project/user.v')
 }
 
+fn test_vlib_assembled_from_links_classifies_both_spellings() {
+	$if windows {
+		return
+	}
+	base := os.real_path(os.join_path(os.vtmp_dir(), 'vlib_link_membership_${os.getpid()}'))
+	os.rmdir_all(base) or {}
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	library := os.join_path(base, 'library')
+	staged := os.join_path(base, 'staged')
+	copy := os.join_path(base, 'copy')
+	for dir in [os.join_path(library, 'vlib', 'os'), os.join_path(library, 'vlib', 'term', 'termios'),
+		os.join_path(staged, 'vlib'), os.join_path(copy, 'vlib', 'os')] {
+		os.mkdir_all(dir) or { panic(err) }
+	}
+	for file in [os.join_path(library, 'vlib', 'os', 'os.c.v'),
+		os.join_path(library, 'vlib', 'term', 'termios', 'termios_nix.c.v'),
+		os.join_path(copy, 'vlib', 'os', 'os.c.v'), os.join_path(base, 'user.v')] {
+		os.write_file(file, 'module x\n') or { panic(err) }
+	}
+	// Like a staged runtime: the vlib folder is real, its modules are links.
+	for name in ['os', 'term'] {
+		os.symlink(os.join_path(library, 'vlib', name), os.join_path(staged, 'vlib', name)) or {
+			panic(err)
+		}
+	}
+	mut a := flat.FlatAst.new()
+	mut g := FlatGen.new()
+	g.a = &a
+	// The source is spelled through the link, the root is the link target's.
+	g.compiler_vroot = library
+	assert g.c_source_file_is_in_vlib('${staged}/vlib/os/os.c.v')
+	assert g.core_native_header_is_redeclared('${staged}/vlib/term/termios/termios_nix.c.v',
+		'<termios.h>')
+	// The source is the link target, the root is the staged one.
+	g.compiler_vroot = staged
+	assert g.c_source_file_is_in_vlib('${library}/vlib/os/os.c.v')
+	assert g.core_native_header_is_redeclared('${library}/vlib/term/termios/termios_nix.c.v',
+		'<termios.h>')
+	// An equally named file of another vlib is not the compiler's.
+	assert !g.c_source_file_is_in_vlib('${copy}/vlib/os/os.c.v')
+	assert !g.c_source_file_is_in_vlib('${base}/user.v')
+	assert !g.c_source_file_is_in_vlib('${copy}/vlib/missing.v')
+	assert (vlib_relative_source_path(staged, '${library}/vlib/os/os.c.v') or { '' }) == 'os/os.c.v'
+	// A suffix that climbs out of a vlib can resolve both spellings to an
+	// application file; that does not make it part of the compiler's vlib.
+	app := os.join_path(base, 'app')
+	os.mkdir_all(os.join_path(app, 'vlib')) or { panic(err) }
+	os.write_file(os.join_path(app, 'main.c.v'), 'module main\n') or { panic(err) }
+	g.compiler_vroot = library
+	assert os.real_path('${library}/vlib/../../app/main.c.v') == os.real_path('${app}/main.c.v')
+	assert !g.c_source_file_is_in_vlib('${app}/vlib/../../app/main.c.v')
+	assert !g.c_source_file_is_in_vlib('${app}/vlib/./../../app/main.c.v')
+	assert vlib_relative_source_path(library, '${app}/vlib/../../app/main.c.v') == none
+}
+
 fn test_cache_declaration_references_ignore_literals_and_comments() {
 	mut g := FlatGen.new()
 	g.cache_collect_declaration_refs('needed("quoted \\\" ignored", \'x\'); /* hidden */ // hidden_too\nother_2;')
@@ -158,7 +215,7 @@ fn test_cache_declaration_references_ignore_literals_and_comments() {
 fn test_cache_declarations_include_nested_payloads_and_recursive_fields() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.structs['sample.Parent'] = [types.StructField{
+	tc.structs[flat.source_type_id('sample.Parent')] = [types.StructField{
 		name: 'callback'
 		typ:  tc.intern_type_reference(types.Type(types.FnType{
 			params:      [types.FnParam{
@@ -172,13 +229,13 @@ fn test_cache_declarations_include_nested_payloads_and_recursive_fields() {
 			return_type: &types.Type(types.void_)
 		}))
 	}]
-	tc.structs['sample.Child'] = [types.StructField{
+	tc.structs[flat.source_type_id('sample.Child')] = [types.StructField{
 		name: 'parent'
 		typ:  tc.intern_type_reference(types.Type(types.Pointer{
 			base_type: &types.Type(types.Struct{ name_id: flat.source_type_id('sample.Parent') })
 		}))
 	}]
-	tc.structs['sample.Unused'] = []types.StructField{}
+	tc.structs[flat.source_type_id('sample.Unused')] = []types.StructField{}
 	mut g := FlatGen.new()
 	g.a = &a
 	g.tc = &tc
@@ -194,9 +251,9 @@ fn test_cache_declarations_include_nested_payloads_and_recursive_fields() {
 fn test_cache_demand_keeps_fixed_array_alias_element_layouts() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.structs['sample.Box'] = []types.StructField{}
-	tc.structs['sample.Unused'] = []types.StructField{}
-	tc.type_aliases.set_id('sample.Boxes', flat.source_type_id('[2]sample.Box'))
+	tc.structs[flat.source_type_id('sample.Box')] = []types.StructField{}
+	tc.structs[flat.source_type_id('sample.Unused')] = []types.StructField{}
+	tc.type_aliases.set_id(flat.source_type_id('sample.Boxes'), flat.source_type_id('[2]sample.Box'))
 	mut g := FlatGen.new()
 	g.a = &a
 	g.tc = &tc
@@ -210,9 +267,9 @@ fn test_cache_demand_keeps_fixed_array_alias_element_layouts() {
 fn test_cache_demand_keeps_shared_wrapper_payload_layouts() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.structs['sample.Box'] = []types.StructField{}
-	tc.struct_modules['sample.Box'] = 'sample'
-	tc.structs['sample.Unused'] = []types.StructField{}
+	tc.structs[flat.source_type_id('sample.Box')] = []types.StructField{}
+	tc.struct_modules[flat.source_type_id('sample.Box')] = 'sample'
+	tc.structs[flat.source_type_id('sample.Unused')] = []types.StructField{}
 	mut g := FlatGen.new()
 	g.a = &a
 	g.tc = &tc
@@ -258,8 +315,8 @@ fn test_cache_map_key_helpers_follow_their_builtin_prototypes() {
 fn test_cache_signature_collection_omits_unused_function_payloads() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.structs['sample.Used'] = []types.StructField{}
-	tc.structs['sample.Unused'] = []types.StructField{}
+	tc.structs[flat.source_type_id('sample.Used')] = []types.StructField{}
+	tc.structs[flat.source_type_id('sample.Unused')] = []types.StructField{}
 	tc.fn_ret_types['sample.used'] = types.OptionType{
 		base_type: &types.Type(types.Struct{ name_id: flat.source_type_id('sample.Used') })
 	}
@@ -293,7 +350,7 @@ fn test_cache_support_demand_collects_enum_and_lifecycle_callees() {
 		children_count: 1
 	})
 	mut tc := types.TypeChecker.new(&a)
-	tc.enum_names['sample.Mode'] = true
+	tc.enum_names[flat.source_type_id('sample.Mode')] = true
 	mut g := FlatGen.new()
 	g.a = &a
 	g.tc = &tc
@@ -319,12 +376,12 @@ fn test_cache_support_demand_collects_enum_and_lifecycle_callees() {
 fn test_cache_demand_keeps_unused_constant_wrappers_and_their_field_graph_out() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.structs['sample.Used'] = []types.StructField{}
-	tc.structs['sample.Unused'] = [types.StructField{
+	tc.structs[flat.source_type_id('sample.Used')] = []types.StructField{}
+	tc.structs[flat.source_type_id('sample.Unused')] = [types.StructField{
 		name: 'child'
 		typ:  types.Struct{ name_id: flat.source_type_id('sample.UnusedChild') }
 	}]
-	tc.structs['sample.UnusedChild'] = [types.StructField{
+	tc.structs[flat.source_type_id('sample.UnusedChild')] = [types.StructField{
 		name: 'parent'
 		typ:  types.Pointer{ base_type: &types.Type(types.Struct{ name_id: flat.source_type_id('sample.Unused') }) }
 	}]

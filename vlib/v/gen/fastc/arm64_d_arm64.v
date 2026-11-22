@@ -8,6 +8,10 @@ import v.pref
 import v.scanner
 import v.ssa
 import v.token
+import v.workers
+
+const fastc_arm64_fd_set_source_type = flat.source_type_id('C.fd_set')
+const fastc_arm64_timeval_source_type = flat.source_type_id('C.timeval')
 
 struct FastArm64Value {
 	id                   ssa.ValueID
@@ -97,8 +101,8 @@ struct FastArm64DeclarationAttribute {
 }
 
 struct FastArm64TypeDecl {
-	key       string
-	c_name    string
+	key       u32
+	c_name    u32
 	fields    []FastArm64FieldDecl
 	embeds    flat.TypeTextList
 	alias_of  u32
@@ -111,9 +115,9 @@ struct FastArm64TypeDecl {
 @[heap]
 struct FastArm64Program {
 	prefs            &pref.Preferences = unsafe { nil }
-	declared_types   map[string]bool
+	declared_types   map[u32]bool
 	functions        map[string]FastcFunctionSignature
-	type_decls       map[string]FastArm64TypeDecl
+	type_decls       map[u32]FastArm64TypeDecl
 	constant_sources map[string]FastArm64ConstantDecl
 	short_constants  map[string]FastArm64ConstantDecl
 	enum_values      map[string]FastArm64ConstantDecl
@@ -137,7 +141,7 @@ mut:
 	map_state_type             ssa.TypeID
 	map_type                   ssa.TypeID
 	type_ids                   map[u32]ssa.TypeID
-	type_aliases               flat.TypeTextBindings
+	type_aliases               flat.SourceTypeBindings
 	fn_ids                     map[string]int
 	fn_symbol_ids              map[string]int
 	fn_returns                 map[string]ssa.TypeID
@@ -217,7 +221,7 @@ struct FastArm64Generation {
 }
 
 struct FastArm64Declarations {
-	types       map[string]FastArm64TypeDecl
+	types       map[u32]FastArm64TypeDecl
 	constants   map[string]FastArm64ConstantDecl
 	enum_values map[string]FastArm64ConstantDecl
 }
@@ -232,9 +236,9 @@ pub fn generate_arm64_files(paths []string, prefs &pref.Preferences, output stri
 	timer.mark('arm64.validate')
 	mut sources := fastc_monomorphize_sources(input_sources, prefs)!
 	timer.mark('arm64.monomorphize')
-	mut declared_types := map[string]bool{}
-	mut declared_kinds := map[string]FastcDeclaredTypeKind{}
-	mut enum_flags := map[string]bool{}
+	mut declared_types := map[u32]bool{}
+	mut declared_kinds := map[u32]FastcDeclaredTypeKind{}
+	mut enum_flags := map[u32]bool{}
 	mut params_structs := map[string]bool{}
 	mut type_source_paths := map[string]bool{}
 	mut constants := map[string]string{}
@@ -254,8 +258,8 @@ pub fn generate_arm64_files(paths []string, prefs &pref.Preferences, output stri
 	timer.mark('arm64.declaration_indexes')
 	// Non-selfhost programs do not resolve builtin source files, but imported module
 	// signatures can still use V's intrinsic error interface.
-	declared_types['IError'] = true
-	declared_types['Error'] = true
+	declared_types[flat.source_type_id('IError')] = true
+	declared_types[flat.source_type_id('Error')] = true
 	// Library generic definitions remain in the monomorphized source until they are
 	// instantiated on demand. Treat their parameters as opaque while indexing the
 	// otherwise unreachable signatures in the imported module.
@@ -265,7 +269,7 @@ pub fn generate_arm64_files(paths []string, prefs &pref.Preferences, output stri
 			continue
 		}
 		for generic in fastc_scan_generic_fns(source_file.source, source_file.path, prefs, source_index) {
-			declared_types[generic.type_param] = true
+			declared_types[flat.source_type_id(generic.type_param)] = true
 		}
 	}
 	declared_type_c_names := fastc_declared_type_c_names(declared_types)
@@ -325,7 +329,9 @@ pub fn generate_arm64_files(paths []string, prefs &pref.Preferences, output stri
 	timer.mark('arm64.parse')
 	fast_arm64_hide_unused_prototypes(mut program.m)
 	mut gen := arm64.Gen.new(program.m)
-	gen.gen_parallel()
+	mut pool := workers.new(fastc_parallel_worker_limit(prefs) - 1)
+	defer { pool.close() }
+	gen.gen_parallel(pool)
 	timer.mark('arm64.codegen')
 	gen.write_and_link(output)
 	timer.mark('arm64.link')
@@ -490,12 +496,12 @@ fn fast_arm64_vmod_hash(source_path string) !string {
 	return hash[..7] or { error('failed to limit hash `${hash}` to 7 characters') }
 }
 
-fn fast_arm64_collect_declarations(sources []FastcSourceFile, prefs &pref.Preferences, declared_types map[string]bool, enum_flags map[string]bool, type_source_paths map[string]bool) !(map[string]FastArm64TypeDecl, map[string]FastArm64ConstantDecl, map[string]FastArm64ConstantDecl) {
-	mut declarations := {
-		'Error': FastArm64TypeDecl{
-			key:    'Error'
-			c_name: 'Error'
-		}
+fn fast_arm64_collect_declarations(sources []FastcSourceFile, prefs &pref.Preferences, declared_types map[u32]bool, enum_flags map[u32]bool, type_source_paths map[string]bool) !(map[u32]FastArm64TypeDecl, map[string]FastArm64ConstantDecl, map[string]FastArm64ConstantDecl) {
+	mut declarations := map[u32]FastArm64TypeDecl{}
+	error_type := flat.source_type_id('Error')
+	declarations[error_type] = FastArm64TypeDecl{
+		key:    error_type
+		c_name: error_type
 	}
 	mut constants := map[string]FastArm64ConstantDecl{}
 	mut enum_values := map[string]FastArm64ConstantDecl{}
@@ -509,7 +515,7 @@ fn fast_arm64_collect_declarations(sources []FastcSourceFile, prefs &pref.Prefer
 		if declaration.c_name != key || declaration.embeds.ids.len == 0 {
 			continue
 		}
-		mut visiting := map[string]bool{}
+		mut visiting := map[u32]bool{}
 		expanded := fast_arm64_expand_embedded_declaration(key, declarations, mut visiting)!
 		declarations[key] = expanded
 		declarations[declaration.key] = expanded
@@ -517,7 +523,7 @@ fn fast_arm64_collect_declarations(sources []FastcSourceFile, prefs &pref.Prefer
 	return declarations, constants, enum_values
 }
 
-fn fast_arm64_collect_declarations_job(sources []FastcSourceFile, prefs &pref.Preferences, declared_types map[string]bool, enum_flags map[string]bool, type_source_paths map[string]bool) !FastArm64Declarations {
+fn fast_arm64_collect_declarations_job(sources []FastcSourceFile, prefs &pref.Preferences, declared_types map[u32]bool, enum_flags map[u32]bool, type_source_paths map[string]bool) !FastArm64Declarations {
 	types, constants, enum_values := fast_arm64_collect_declarations(sources, prefs, declared_types, enum_flags, type_source_paths)!
 	return FastArm64Declarations{
 		types:       types
@@ -526,18 +532,22 @@ fn fast_arm64_collect_declarations_job(sources []FastcSourceFile, prefs &pref.Pr
 	}
 }
 
-fn fast_arm64_expand_embedded_declaration(key string, declarations map[string]FastArm64TypeDecl, mut visiting map[string]bool) !FastArm64TypeDecl {
-	declaration := declarations[key] or { return error('unknown embedded declaration `${key}`') }
+fn fast_arm64_expand_embedded_declaration(key u32, declarations map[u32]FastArm64TypeDecl, mut visiting map[u32]bool) !FastArm64TypeDecl {
+	declaration := declarations[key] or { return error('unknown embedded declaration `${flat.source_type_name(key)}`') }
 	if declaration.embeds.ids.len == 0 {
 		return declaration
 	}
 	if visiting[key] {
-		return error('recursive embedded declaration `${key}`')
+		return error('recursive embedded declaration `${flat.source_type_name(key)}`')
 	}
 	visiting[key] = true
 	mut fields := []FastArm64FieldDecl{}
-	for embed in declaration.embeds.names() {
-		embed_key := if embed in declarations { embed } else { embed.all_after_last('.') }
+	for embed in declaration.embeds.ids {
+		embed_key := if embed in declarations {
+			embed
+		} else {
+			flat.source_type_syntax(embed).unqualified()
+		}
 		embedded := fast_arm64_expand_embedded_declaration(embed_key, declarations, mut visiting)!
 		fields << embedded.fields
 	}
@@ -803,7 +813,7 @@ fn fast_arm64_scan_layout_attribute(mut scan scanner.Scanner, path string, prefs
 	}
 }
 
-fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pref.Preferences, declared_types map[string]bool, enum_flags map[string]bool, mut declarations map[string]FastArm64TypeDecl, mut constants map[string]FastArm64ConstantDecl, mut enum_values map[string]FastArm64ConstantDecl) ! {
+fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pref.Preferences, declared_types map[u32]bool, enum_flags map[u32]bool, mut declarations map[u32]FastArm64TypeDecl, mut constants map[string]FastArm64ConstantDecl, mut enum_values map[string]FastArm64ConstantDecl) ! {
 	file := token.File.unindexed(source_file.path, source_file.source.len)
 	mut scan := scanner.new_scanner(prefs, .normal)
 	scan.init(file, source_file.source)
@@ -889,7 +899,7 @@ fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pr
 			}
 			tok = scan.scan()
 			mut fields := []FastArm64FieldDecl{}
-			mut embeds := []string{}
+			mut embeds := []u32{}
 			mut field_depth := 1
 			for field_depth > 0 && tok != .eof {
 				if tok == .attribute {
@@ -921,7 +931,7 @@ fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pr
 				field_name := scan.lit
 				first_type_token := scan.scan()
 				if first_type_token in [.semicolon, .rcbr] {
-					embeds << fastc_type_key(source_file.header.module_name, field_name)
+					embeds << flat.source_type_id(fastc_type_key(source_file.header.module_name, field_name))
 					tok = first_type_token
 					continue
 				}
@@ -950,17 +960,17 @@ fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pr
 				}
 			}
 			declaration := FastArm64TypeDecl{
-				key:       key
-				c_name:    c_name
+				key:       flat.source_type_id(key)
+				c_name:    flat.source_type_id(c_name)
 				fields:    fields
-				embeds:    flat.TypeTextList.from_names(embeds)
+				embeds:    flat.TypeTextList{ ids: embeds }
 				is_union:  is_union
 				is_c:      is_c
 				is_packed: next_struct_is_packed
 				alignment: next_struct_alignment
 			}
-			declarations[key] = declaration
-			declarations[c_name] = declaration
+			declarations[declaration.key] = declaration
+			declarations[declaration.c_name] = declaration
 			next_struct_is_packed = false
 			next_struct_alignment = 0
 			continue
@@ -975,7 +985,7 @@ fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pr
 			short_name := scan.lit
 			key := fastc_type_key(source_file.header.module_name, short_name)
 			c_name := fastc_c_declared_type_name(key)
-			is_flag := enum_flags[key]
+			is_flag := enum_flags[flat.source_type_id(key)]
 			mut underlying := flat.source_type_id(if is_flag { 'u64' } else { 'int' })
 			tok = scan.scan()
 			if tok == .key_as {
@@ -1043,12 +1053,12 @@ fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pr
 				}
 			}
 			declaration := FastArm64TypeDecl{
-				key:      key
-				c_name:   c_name
+				key:      flat.source_type_id(key)
+				c_name:   flat.source_type_id(c_name)
 				alias_of: underlying
 			}
-			declarations[key] = declaration
-			declarations[c_name] = declaration
+			declarations[declaration.key] = declaration
+			declarations[declaration.c_name] = declaration
 			continue
 		}
 		if depth == 0 && tok == .key_type {
@@ -1071,12 +1081,12 @@ fn fast_arm64_collect_source_declarations(source_file FastcSourceFile, prefs &pr
 				alias_type := alias_type_source_id
 
 				declaration := FastArm64TypeDecl{
-					key:      key
-					c_name:   c_name
+					key:      flat.source_type_id(key)
+					c_name:   flat.source_type_id(c_name)
 					alias_of: alias_type
 				}
-				declarations[key] = declaration
-				declarations[c_name] = declaration
+				declarations[declaration.key] = declaration
+				declarations[declaration.c_name] = declaration
 				tok = next_token
 				continue
 			}
@@ -1098,10 +1108,10 @@ fn (mut p FastArm64Program) register_declared_types() {
 	for name, declaration in p.type_decls {
 		if declaration.alias_of != u32(0) {
 			p.type_aliases.set_id(name, declaration.alias_of)
-			p.type_aliases.set_id(declaration.key.all_after_last('.'), declaration.alias_of)
+			p.type_aliases.set_id(flat.source_type_syntax(declaration.key).unqualified(), declaration.alias_of)
 			continue
 		}
-		if declaration.c_name != name || flat.source_type_id(name) in p.type_ids {
+		if declaration.c_name != name || name in p.type_ids {
 			continue
 		}
 		id := p.m.type_store.register(ssa.Type{
@@ -1110,17 +1120,17 @@ fn (mut p FastArm64Program) register_declared_types() {
 			is_packed: declaration.is_packed
 			alignment: declaration.alignment
 		})
-		p.type_ids[flat.source_type_id(declaration.key)] = id
-		p.type_ids[flat.source_type_id(declaration.c_name)] = id
+		p.type_ids[declaration.key] = id
+		p.type_ids[declaration.c_name] = id
 		if !declaration.is_c {
-			p.type_ids[flat.source_type_id(declaration.key.all_after_last('.'))] = id
+			p.type_ids[flat.source_type_syntax(declaration.key).unqualified()] = id
 		}
 	}
 	for name, declaration in p.type_decls {
 		if declaration.alias_of != u32(0) || declaration.c_name != name {
 			continue
 		}
-		id := p.type_ids[flat.source_type_id(name)] or { continue }
+		id := p.type_ids[name] or { continue }
 		mut fields := []ssa.TypeID{cap: declaration.fields.len}
 		mut field_names := []string{cap: declaration.fields.len}
 		for field in declaration.fields {
@@ -1140,7 +1150,7 @@ fn (mut p FastArm64Program) register_declared_types() {
 	}
 }
 
-fn FastArm64Program.new(prefs &pref.Preferences, declared_types map[string]bool, functions map[string]FastcFunctionSignature, type_decls map[string]FastArm64TypeDecl, constant_sources map[string]FastArm64ConstantDecl, enum_values map[string]FastArm64ConstantDecl) &FastArm64Program {
+fn FastArm64Program.new(prefs &pref.Preferences, declared_types map[u32]bool, functions map[string]FastcFunctionSignature, type_decls map[u32]FastArm64TypeDecl, constant_sources map[string]FastArm64ConstantDecl, enum_values map[string]FastArm64ConstantDecl) &FastArm64Program {
 	mut m := ssa.Module.new()
 	// FastC hands this SSA directly to the ARM64 emitter. It does not run SSA
 	// rewrites, so maintaining a unique user list for every operand is pure cost.
@@ -1168,7 +1178,7 @@ fn FastArm64Program.new(prefs &pref.Preferences, declared_types map[string]bool,
 		function_keys_by_name:      map[string][]string{}
 		type_decls_by_id:           map[int]FastArm64TypeDecl{}
 		type_ids:                   map[u32]ssa.TypeID{}
-		type_aliases:               flat.TypeTextBindings{}
+		type_aliases:               flat.SourceTypeBindings{}
 		native_used_function_names: map[string]bool{}
 		spawn_context_types:        map[string]ssa.TypeID{}
 		spawn_wrapper_ids:          map[string]int{}
@@ -1232,67 +1242,82 @@ fn fast_arm64_unique_short_constants(constants map[string]FastArm64ConstantDecl)
 	return short_constants
 }
 
+@[inline]
+fn (p &FastArm64Program) has_type_name(name_source_id u32) bool {
+	return name_source_id in p.type_ids || p.type_aliases.contains(name_source_id)
+}
+
+@[inline]
+fn (p &FastArm64Program) has_type_text(name string) bool {
+	name_source_id := flat.source_type_existing_id(name) or { return false }
+	return p.has_type_name(name_source_id)
+}
+
+@[inline]
+fn (p &FastArm64Program) has_registered_type_text(name string) bool {
+	name_source_id := flat.source_type_existing_id(name) or { return false }
+	return name_source_id in p.type_ids
+}
+
 fn (mut p FastArm64Program) type_id(name_source_id u32) ssa.TypeID {
-	name := flat.source_type_name(name_source_id)
 	// Type spellings come from FastC's scanner and declaration index, which already
 	// remove surrounding trivia. Keeping this path allocation-free matters during
 	// self-hosting, where it is called for every parameter and field.
-	clean := name
-	if clean.ends_with('*') {
-		return p.m.type_store.get_ptr(p.type_id(flat.source_type_id(clean.trim_right('*'))))
+	if flat.source_type_query(name_source_id).has(.c_pointer_suffix) {
+		return p.m.type_store.get_ptr(p.type_id(fastc_trim_pointer_type(name_source_id)))
 	}
-	if clean.starts_with('struct ') {
-		return p.type_id(flat.source_type_id('C.${clean['struct '.len..]}'))
+	if struct_name := flat.source_type_capture(name_source_id, flat.source_type_id('struct '), 0) {
+		return p.type_id(flat.source_type_composition_two(.qualified, flat.source_type_id('C'), struct_name))
 	}
-	match clean {
-		'', 'void' {
+	match name_source_id {
+		u32(0), flat.source_type_void {
 			return p.void_type
 		}
-		'bool' {
+		flat.source_type_bool {
 			return p.i1_type
 		}
-		'i8', 'char' {
+		flat.source_type_i8, flat.source_type_char {
 			return p.i8_type
 		}
-		'i16' {
+		flat.source_type_i16 {
 			return p.i16_type
 		}
-		'i32', 'rune' {
+		flat.source_type_i32, flat.source_type_rune {
 			return p.i32_type
 		}
-		'int', 'i64', 'isize', 'int_literal' {
+		flat.source_type_int, flat.source_type_i64, flat.source_type_isize, flat.source_type_id('int_literal') {
 			return p.i64_type
 		}
-		'u8' {
+		flat.source_type_u8 {
 			return p.u8_type
 		}
-		'u16' {
+		flat.source_type_u16 {
 			return p.u16_type
 		}
-		'u32', 'unsigned int' {
+		flat.source_type_u32, flat.source_type_id('unsigned int') {
 			return p.u32_type
 		}
-		'u64', 'usize' {
+		flat.source_type_u64, flat.source_type_uint, flat.source_type_usize {
 			return p.u64_type
 		}
-		'f32' {
+		flat.source_type_f32 {
 			return p.f32_type
 		}
-		'f64', 'float_literal' {
+		flat.source_type_f64, flat.source_type_id('float_literal') {
 			return p.f64_type
 		}
-		'string' {
+		flat.source_type_string {
 			return p.str_type
 		}
-		'voidptr', 'byteptr', 'charptr' {
+		flat.source_type_voidptr, flat.source_type_byteptr, flat.source_type_charptr {
 			return p.ptr_i8
 		}
-		'array' {
+		fastc_type_array {
 			return p.array_type
 		}
 		else {}
 	}
-	if id := p.type_ids[flat.source_type_id('C.${clean}')] {
+	if id := p.type_ids[flat.source_type_composition_two(.qualified, flat.source_type_id('C'), name_source_id)] {
 		return id
 	}
 	if element_type_source_id := fastc_fixed_array_element_type(name_source_id) {
@@ -1301,21 +1326,21 @@ fn (mut p FastArm64Program) type_id(name_source_id u32) ssa.TypeID {
 		if id := p.type_ids[name_source_id] {
 			return id
 		}
-		length_source := fastc_fixed_array_length(clean) or { return p.i64_type }
+		length_source := fastc_fixed_array_length_id(name_source_id) or { return p.i64_type }
 		length := fastc_decimal_integer_value(length_source) or { return p.i64_type }
 		id := p.m.type_store.get_array(p.type_id(element_type), length)
 		p.type_ids[name_source_id] = id
 		return id
 	}
-	if alias := p.type_aliases.type_id(clean) {
+	if alias := p.type_aliases.type_id(name_source_id) {
 		return p.type_id(alias)
 	}
 	if id := p.type_ids[name_source_id] {
 		return id
 	}
-	return if clean.starts_with('Array_') || clean.starts_with('[]') {
+	return if flat.source_type_query(name_source_id).has(.c_array_prefix) || flat.source_type_shape(name_source_id).has(.array_type) {
 		p.array_type
-	} else if clean.starts_with('Map_') || clean.starts_with('map[') {
+	} else if flat.source_type_query(name_source_id).has(.c_map_prefix) || flat.source_type_shape(name_source_id).has(.map_type) {
 		p.map_type
 	} else {
 		p.i64_type
@@ -1352,16 +1377,16 @@ fn (mut p FastArm64Program) register_signature_function(key string) ?int {
 	if signature.is_disabled {
 		return none
 	}
-	effective_return_type := if signature.return_type_text() in ['Option', '__v_result'] {
+	effective_return_type := if signature.return_type in [fastc_type_option, fastc_type_result] {
 		signature.option_type
 	} else {
 		signature.return_type
 	}
 	mut ret := p.type_id(effective_return_type)
-	if signature.return_types.ids.len > 0 && (signature.return_type_text() !in [
-		'Option',
-		'__v_result',
-	] || signature.option_type_text() == 'MultiReturn') {
+	if signature.return_types.ids.len > 0 && (signature.return_type !in [
+		fastc_type_option,
+		fastc_type_result,
+	] || signature.option_type == fastc_type_multi_return) {
 		mut return_types := []ssa.TypeID{cap: signature.return_types.ids.len}
 		for return_type in signature.return_types.ids {
 			return_types << p.type_id(return_type)
@@ -4214,8 +4239,8 @@ fn (mut p FastArm64Parser) parse_function() ! {
 
 		p.tok = receiver_next_token
 		p.lit = p.s.lit
-		if receiver_is_mut && !flat.source_type_name(receiver_type).ends_with('*') {
-			receiver_type = flat.source_type_id(flat.source_type_name(receiver_type) + '*')
+		if receiver_is_mut && !flat.source_type_query(receiver_type).has(.c_pointer_suffix) {
+			receiver_type = flat.source_type_composition_two(.concat, receiver_type, flat.source_type_id('*'))
 		}
 		p.expect(.rpar)!
 	}
@@ -4347,11 +4372,11 @@ fn (mut p FastArm64Parser) parse_function() ! {
 	p.current_receiver = (if static_owner != '' {
 		flat.source_type_id(static_owner)
 	} else {
-		flat.source_type_id(flat.source_type_name(receiver_type).trim_right('*'))
+		fastc_trim_pointer_type(receiver_type)
 	})
 	p.current_method_is_static = static_owner != ''
 	p.return_typ = p.program.fn_returns[key]
-	p.return_name = if signature.return_type_text() in ['Option', '__v_result'] {
+	p.return_name = if signature.return_type in [fastc_type_option, fastc_type_result] {
 		signature.option_type
 	} else {
 		signature.return_type
@@ -4383,8 +4408,8 @@ fn (mut p FastArm64Parser) parse_function() ! {
 		abi_layout := p.program.m.type_store.types[abi_type]
 		if i == 0 && receiver_name != '' && parameter_is_mut[i] && abi_type == typ && abi_layout.kind == .ptr_t {
 			typ = abi_layout.elem_type
-			if flat.source_type_name(typ_name).ends_with('*') {
-				typ_name = flat.source_type_id(flat.source_type_name(typ_name)[..flat.source_type_name(typ_name).len - 1])
+			if flat.source_type_query(typ_name).has(.c_pointer_suffix) {
+				typ_name = flat.source_type_syntax(typ_name).c_pointer_base()
 			}
 		}
 		argument := p.program.add_arg(func_id, abi_type, parameter_name)
@@ -4401,7 +4426,7 @@ fn (mut p FastArm64Parser) parse_function() ! {
 	p.parse_block()!
 	if !p.block_is_terminated(p.cur_block) {
 		if name == 'main' || p.return_typ == p.program.void_type {
-			if p.return_wrapper_text() in ['Option', '__v_result'] {
+			if p.return_wrapper in [fastc_type_option, fastc_type_result] {
 				p.store_option_success(p.return_wrapper)
 			}
 			if name == 'main' {
@@ -4665,9 +4690,9 @@ fn (mut p FastArm64Parser) parse_name_statement(after_mut bool) ! {
 			}
 			item_type := layout.fields[i]
 			item_type_name := if i < value.tuple_types.ids.len {
-				value.tuple_types.at(i)
+				value.tuple_types.ids[i]
 			} else {
-				''
+				u32(0)
 			}
 			item_address := p.program.struct_field_ptr(p.cur_block, value_slot, value.typ, i)
 			item := p.program.instr1(.load, p.cur_block, item_type, item_address)
@@ -4690,7 +4715,7 @@ fn (mut p FastArm64Parser) parse_name_statement(after_mut bool) ! {
 			p.declare_local(item_name, FastArm64Local{
 				addr:     address
 				typ:      item_type
-				typ_name: flat.source_type_id(item_type_name)
+				typ_name: item_type_name
 			})
 		}
 		return
@@ -4736,25 +4761,25 @@ fn (mut p FastArm64Parser) parse_name_statement(after_mut bool) ! {
 		op := p.tok
 		p.next()
 		local_layout := p.program.m.type_store.types[local.typ]
-		mut indexed_value_type_name := ''
+		mut indexed_value_type_name := u32(0)
 		if local_layout.kind == .ptr_t && flat.source_type_shape(local.typ_name).has(.pointer) {
-			indexed_value_type_name = local.typ_name_text()[1..]
+			indexed_value_type_name = flat.source_type_syntax(local.typ_name).raw_base()
 		} else if local_layout.kind == .array_t {
-			indexed_value_type_name = flat.source_type_name(fastc_fixed_array_element_type(local.typ_name) or { u32(0) })
+			indexed_value_type_name = fastc_fixed_array_element_type(local.typ_name) or { u32(0) }
 		} else if local.typ == p.program.array_type {
-			indexed_value_type_name = flat.source_type_name(p.program.array_element_type_name(local.typ_name) or { u32(0) })
+			indexed_value_type_name = p.program.array_element_type_name(local.typ_name) or { u32(0) }
 		} else if local.typ == p.program.map_type {
 			_, map_value_type_name_source_id := fastc_map_key_value_types(local.typ_name) or {
 				return p.unsupported('map type `${local.typ_name_text()}`')
 			}
 			map_value_type_name := map_value_type_name_source_id
 
-			indexed_value_type_name = flat.source_type_name(map_value_type_name)
+			indexed_value_type_name = map_value_type_name
 		}
-		mut value := if indexed_value_type_name == '' {
+		mut value := if indexed_value_type_name == 0 {
 			p.parse_expression(0)!
 		} else {
-			p.parse_contextual_value(flat.source_type_id(indexed_value_type_name))!
+			p.parse_contextual_value(indexed_value_type_name)!
 		}
 		if p.program.m.type_store.types[local.typ].kind == .ptr_t {
 			base := p.program.instr1(.load, p.cur_block, local.typ, local.addr)
@@ -4985,7 +5010,6 @@ fn (mut p FastArm64Parser) parse_expression_statement() ! {
 }
 
 fn (mut p FastArm64Parser) parse_enum_shorthand(type_name_source_id u32) !FastArm64Value {
-	type_name := flat.source_type_name(type_name_source_id)
 	p.expect(.dot)!
 	if p.tok != .name && !p.tok.is_keyword() {
 		return p.unsupported('enum shorthand field')
@@ -4997,7 +5021,7 @@ fn (mut p FastArm64Parser) parse_enum_shorthand(type_name_source_id u32) !FastAr
 	} else {
 		'${p.source_file.header.module_name}.'
 	}
-	short_type_name := type_name.all_after_last('.').all_after_last('__')
+	short_type_name := flat.source_type_name(flat.source_type_syntax(flat.source_type_syntax(type_name_source_id).unqualified()).last_double_underscore_suffix())
 	key := '${module_prefix}${short_type_name}.${field}'
 	mut declaration := p.program.enum_values[key] or {
 		p.program.enum_values['${short_type_name}.${field}'] or { FastArm64ConstantDecl{} }
@@ -5019,7 +5043,7 @@ fn (mut p FastArm64Parser) parse_enum_shorthand(type_name_source_id u32) !FastAr
 		declaration = candidate
 	}
 	if declaration.source == '' {
-		return p.unsupported('enum shorthand `${type_name}.${field}`')
+		return p.unsupported('enum shorthand `${flat.source_type_name(type_name_source_id)}.${field}`')
 	}
 	mut value := p.parse_constant_declaration(declaration)!
 	typ := p.program.type_id(type_name_source_id)
@@ -5031,31 +5055,31 @@ fn (mut p FastArm64Parser) parse_return() ! {
 	p.next()
 	if p.tok in [.semicolon, .rcbr] {
 		p.emit_return_cleanup()!
-		if p.return_wrapper_text() in ['Option', '__v_result'] {
+		if p.return_wrapper in [fastc_type_option, fastc_type_result] {
 			p.store_option_success(p.return_wrapper)
 		}
 		p.program.instr0(.ret, p.cur_block, p.program.void_type)
 	} else {
-		first_type_name := if p.return_names.ids.len > 0 {
-			flat.source_type_name(p.return_names.ids[0])
+		first_type_name_id := if p.return_names.ids.len > 0 {
+			p.return_names.ids[0]
 		} else {
-			p.return_name_text()
+			p.return_name
 		}
-		first := p.parse_contextual_value(flat.source_type_id(first_type_name))!
+		first := p.parse_contextual_value(first_type_name_id)!
 		if p.tok == .comma {
 			mut values := [first]
 			for p.tok == .comma {
 				p.next()
 				value_index := values.len
-				value_type_name := if value_index < p.return_names.ids.len {
-					flat.source_type_name(p.return_names.ids[value_index])
+				value_type_name_id := if value_index < p.return_names.ids.len {
+					p.return_names.ids[value_index]
 				} else {
-					''
+					u32(0)
 				}
-				values << if value_type_name == '' {
+				values << if value_type_name_id == 0 {
 					p.parse_expression(0)!
 				} else {
-					p.parse_contextual_value(flat.source_type_id(value_type_name))!
+					p.parse_contextual_value(value_type_name_id)!
 				}
 			}
 			layout := p.program.m.type_store.types[p.return_typ]
@@ -5066,12 +5090,12 @@ fn (mut p FastArm64Parser) parse_return() ! {
 			for i, value in values {
 				mut stored_value := value
 				if stored_value.typ != layout.fields[i] {
-					type_name := if i < p.return_names.ids.len {
-						flat.source_type_name(p.return_names.ids[i])
+					type_name_id := if i < p.return_names.ids.len {
+						p.return_names.ids[i]
 					} else {
-						''
+						u32(0)
 					}
-					stored_value = p.convert_value(stored_value, layout.fields[i], flat.source_type_id(type_name))
+					stored_value = p.convert_value(stored_value, layout.fields[i], type_name_id)
 				}
 				address := p.program.struct_field_ptr(p.cur_block, slot, p.return_typ, i)
 				p.program.instr2(.store, p.cur_block, p.program.void_type, stored_value.id, address)
@@ -5082,14 +5106,14 @@ fn (mut p FastArm64Parser) parse_return() ! {
 				typ_name: p.return_name
 			}
 			p.emit_return_cleanup()!
-			if p.return_wrapper_text() in ['Option', '__v_result'] {
+			if p.return_wrapper in [fastc_type_option, fastc_type_result] {
 				result = p.prepare_option_return(result)
 			}
 			p.program.instr1(.ret, p.cur_block, p.program.void_type, result.id)
 		} else {
 			p.emit_return_cleanup()!
 			mut result := first
-			if p.return_wrapper_text() in ['Option', '__v_result'] {
+			if p.return_wrapper in [fastc_type_option, fastc_type_result] {
 				result = p.prepare_option_return(first)
 			} else if result.typ != p.return_typ {
 				result = p.convert_value(result, p.return_typ, p.return_name)
@@ -5106,8 +5130,8 @@ fn (mut p FastArm64Parser) prepare_option_return(value FastArm64Value) FastArm64
 		p.store_result_error_details(value.result_error_type, value.result_error_message, value.result_error_code)
 		return value
 	}
-	is_error := p.return_wrapper_text() == '__v_result'
-		&& (value.typ_name_text() == 'IError'
+	is_error := p.return_wrapper == fastc_type_result
+		&& (value.typ_name == fastc_type_ierror
 			|| p.option_return_types_are_incompatible(value.typ, p.return_typ))
 	if value.is_none || is_error {
 		mut error_type := value.result_error_type
@@ -5116,7 +5140,7 @@ fn (mut p FastArm64Parser) prepare_option_return(value FastArm64Value) FastArm64
 		if error_type == ssa.ValueID(0) && !value.is_none {
 			error_type = p.program.m.get_or_add_const(p.program.u64_type, u64(value.typ).str())
 		}
-		if !value.is_none && value.typ_name_text() != 'IError' {
+		if !value.is_none && value.typ_name != fastc_type_ierror {
 			if error_message == ssa.ValueID(0) {
 				if message := p.emit_zero_argument_method(value, 'msg') {
 					error_message = message.id
@@ -5153,8 +5177,7 @@ fn (p &FastArm64Parser) option_return_types_are_incompatible(actual ssa.TypeID, 
 }
 
 fn (mut p FastArm64Parser) failure_state_pointer(wrapper_source_id u32) ssa.ValueID {
-	wrapper := flat.source_type_name(wrapper_source_id)
-	is_result := wrapper == '__v_result'
+	is_result := wrapper_source_id == fastc_type_result
 	state_type := if is_result { p.program.result_state_type } else { p.program.option_state_type }
 	name := if is_result { 'fastc_result_state' } else { 'fastc_option_state' }
 	pointer_type := p.program.m.type_store.get_ptr(state_type)
@@ -5163,8 +5186,7 @@ fn (mut p FastArm64Parser) failure_state_pointer(wrapper_source_id u32) ssa.Valu
 }
 
 fn (mut p FastArm64Parser) store_option_failure(failed ssa.ValueID, wrapper_source_id u32) {
-	wrapper := flat.source_type_name(wrapper_source_id)
-	state_type := if wrapper == '__v_result' {
+	state_type := if wrapper_source_id == fastc_type_result {
 		p.program.result_state_type
 	} else {
 		p.program.option_state_type
@@ -5174,7 +5196,7 @@ fn (mut p FastArm64Parser) store_option_failure(failed ssa.ValueID, wrapper_sour
 }
 
 fn (mut p FastArm64Parser) store_result_error_details(error_type ssa.ValueID, error_message ssa.ValueID, error_code ssa.ValueID) {
-	if p.return_wrapper_text() != '__v_result' {
+	if p.return_wrapper != fastc_type_result {
 		return
 	}
 	typ := if error_type == ssa.ValueID(0) {
@@ -5715,13 +5737,13 @@ fn (mut p FastArm64Parser) parse_collection_for(index_name string, name string, 
 	data := p.program.instr1(.load, body_block, p.program.ptr_i8, p.program.struct_field_ptr(body_block, collection_slot, collection.typ, 0))
 	index64 := p.program.instr1(.zext, body_block, p.program.i64_type, index)
 	mut element_type := p.program.u8_type
-	mut element_type_name := 'u8'
+	mut element_type_name := flat.source_type_u8
 	mut offset := index64
 	if collection.typ == p.program.array_type {
-		element_type_name = flat.source_type_name(p.program.array_element_type_name(collection.typ_name) or {
+		element_type_name = p.program.array_element_type_name(collection.typ_name) or {
 			return p.unsupported('array loop type `${collection.typ_name_text()}`')
-		})
-		element_type = p.program.type_id(flat.source_type_id(element_type_name))
+		}
+		element_type = p.program.type_id(element_type_name)
 		element_size := p.program.m.get_or_add_const(p.program.i64_type, p.program.m.type_size(element_type).str())
 		offset = p.program.instr2(.mul, body_block, p.program.i64_type, index64, element_size)
 	}
@@ -5737,7 +5759,7 @@ fn (mut p FastArm64Parser) parse_collection_for(index_name string, name string, 
 	p.declare_local(name, FastArm64Local{
 		addr:     local_address
 		typ:      element_type
-		typ_name: flat.source_type_id(element_type_name)
+		typ_name: element_type_name
 	})
 	if index_name != '_' && index_name != '' {
 		p.declare_local(index_name, FastArm64Local{
@@ -5856,16 +5878,12 @@ fn (mut p FastArm64Parser) parse_map_collection_for(key_name string, value_name 
 	item_name := if key_name == '' { value_name } else { value_name }
 	item_address := if key_name == '' { key_address } else { local_value_address }
 	item_type := if key_name == '' { key_type } else { value_type }
-	item_type_name := if key_name == '' {
-		flat.source_type_name(key_type_name)
-	} else {
-		flat.source_type_name(value_type_name)
-	}
+	item_type_name := if key_name == '' { key_type_name } else { value_type_name }
 	if item_name != '_' {
 		p.declare_local(item_name, FastArm64Local{
 			addr:     item_address
 			typ:      item_type
-			typ_name: flat.source_type_id(item_type_name)
+			typ_name: item_type_name
 		})
 	}
 	p.push_loop(done_block, increment_block)
@@ -6282,14 +6300,14 @@ fn (mut p FastArm64Parser) parse_expression(min_precedence int) !FastArm64Value 
 			continue
 		}
 		contextual_right_type := if op in [.key_in, .not_in] && p.tok == .lsbr {
-			fastc_array_c_type(left.typ_name_text())
+			fastc_array_c_type_id(left.typ_name)
 		} else if op == .left_shift && left.typ == p.program.array_type {
-			flat.source_type_name(p.program.array_element_type_name(left.typ_name) or { u32(0) })
+			p.program.array_element_type_name(left.typ_name) or { u32(0) }
 		} else {
-			''
+			u32(0)
 		}
-		right := if contextual_right_type != '' {
-			p.parse_contextual_value_with_precedence(flat.source_type_id(contextual_right_type), precedence + 1)!
+		right := if contextual_right_type != 0 {
+			p.parse_contextual_value_with_precedence(contextual_right_type, precedence + 1)!
 		} else if p.tok == .dot {
 			p.parse_enum_shorthand(left.typ_name)!
 		} else {
@@ -6370,7 +6388,8 @@ fn (mut p FastArm64Parser) parse_prefix() !FastArm64Value {
 			}
 		}
 		if p.tok == .name && (p.lit in ['bool', 'i8', 'char', 'i16', 'int', 'i32', 'rune', 'i64',
-			'u8', 'u16', 'u32', 'u64', 'isize', 'usize', 'f32', 'f64', 'voidptr', 'byteptr', 'charptr'] || flat.source_type_id(p.lit) in p.program.type_ids || p.program.type_aliases.contains(p.lit)) {
+			'u8', 'u16', 'u32', 'u64', 'isize', 'uint', 'usize', 'f32', 'f64', 'voidptr', 'byteptr',
+			'charptr'] || p.program.has_type_text(p.lit)) {
 			mut look := p.s
 			if look.scan() == .lpar {
 				type_name := p.lit
@@ -6400,14 +6419,14 @@ fn (mut p FastArm64Parser) parse_prefix() !FastArm64Value {
 			return FastArm64Value{
 				id:       pointer
 				typ:      pointer_type
-				typ_name: flat.source_type_id('&${value.typ_name_text()}')
+				typ_name: flat.source_type_composition_one(.pointer, value.typ_name)
 			}
 		}
 		if value.address != ssa.ValueID(0) {
 			return FastArm64Value{
 				id:       value.address
 				typ:      p.program.m.type_store.get_ptr(value.typ)
-				typ_name: flat.source_type_id('&${value.typ_name_text()}')
+				typ_name: flat.source_type_composition_one(.pointer, value.typ_name)
 			}
 		}
 		slot := p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(value.typ))
@@ -6415,7 +6434,7 @@ fn (mut p FastArm64Parser) parse_prefix() !FastArm64Value {
 		return FastArm64Value{
 			id:       slot
 			typ:      p.program.m.type_store.get_ptr(value.typ)
-			typ_name: flat.source_type_id('&${value.typ_name_text()}')
+			typ_name: flat.source_type_composition_one(.pointer, value.typ_name)
 		}
 	}
 	if p.tok == .mul {
@@ -6428,7 +6447,7 @@ fn (mut p FastArm64Parser) parse_prefix() !FastArm64Value {
 		return FastArm64Value{
 			id:       p.program.instr1(.load, p.cur_block, layout.elem_type, pointer.id)
 			typ:      layout.elem_type
-			typ_name: flat.source_type_id(pointer.typ_name_text().trim_left('&'))
+			typ_name: flat.source_type_syntax(pointer.typ_name).pointer_raw_base()
 			address:  pointer.id
 		}
 	}
@@ -6519,7 +6538,7 @@ fn (mut p FastArm64Parser) propagate_option_failure(value FastArm64Value) !FastA
 	p.mark_terminated(p.cur_block)
 	p.cur_block = failure_block
 	p.emit_return_cleanup()!
-	if p.return_wrapper_text() in ['Option', '__v_result'] {
+	if p.return_wrapper in [fastc_type_option, fastc_type_result] {
 		p.store_result_error_details(value.result_error_type, value.result_error_message, value.result_error_code)
 		p.store_option_failure(p.program.m.get_or_add_const(p.program.i1_type, '1'), p.return_wrapper)
 		if p.return_typ == p.program.void_type {
@@ -6891,7 +6910,7 @@ fn (mut p FastArm64Parser) parse_match_expression() !FastArm64Value {
 	mut test_block := p.cur_block
 	mut result_slot := ssa.ValueID(0)
 	mut result_type := ssa.TypeID(0)
-	mut result_name := ''
+	mut result_name_id := u32(0)
 	mut result_tuple_types := []u32{}
 	mut has_option_metadata := false
 	mut has_else := false
@@ -6946,14 +6965,14 @@ fn (mut p FastArm64Parser) parse_match_expression() !FastArm64Value {
 			arm_terminated = true
 		} else {
 			expected_arm_type := if result_tuple_types.len > 0 {
-				flat.source_type_name(result_tuple_types[0])
+				result_tuple_types[0]
 			} else {
-				result_name
+				result_name_id
 			}
 			arm_value = if result_slot == ssa.ValueID(0) {
 				p.parse_expression(0)!
 			} else {
-				p.parse_contextual_value(flat.source_type_id(expected_arm_type))!
+				p.parse_contextual_value(expected_arm_type)!
 			}
 			if p.tok == .comma {
 				mut values := [arm_value]
@@ -6968,10 +6987,10 @@ fn (mut p FastArm64Parser) parse_match_expression() !FastArm64Value {
 					}
 				}
 				mut types := []ssa.TypeID{cap: values.len}
-				mut type_names := []string{cap: values.len}
+				mut type_names := []u32{cap: values.len}
 				for item in values {
 					types << item.typ
-					type_names << item.typ_name_text()
+					type_names << item.typ_name
 				}
 				tuple_type := p.program.m.type_store.get_tuple(types)
 				tuple_slot := p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(tuple_type))
@@ -6983,7 +7002,7 @@ fn (mut p FastArm64Parser) parse_match_expression() !FastArm64Value {
 					id:          p.program.instr1(.load, p.cur_block, tuple_type, tuple_slot)
 					typ:         tuple_type
 					typ_name:    flat.source_type_id('MultiReturn')
-					tuple_types: flat.TypeTextList.from_names(type_names)
+					tuple_types: flat.TypeTextList{ ids: type_names }
 				}
 			}
 		}
@@ -6996,11 +7015,11 @@ fn (mut p FastArm64Parser) parse_match_expression() !FastArm64Value {
 			p.store_if_expression_option_metadata(arm_value, option_failed_slot, result_error_type_slot, result_error_code_slot, result_error_message_slot)
 			if result_slot == ssa.ValueID(0) {
 				result_type = arm_value.typ
-				result_name = arm_value.typ_name_text()
-				result_tuple_types = flat.TypeTextList.from_names(arm_value.tuple_types_text().clone()).ids
+				result_name_id = arm_value.typ_name
+				result_tuple_types = arm_value.tuple_types.ids.clone()
 				result_slot = p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(result_type))
 			} else if arm_value.typ != result_type {
-				arm_value = p.convert_value(arm_value, result_type, flat.source_type_id(result_name))
+				arm_value = p.convert_value(arm_value, result_type, result_name_id)
 			}
 			p.program.instr2(.store, p.cur_block, p.program.void_type, arm_value.id, result_slot)
 			p.program.instr1(.jmp, p.cur_block, p.program.void_type, ssa.ValueID(merge_block))
@@ -7025,7 +7044,7 @@ fn (mut p FastArm64Parser) parse_match_expression() !FastArm64Value {
 	return FastArm64Value{
 		id:                   p.program.instr1(.load, merge_block, result_type, result_slot)
 		typ:                  result_type
-		typ_name:             flat.source_type_id(result_name)
+		typ_name:             result_name_id
 		tuple_types:          flat.TypeTextList{ ids: result_tuple_types.clone() }
 		option_failed:        if has_option_metadata {
 			p.program.instr1(.load, merge_block, p.program.i1_type, option_failed_slot)
@@ -7056,8 +7075,8 @@ fn (mut p FastArm64Parser) parse_sizeof_expression() !FastArm64Value {
 	if p.tok == .name {
 		mut look := p.s
 		if look.scan() == .rpar && (p.lit in ['bool', 'i8', 'char', 'i16', 'int', 'i32', 'rune',
-			'i64', 'u8', 'u16', 'u32', 'u64', 'isize', 'usize', 'f32', 'f64', 'voidptr', 'byteptr',
-			'charptr', 'string'] || flat.source_type_id(p.lit) in p.program.type_ids || p.program.type_aliases.contains(p.lit)) {
+			'i64', 'u8', 'u16', 'u32', 'u64', 'isize', 'uint', 'usize', 'f32', 'f64', 'voidptr',
+			'byteptr', 'charptr', 'string'] || p.program.has_type_text(p.lit)) {
 			type_name := p.lit
 			p.next()
 			p.expect(.rpar)!
@@ -7586,7 +7605,6 @@ fn (mut p FastArm64Parser) stringify(value FastArm64Value) !FastArm64Value {
 }
 
 fn (mut p FastArm64Parser) parse_if_expression(expected_type_name_source_id u32) !FastArm64Value {
-	expected_type_name := flat.source_type_name(expected_type_name_source_id)
 	p.push_local_scope()
 	p.expect(.key_if)!
 	p.validate_if_condition()!
@@ -7639,7 +7657,7 @@ fn (mut p FastArm64Parser) parse_if_expression(expected_type_name_source_id u32)
 	p.mark_terminated(p.cur_block)
 	p.cur_block = then_block
 	p.expect(.lcbr)!
-	then_value := if expected_type_name == '' {
+	then_value := if expected_type_name_source_id == 0 {
 		p.parse_expression(0)!
 	} else {
 		p.parse_contextual_value(expected_type_name_source_id)!
@@ -7910,7 +7928,7 @@ fn (mut p FastArm64Parser) parse_name_expression() !FastArm64Value {
 			typ_name: flat.source_type_id('&u8')
 		}
 	}
-	if p.tok == .lcbr && (flat.source_type_id(first_name) in p.program.type_ids || p.program.type_aliases.contains(first_name)) {
+	if p.tok == .lcbr && p.program.has_type_text(first_name) {
 		return p.parse_struct_literal(flat.source_type_id(first_name))
 	}
 	local_constant_key := fastc_constant_key(p.source_file.header.module_name, first_name)
@@ -7927,6 +7945,7 @@ fn (mut p FastArm64Parser) parse_name_expression() !FastArm64Value {
 	mut constant_key := fastc_constant_key(p.source_file.header.module_name, first_name)
 	mut display_name := first_name
 	mut qualified_type_key := ''
+	mut qualified_type_source_id := u32(0)
 	if p.tok == .dot {
 		p.next()
 		if p.tok != .name && !p.tok.is_keyword() {
@@ -7934,7 +7953,7 @@ fn (mut p FastArm64Parser) parse_name_expression() !FastArm64Value {
 		}
 		member := p.lit
 		module_name := p.source_file.header.imports[first_name] or { first_name }
-		key = if flat.source_type_id(first_name) in p.program.type_ids {
+		key = if p.program.has_registered_type_text(first_name) {
 			'${fastc_type_key(p.source_file.header.module_name, first_name)}.${member}'
 		} else {
 			fastc_function_key(module_name, member)
@@ -7943,7 +7962,10 @@ fn (mut p FastArm64Parser) parse_name_expression() !FastArm64Value {
 		display_name = '${first_name}.${member}'
 		p.next()
 		qualified_type_key = fastc_type_key(module_name, member)
-		if p.tok == .dot && (flat.source_type_id(qualified_type_key) in p.program.type_ids || p.program.type_aliases.contains(qualified_type_key) || qualified_type_key in p.program.declared_types) {
+		if p.tok in [.dot, .lpar, .lcbr] {
+			qualified_type_source_id = flat.source_type_existing_id(qualified_type_key) or { u32(0) }
+		}
+		if p.tok == .dot && (p.program.has_type_name(qualified_type_source_id) || qualified_type_source_id in p.program.declared_types) {
 			p.next()
 			if p.tok != .name && !p.tok.is_keyword() {
 				return p.unsupported('qualified static function name')
@@ -7956,19 +7978,19 @@ fn (mut p FastArm64Parser) parse_name_expression() !FastArm64Value {
 		}
 	}
 	if p.tok == .lpar {
-		if (flat.source_type_id(qualified_type_key) in p.program.type_ids || p.program.type_aliases.contains(qualified_type_key)) && display_name.count('.') == 1 && key !in p.program.functions {
-			return p.parse_cast(flat.source_type_id(qualified_type_key))
+		if p.program.has_type_name(qualified_type_source_id) && display_name.count('.') == 1 && key !in p.program.functions {
+			return p.parse_cast(qualified_type_source_id)
 		}
 		if (first_name in ['int', 'i8', 'char', 'i16', 'i32', 'rune', 'i64', 'u8', 'u16', 'u32',
-			'u64', 'isize', 'usize', 'f32', 'f64', 'bool', 'voidptr', 'byteptr', 'charptr'] || flat.source_type_id(first_name) in p.program.type_ids || p.program.type_aliases.contains(first_name)) && display_name == first_name {
+			'u64', 'isize', 'uint', 'usize', 'f32', 'f64', 'bool', 'voidptr', 'byteptr', 'charptr'] || p.program.has_type_text(first_name)) && display_name == first_name {
 			return p.parse_cast(flat.source_type_id(first_name))
 		}
 		return p.parse_call(key, display_name)
 	}
-	if p.tok == .lcbr && flat.source_type_id(qualified_type_key) in p.program.type_ids {
-		return p.parse_struct_literal(flat.source_type_id(qualified_type_key))
+	if p.tok == .lcbr && qualified_type_source_id in p.program.type_ids {
+		return p.parse_struct_literal(qualified_type_source_id)
 	}
-	if p.tok == .lcbr && (flat.source_type_id(display_name) in p.program.type_ids || display_name in [
+	if p.tok == .lcbr && (p.program.has_registered_type_text(display_name) || display_name in [
 		'C.fd_set',
 		'C.timeval',
 	]) {
@@ -8147,9 +8169,8 @@ fn (mut p FastArm64Parser) parse_name_expression() !FastArm64Value {
 }
 
 fn (mut p FastArm64Program) ensure_c_fd_type(name_source_id u32) {
-	name := flat.source_type_name(name_source_id)
 	if existing := p.type_ids[name_source_id] {
-		if name == 'C.fd_set' && p.m.type_store.types[existing].fields.len == 0 {
+		if name_source_id == fastc_arm64_fd_set_source_type && p.m.type_store.types[existing].fields.len == 0 {
 			mut fields := []ssa.TypeID{}
 			mut field_names := []string{}
 			for i in 0 .. 16 {
@@ -8167,7 +8188,7 @@ fn (mut p FastArm64Program) ensure_c_fd_type(name_source_id u32) {
 	}
 	mut fields := []ssa.TypeID{}
 	mut field_names := []string{}
-	if name == 'C.timeval' {
+	if name_source_id == fastc_arm64_timeval_source_type {
 		fields = [p.u64_type, p.u64_type]
 		field_names = ['tv_sec', 'tv_usec']
 	} else {
@@ -8311,10 +8332,12 @@ fn (mut p FastArm64Parser) parse_contextual_value_with_precedence(type_name_sour
 
 fn (mut p FastArm64Parser) source_type_id(type_name_source_id u32) ssa.TypeID {
 	type_name := flat.source_type_name(type_name_source_id)
-	if !type_name.contains('.') && !type_name.contains('__') {
+	if !flat.source_type_shape(type_name_source_id).has(.dotted) && !flat.source_type_syntax(type_name_source_id).contains_doubleunderscore() {
 		key := fastc_type_key(p.source_file.header.module_name, type_name)
-		if id := p.program.type_ids[flat.source_type_id(key)] {
-			return id
+		if key_id := flat.source_type_existing_id(key) {
+			if id := p.program.type_ids[key_id] {
+				return id
+			}
 		}
 	}
 	return p.program.type_id(type_name_source_id)
@@ -8374,7 +8397,7 @@ fn (p &FastArm64Parser) fixed_array_length(value FastArm64Value) ?int {
 }
 
 fn (mut p FastArm64Parser) parse_array_literal() !FastArm64Value {
-	expected_element_type_name := p.array_element_text()
+	expected_element_type_name := p.array_element
 	p.expect(.lsbr)!
 	if p.tok != .rsbr {
 		mut look := p.s
@@ -8414,28 +8437,28 @@ fn (mut p FastArm64Parser) parse_array_literal() !FastArm64Value {
 			fixed_length := p.fixed_array_length(length) or {
 				return p.unsupported('fixed array length')
 			}
-			fixed_type_name := fastc_fixed_array_type(fixed_length.str(), flat.source_type_name(element_type_name))
-			return p.default_fixed_array_value(p.program.type_id(flat.source_type_id(fixed_type_name)), flat.source_type_id(fixed_type_name))
+			fixed_type_name := fastc_fixed_array_type_id(fixed_length.str(), element_type_name)
+			return p.default_fixed_array_value(p.program.type_id(fixed_type_name), fixed_type_name)
 		}
 	}
 	if p.tok != .rsbr {
 		mut initial := []FastArm64Value{}
 		for p.tok != .rsbr {
 			mut item := if p.tok == .dot && (initial.len > 0 || p.array_element != u32(0)) {
-				p.parse_enum_shorthand(flat.source_type_id(if initial.len > 0 {
-					initial[0].typ_name_text()
+				p.parse_enum_shorthand(if initial.len > 0 {
+					initial[0].typ_name
 				} else {
-					p.array_element_text()
-				}))!
-			} else if expected_element_type_name != '' {
-				p.parse_contextual_value(flat.source_type_id(expected_element_type_name))!
+					p.array_element
+				})!
+			} else if expected_element_type_name != 0 {
+				p.parse_contextual_value(expected_element_type_name)!
 			} else if initial.len > 0 {
 				p.parse_contextual_value(initial[0].typ_name)!
 			} else {
 				p.parse_expression(0)!
 			}
-			if expected_element_type_name != '' && item.typ != p.program.type_id(flat.source_type_id(expected_element_type_name)) {
-				item = p.convert_value(item, p.program.type_id(flat.source_type_id(expected_element_type_name)), flat.source_type_id(expected_element_type_name))
+			if expected_element_type_name != 0 && item.typ != p.program.type_id(expected_element_type_name) {
+				item = p.convert_value(item, p.program.type_id(expected_element_type_name), expected_element_type_name)
 			} else if initial.len > 0 && item.typ != initial[0].typ {
 				item = p.convert_value(item, initial[0].typ, initial[0].typ_name)
 			}
@@ -8455,12 +8478,12 @@ fn (mut p FastArm64Parser) parse_array_literal() !FastArm64Value {
 			typ:      p.program.i32_type
 			typ_name: flat.source_type_int
 		}
-		element_type_name := if expected_element_type_name == '' {
-			initial[0].typ_name_text()
+		element_type_name := if expected_element_type_name == 0 {
+			initial[0].typ_name
 		} else {
 			expected_element_type_name
 		}
-		return p.make_array(flat.source_type_id(element_type_name), initial, length, length)
+		return p.make_array(element_type_name, initial, length, length)
 	}
 	p.next()
 	if p.tok != .name && !p.tok.is_keyword() && p.tok !in [.amp, .and, .mul, .question, .not, .lsbr,
@@ -8548,7 +8571,6 @@ fn (mut p FastArm64Parser) parse_array_literal() !FastArm64Value {
 }
 
 fn (mut p FastArm64Parser) make_array(element_type_name_source_id u32, initial []FastArm64Value, length FastArm64Value, capacity FastArm64Value) FastArm64Value {
-	element_type_name := flat.source_type_name(element_type_name_source_id)
 	element_type := p.program.type_id(element_type_name_source_id)
 	element_size := p.program.m.get_or_add_const(p.program.i64_type, p.program.m.type_size(element_type).str())
 	length64 := p.integer_to_i64(length)
@@ -8562,7 +8584,7 @@ fn (mut p FastArm64Parser) make_array(element_type_name_source_id u32, initial [
 			capacity64,
 		])
 		typ:      p.program.array_type
-		typ_name: flat.source_type_id(fastc_array_c_type(element_type_name))
+		typ_name: fastc_array_c_type_id(element_type_name_source_id)
 	}
 	if initial.len > 0 {
 		slot := p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(p.program.array_type))
@@ -8669,7 +8691,7 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 				return FastArm64Value{
 					id:       p.program.instr1(.load, p.cur_block, p.program.array_type, array_slot)
 					typ:      p.program.array_type
-					typ_name: flat.source_type_id(value.typ_name_text().trim_right('*'))
+					typ_name: fastc_trim_pointer_type(value.typ_name)
 					address:  array_slot
 				}
 			}
@@ -8689,7 +8711,7 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 			return FastArm64Value{
 				id:       p.program.instr1(.load, p.cur_block, p.program.array_type, array_slot)
 				typ:      p.program.array_type
-				typ_name: flat.source_type_id(value.typ_name_text().trim_right('*'))
+				typ_name: fastc_trim_pointer_type(value.typ_name)
 				address:  array_slot
 			}
 		}
@@ -8699,8 +8721,8 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 			p.expect(.comma)!
 			count := p.parse_expression(0)!
 			p.expect(.rpar)!
-			array_type_name := value.typ_name_text().trim_right('*')
-			element_type_name := (p.program.array_element_type_name(flat.source_type_id(array_type_name)) or {
+			array_type_name := fastc_trim_pointer_type(value.typ_name)
+			element_type_name := (p.program.array_element_type_name(array_type_name) or {
 				return p.unsupported('array push_many type `${value.typ_name_text()}`')
 			})
 			mut array := value
@@ -8708,7 +8730,7 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 				array = FastArm64Value{
 					id:       p.program.instr1(.load, p.cur_block, p.program.array_type, value.id)
 					typ:      p.program.array_type
-					typ_name: flat.source_type_id(array_type_name)
+					typ_name: array_type_name
 					address:  value.id
 				}
 			}
@@ -8898,23 +8920,23 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 	}
 	mut field := -1
 	mut field_type := ssa.TypeID(0)
-	mut field_type_name := ''
+	mut field_type_name := u32(0)
 	if value.typ == p.program.str_type {
 		match member {
 			'str' {
 				field = 0
 				field_type = p.program.ptr_i8
-				field_type_name = 'byteptr'
+				field_type_name = fastc_type_byteptr
 			}
 			'len' {
 				field = 1
 				field_type = p.program.i32_type
-				field_type_name = 'int'
+				field_type_name = flat.source_type_int
 			}
 			'is_lit' {
 				field = 2
 				field_type = p.program.i32_type
-				field_type_name = 'int'
+				field_type_name = flat.source_type_int
 			}
 			else {}
 		}
@@ -8930,10 +8952,10 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 		}
 		if field == 0 {
 			field_type = p.program.ptr_i8
-			field_type_name = 'voidptr'
+			field_type_name = flat.source_type_voidptr
 		} else if field >= 0 {
 			field_type = p.program.i32_type
-			field_type_name = 'int'
+			field_type_name = flat.source_type_int
 		}
 	} else {
 		mut layout_type := value.typ
@@ -8949,7 +8971,7 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 			}
 			field = i
 			field_type = layout.fields[i]
-			field_type_name = flat.source_type_name(p.program.field_type_name(layout_type, i))
+			field_type_name = p.program.field_type_name(layout_type, i)
 			if base_address == ssa.ValueID(0) {
 				base_address = p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(layout_type))
 				p.program.instr2(.store, p.cur_block, p.program.void_type, value.id, base_address)
@@ -8958,7 +8980,7 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 			return FastArm64Value{
 				id:       p.program.instr1(.load, p.cur_block, field_type, value_slot)
 				typ:      field_type
-				typ_name: flat.source_type_id(field_type_name)
+				typ_name: field_type_name
 				address:  value_slot
 			}
 		}
@@ -8972,7 +8994,7 @@ fn (mut p FastArm64Parser) parse_selector(value FastArm64Value) !FastArm64Value 
 	return FastArm64Value{
 		id:       p.program.instr1(.load, p.cur_block, field_type, field_address)
 		typ:      field_type
-		typ_name: flat.source_type_id(field_type_name)
+		typ_name: field_type_name
 		address:  field_address
 	}
 }
@@ -9505,12 +9527,8 @@ fn (mut p FastArm64Parser) emit_map_items_array(map_value FastArm64Value, keys b
 	key_type_name := key_type_name_source_id
 	value_type_name := value_type_name_source_id
 
-	element_type_name := if keys {
-		flat.source_type_name(key_type_name)
-	} else {
-		flat.source_type_name(value_type_name)
-	}
-	element_type := p.program.type_id(flat.source_type_id(element_type_name))
+	element_type_name := if keys { key_type_name } else { value_type_name }
+	element_type := p.program.type_id(element_type_name)
 	clone_items := p.array_default_value_needs_clone(element_type, 0)
 	map_slot := p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(p.program.map_type))
 	p.program.instr2(.store, p.cur_block, p.program.void_type, map_value.id, map_slot)
@@ -9563,10 +9581,10 @@ fn (mut p FastArm64Parser) emit_map_items_array(map_value FastArm64Value, keys b
 		item := FastArm64Value{
 			id:       p.program.instr1(.load, p.cur_block, element_type, typed_source)
 			typ:      element_type
-			typ_name: flat.source_type_id(element_type_name)
+			typ_name: element_type_name
 			address:  typed_source
 		}
-		cloned_item := p.clone_array_default_value(item, flat.source_type_id(element_type_name))
+		cloned_item := p.clone_array_default_value(item, element_type_name)
 		p.program.instr2(.store, p.cur_block, p.program.void_type, cloned_item.id, typed_destination)
 		next := p.program.instr2(.add, p.cur_block, p.program.i64_type, index, one)
 		p.program.instr2(.store, p.cur_block, p.program.void_type, next, index_slot)
@@ -9597,7 +9615,7 @@ fn (mut p FastArm64Parser) emit_map_items_array(map_value FastArm64Value, keys b
 	return FastArm64Value{
 		id:       p.program.instr1(.load, p.cur_block, p.program.array_type, array_slot)
 		typ:      p.program.array_type
-		typ_name: flat.source_type_id(fastc_array_c_type(element_type_name))
+		typ_name: fastc_array_c_type_id(element_type_name)
 		address:  array_slot
 	}
 }
@@ -9616,7 +9634,7 @@ fn (p &FastArm64Program) array_element_type_name(type_name u32) ?u32 {
 		if element := fastc_array_element_type(current) {
 			return element
 		}
-		current = p.type_aliases.type_id(flat.source_type_name(current)) or { return none }
+		current = p.type_aliases.type_id(current) or { return none }
 	}
 	return none
 }
@@ -9624,24 +9642,25 @@ fn (p &FastArm64Program) array_element_type_name(type_name u32) ?u32 {
 fn (p &FastArm64Program) resolved_type_name(type_name u32) u32 {
 	mut current := fastc_normalize_inferred_type(type_name)
 	for _ in 0 .. 8 {
-		current = p.type_aliases.type_id(flat.source_type_name(current)) or { return current }
+		current = p.type_aliases.type_id(current) or { return current }
 	}
 	return current
 }
 
 fn (mut p FastArm64Parser) resolve_method_key(value FastArm64Value, method string) ?string {
-	receiver_name := value.typ_name_text().trim_right('*')
+	receiver_id := fastc_trim_pointer_type(value.typ_name)
+	receiver_syntax := flat.source_type_syntax(receiver_id)
 	// An array-typed receiver (`[]T`, `&[]T`) takes the builtin array method:
 	// an alias of `[]T` shares the array layout, so its own methods would
 	// otherwise match a plain array receiver by type.
-	if receiver_name.trim_left('&').starts_with('[]') {
+	if flat.source_type_shape(receiver_syntax.pointer_raw_base()).has(.array_type) {
 		array_key := 'array.${method}'
 		if array_key in p.program.functions {
 			return array_key
 		}
 	}
-	for semantic_receiver in [receiver_name, receiver_name.replace('__', '.')] {
-		key := '${semantic_receiver}.${method}'
+	for semantic_receiver in [receiver_id, receiver_syntax.doubleunderscore_dotted()] {
+		key := flat.source_type_name(flat.source_type_composition_two(.qualified, semantic_receiver, flat.source_type_id(method)))
 		if key in p.program.functions {
 			return key
 		}
@@ -9708,7 +9727,7 @@ fn (mut p FastArm64Parser) emit_zero_argument_method(value FastArm64Value, metho
 }
 
 fn (mut p FastArm64Parser) parse_method_call(value FastArm64Value, method string) !FastArm64Value {
-	if value.typ_name_text() == 'IError' && method in ['msg', 'str', 'code'] {
+	if value.typ_name == fastc_type_ierror && method in ['msg', 'str', 'code'] {
 		p.expect(.lpar)!
 		p.expect(.rpar)!
 		code := if value.result_error_code == ssa.ValueID(0) {
@@ -9832,36 +9851,36 @@ fn (mut p FastArm64Parser) parse_method_call(value FastArm64Value, method string
 			operands << argument.id
 		}
 	}
-	if signature.return_type_text() in ['Option', '__v_result'] {
+	if signature.return_type in [fastc_type_option, fastc_type_result] {
 		p.store_option_success(signature.return_type)
 	}
 	result := p.program.m.add_instr(.call, p.cur_block, ret, operands)
-	state_type := if signature.return_type_text() == '__v_result' {
+	state_type := if signature.return_type == fastc_type_result {
 		p.program.result_state_type
 	} else {
 		p.program.option_state_type
 	}
-	option_state := if signature.return_type_text() in ['Option', '__v_result'] {
+	option_state := if signature.return_type in [fastc_type_option, fastc_type_result] {
 		p.failure_state_pointer(signature.return_type)
 	} else {
 		ssa.ValueID(0)
 	}
-	option_failed := if signature.return_type_text() in ['Option', '__v_result'] {
+	option_failed := if signature.return_type in [fastc_type_option, fastc_type_result] {
 		p.program.instr1(.load, p.cur_block, p.program.i1_type, p.program.struct_field_ptr(p.cur_block, option_state, state_type, 0))
 	} else {
 		ssa.ValueID(0)
 	}
-	result_error_type := if signature.return_type_text() == '__v_result' {
+	result_error_type := if signature.return_type == fastc_type_result {
 		p.program.instr1(.load, p.cur_block, p.program.u64_type, p.program.struct_field_ptr(p.cur_block, option_state, p.program.result_state_type, 1))
 	} else {
 		ssa.ValueID(0)
 	}
-	result_error_code := if signature.return_type_text() == '__v_result' {
+	result_error_code := if signature.return_type == fastc_type_result {
 		p.program.instr1(.load, p.cur_block, p.program.i32_type, p.program.struct_field_ptr(p.cur_block, option_state, p.program.result_state_type, 2))
 	} else {
 		ssa.ValueID(0)
 	}
-	result_error_message := if signature.return_type_text() == '__v_result' {
+	result_error_message := if signature.return_type == fastc_type_result {
 		p.load_result_error_message(option_state)
 	} else {
 		ssa.ValueID(0)
@@ -9873,10 +9892,7 @@ fn (mut p FastArm64Parser) parse_method_call(value FastArm64Value, method string
 		result_error_type:    result_error_type
 		result_error_message: result_error_message
 		result_error_code:    result_error_code
-		typ_name:             (if signature.return_type_text() in [
-			'Option',
-			'__v_result',
-		] {
+		typ_name:             (if signature.return_type in [fastc_type_option, fastc_type_result] {
 			signature.option_type
 		} else {
 			signature.return_type
@@ -10240,8 +10256,8 @@ fn (mut p FastArm64Parser) parse_map_literal() !FastArm64Value {
 
 	p.tok = value_next
 	p.lit = p.s.lit
-	map_type_name := fastc_map_c_type(flat.source_type_name(key_type_name), flat.source_type_name(value_type_name))
-	mut result := p.new_empty_map_value(flat.source_type_id(map_type_name))!
+	map_type_name := fastc_map_c_type_id(key_type_name, value_type_name)
+	mut result := p.new_empty_map_value(map_type_name)!
 	key_type := p.program.type_id(key_type_name)
 	p.expect(.lcbr)!
 	for p.tok != .rcbr {
@@ -10302,8 +10318,8 @@ fn (mut p FastArm64Parser) new_empty_map_value(map_type_name_source_id u32) !Fas
 }
 
 fn (mut p FastArm64Parser) parse_inferred_map_literal() !FastArm64Value {
-	expected_key_type_name := p.map_key_text()
-	expected_value_type_name := p.map_value_text()
+	expected_key_type_name_id := p.map_key
+	expected_value_type_name_id := p.map_value
 	p.expect(.lcbr)!
 	mut keys := []FastArm64Value{}
 	mut values := []FastArm64Value{}
@@ -10312,24 +10328,24 @@ fn (mut p FastArm64Parser) parse_inferred_map_literal() !FastArm64Value {
 			p.next()
 			continue
 		}
-		keys << if expected_key_type_name == '' && keys.len == 0 {
+		keys << if expected_key_type_name_id == 0 && keys.len == 0 {
 			p.parse_expression(0)!
 		} else {
-			p.parse_contextual_value(flat.source_type_id(if expected_key_type_name == '' {
-				keys[0].typ_name_text()
+			p.parse_contextual_value(if expected_key_type_name_id == 0 {
+				keys[0].typ_name
 			} else {
-				expected_key_type_name
-			}))!
+				expected_key_type_name_id
+			})!
 		}
 		p.expect(.colon)!
-		values << if expected_value_type_name == '' && values.len == 0 {
+		values << if expected_value_type_name_id == 0 && values.len == 0 {
 			p.parse_expression(0)!
 		} else {
-			p.parse_contextual_value(flat.source_type_id(if expected_value_type_name == '' {
-				values[0].typ_name_text()
+			p.parse_contextual_value(if expected_value_type_name_id == 0 {
+				values[0].typ_name
 			} else {
-				expected_value_type_name
-			}))!
+				expected_value_type_name_id
+			})!
 		}
 		if p.tok in [.comma, .semicolon] {
 			p.next()
@@ -10341,17 +10357,17 @@ fn (mut p FastArm64Parser) parse_inferred_map_literal() !FastArm64Value {
 	if keys.len == 0 {
 		return p.unsupported('empty inferred map literal')
 	}
-	key_type_name := if expected_key_type_name == '' {
-		keys[0].typ_name_text()
+	key_type_name_id := if expected_key_type_name_id == 0 {
+		keys[0].typ_name
 	} else {
-		expected_key_type_name
+		expected_key_type_name_id
 	}
-	value_type_name := if expected_value_type_name == '' {
-		values[0].typ_name_text()
+	value_type_name_id := if expected_value_type_name_id == 0 {
+		values[0].typ_name
 	} else {
-		expected_value_type_name
+		expected_value_type_name_id
 	}
-	mut result := p.new_empty_map_value(flat.source_type_id(fastc_map_c_type(key_type_name, value_type_name)))!
+	mut result := p.new_empty_map_value(fastc_map_c_type_id(key_type_name_id, value_type_name_id))!
 	for i, key in keys {
 		p.emit_map_set(result, key, values[i])!
 	}
@@ -10596,41 +10612,41 @@ fn (mut p FastArm64Parser) parse_call(key string, display_name string) !FastArm6
 		}
 	}
 	if is_spawn_call {
-		if signature.return_type_text() in ['Option', '__v_result'] || signature.return_types.ids.len > 0 {
+		if signature.return_type in [fastc_type_option, fastc_type_result] || signature.return_types.ids.len > 0 {
 			return p.unsupported('spawn of optional or multi-return function `${display_name}`')
 		}
 		return p.emit_spawn_call(resolved, symbol, func_id, ret, signature.return_type, signature.parameter_types.ids.clone(), operands[1..])
 	}
-	if signature.return_type_text() in ['Option', '__v_result'] {
+	if signature.return_type in [fastc_type_option, fastc_type_result] {
 		p.store_option_success(signature.return_type)
 	}
 	result := p.program.m.add_instr(.call, p.cur_block, ret, operands)
-	state_type := if signature.return_type_text() == '__v_result' {
+	state_type := if signature.return_type == fastc_type_result {
 		p.program.result_state_type
 	} else {
 		p.program.option_state_type
 	}
-	option_state := if signature.return_type_text() in ['Option', '__v_result'] {
+	option_state := if signature.return_type in [fastc_type_option, fastc_type_result] {
 		p.failure_state_pointer(signature.return_type)
 	} else {
 		ssa.ValueID(0)
 	}
-	option_failed := if signature.return_type_text() in ['Option', '__v_result'] {
+	option_failed := if signature.return_type in [fastc_type_option, fastc_type_result] {
 		p.program.instr1(.load, p.cur_block, p.program.i1_type, p.program.struct_field_ptr(p.cur_block, option_state, state_type, 0))
 	} else {
 		ssa.ValueID(0)
 	}
-	result_error_type := if signature.return_type_text() == '__v_result' {
+	result_error_type := if signature.return_type == fastc_type_result {
 		p.program.instr1(.load, p.cur_block, p.program.u64_type, p.program.struct_field_ptr(p.cur_block, option_state, p.program.result_state_type, 1))
 	} else {
 		ssa.ValueID(0)
 	}
-	result_error_code := if signature.return_type_text() == '__v_result' {
+	result_error_code := if signature.return_type == fastc_type_result {
 		p.program.instr1(.load, p.cur_block, p.program.i32_type, p.program.struct_field_ptr(p.cur_block, option_state, p.program.result_state_type, 2))
 	} else {
 		ssa.ValueID(0)
 	}
-	result_error_message := if signature.return_type_text() == '__v_result' {
+	result_error_message := if signature.return_type == fastc_type_result {
 		p.load_result_error_message(option_state)
 	} else {
 		ssa.ValueID(0)
@@ -10642,10 +10658,7 @@ fn (mut p FastArm64Parser) parse_call(key string, display_name string) !FastArm6
 		result_error_type:    result_error_type
 		result_error_message: result_error_message
 		result_error_code:    result_error_code
-		typ_name:             (if signature.return_type_text() in [
-			'Option',
-			'__v_result',
-		] {
+		typ_name:             (if signature.return_type in [fastc_type_option, fastc_type_result] {
 			signature.option_type
 		} else {
 			signature.return_type
@@ -10703,7 +10716,7 @@ fn (p &FastArm64Parser) validate_call_argument_count(display_name string, resolv
 }
 
 fn fast_arm64_c_variadic_fixed_parameter_count(signature FastcFunctionSignature) int {
-	if signature.is_variadic && signature.parameter_types.ids.len > 0 && signature.parameter_types_text().last().starts_with('Array_') {
+	if signature.is_variadic && signature.parameter_types.ids.len > 0 && flat.source_type_query(signature.parameter_types.ids.last()).has(.c_array_prefix) {
 		return signature.parameter_types.ids.len - 1
 	}
 	return signature.parameter_types.ids.len
@@ -10774,7 +10787,6 @@ fn (mut p FastArm64Parser) parse_fd_set_macro(display_name string) !FastArm64Val
 }
 
 fn (mut p FastArm64Parser) emit_spawn_call(function_key string, symbol string, function_id int, return_type ssa.TypeID, return_type_name_source_id u32, parameter_type_names []u32, arguments []ssa.ValueID) !FastArm64Value {
-	return_type_name := flat.source_type_name(return_type_name_source_id)
 	mut parameter_types := []ssa.TypeID{cap: parameter_type_names.len}
 	for parameter_type_name in parameter_type_names {
 		parameter_types << p.program.type_id(parameter_type_name)
@@ -10787,7 +10799,7 @@ fn (mut p FastArm64Parser) emit_spawn_call(function_key string, symbol string, f
 		return FastArm64Value{
 			id:                p.program.m.get_or_add_const(p.program.u64_type, '0')
 			typ:               p.program.u64_type
-			typ_name:          flat.source_type_id('thread ${return_type_name}')
+			typ_name:          flat.source_type_composition_one(.thread, return_type_name_source_id)
 			is_spawned:        true
 			spawn_result_type: return_type
 			spawn_result_name: return_type_name_source_id
@@ -10876,7 +10888,7 @@ fn (mut p FastArm64Parser) emit_spawn_call(function_key string, symbol string, f
 	return FastArm64Value{
 		id:                 handle
 		typ:                p.program.u64_type
-		typ_name:           flat.source_type_id('thread ${return_type_name}')
+		typ_name:           flat.source_type_composition_one(.thread, return_type_name_source_id)
 		is_spawned:         true
 		spawn_handle:       handle
 		spawn_context:      raw_context
@@ -11641,14 +11653,13 @@ fn (mut p FastArm64Parser) emit_array_grow_storage(array_slot ssa.ValueID, grow 
 }
 
 fn fast_arm64_pointer_element_type_name(type_name_id u32) u32 {
-	type_name := flat.source_type_name(type_name_id)
-	if type_name.starts_with('&') {
-		return flat.source_type_id(type_name[1..])
+	if flat.source_type_shape(type_name_id).has(.pointer) {
+		return flat.source_type_syntax(type_name_id).raw_base()
 	}
-	if type_name.ends_with('*') {
-		return flat.source_type_id(type_name[..type_name.len - 1])
+	if flat.source_type_query(type_name_id).has(.c_pointer_suffix) {
+		return flat.source_type_syntax(type_name_id).c_pointer_base()
 	}
-	if type_name in ['voidptr', 'byteptr', 'charptr'] {
+	if type_name_id in [flat.source_type_voidptr, flat.source_type_byteptr, flat.source_type_charptr] {
 		return flat.source_type_u8
 	}
 	return type_name_id
@@ -11784,7 +11795,6 @@ fn (mut p FastArm64Parser) emit_array_append_many(array FastArm64Value, items Fa
 }
 
 fn (mut p FastArm64Parser) raw_array_value(source FastArm64Value, count FastArm64Value, element_type_name_source_id u32) FastArm64Value {
-	element_type_name := flat.source_type_name(element_type_name_source_id)
 	element_type := p.program.type_id(element_type_name_source_id)
 	slot := p.program.instr0(.alloca, p.cur_block, p.program.m.type_store.get_ptr(p.program.array_type))
 	data := if source.typ == p.program.ptr_i8 {
@@ -11808,7 +11818,7 @@ fn (mut p FastArm64Parser) raw_array_value(source FastArm64Value, count FastArm6
 	return FastArm64Value{
 		id:       p.program.instr1(.load, p.cur_block, p.program.array_type, slot)
 		typ:      p.program.array_type
-		typ_name: flat.source_type_id(fastc_array_c_type(element_type_name))
+		typ_name: fastc_array_c_type_id(element_type_name_source_id)
 		address:  slot
 	}
 }
@@ -11984,17 +11994,6 @@ fn (value &FastArm64FieldDecl) typ_text() string {
 	return flat.source_type_name(value.typ)
 }
 
-// map_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastArm64Value) map_type_text() string {
-	return flat.source_type_name(value.map_type)
-}
-
-// tuple_types_text resolves indexed types at a text integration boundary.
-fn (value &FastArm64Value) tuple_types_text() []string {
-	return value.tuple_types.names()
-}
-
 // typ_name_text resolves the indexed source type spelling.
 @[inline]
 fn (value &FastArm64Value) typ_name_text() string {
@@ -12007,68 +12006,8 @@ fn (value &FastArm64Local) typ_name_text() string {
 	return flat.source_type_name(value.typ_name)
 }
 
-// alias_of_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastArm64TypeDecl) alias_of_text() string {
-	return flat.source_type_name(value.alias_of)
-}
-
-// return_names_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastArm64Parser) return_names_text() []string {
-	return value.return_names.names()
-}
-
 // current_receiver_text resolves the indexed source type spelling.
 @[inline]
 fn (value &FastArm64Parser) current_receiver_text() string {
 	return flat.source_type_name(value.current_receiver)
-}
-
-// return_name_text resolves the indexed source type spelling.
-@[inline]
-fn (p &FastArm64Parser) return_name_text() string {
-	return flat.source_type_name(p.return_name)
-}
-
-// return_wrapper_text resolves the indexed source type spelling.
-@[inline]
-fn (p &FastArm64Parser) return_wrapper_text() string {
-	return flat.source_type_name(p.return_wrapper)
-}
-
-// array_element_text resolves the indexed source type spelling.
-@[inline]
-fn (p &FastArm64Parser) array_element_text() string {
-	return flat.source_type_name(p.array_element)
-}
-
-// map_key_text resolves the indexed source type spelling.
-@[inline]
-fn (p &FastArm64Parser) map_key_text() string {
-	return flat.source_type_name(p.map_key)
-}
-
-// map_value_text resolves the indexed source type spelling.
-@[inline]
-fn (p &FastArm64Parser) map_value_text() string {
-	return flat.source_type_name(p.map_value)
-}
-
-// spawn_result_name_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastArm64Value) spawn_result_name_text() string {
-	return flat.source_type_name(value.spawn_result_name)
-}
-
-// map_key_name_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastArm64Value) map_key_name_text() string {
-	return flat.source_type_name(value.map_key_name)
-}
-
-// spawn_result_name_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastArm64Local) spawn_result_name_text() string {
-	return flat.source_type_name(value.spawn_result_name)
 }

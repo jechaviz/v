@@ -2,7 +2,7 @@ module fastc
 
 // Each worker reuses a bounded parser arena. Only published output survives
 // a file: all parser maps, tokens, and intermediate renderings are disposable.
-const fastc_file_arena_keep_bytes = isize(8) * 1024 * 1024
+const fastc_file_arena_keep_bytes = int(8) * 1024 * 1024
 
 struct FastcFileScratch {
 mut:
@@ -72,6 +72,7 @@ fn fastc_clone_file_gen_output(output &FastcFileGenOutput) FastcFileGenOutput {
 		refs:              output.refs.clone()
 		root_refs:         output.root_refs.clone()
 		has_main_entry:    output.has_main_entry
+		export_prototypes: fastc_clone_output_strings(output.export_prototypes)
 		fixed_array_types: output.fixed_array_types.clone_owned()
 		composite_types:   fastc_clone_output_bool_map(output.composite_types)
 		spawn_typedefs:    fastc_clone_output_string_map(output.spawn_typedefs)

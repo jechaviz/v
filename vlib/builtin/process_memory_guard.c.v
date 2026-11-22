@@ -10,14 +10,14 @@ $if windows {
 	pub struct C.PROCESS_MEMORY_COUNTERS {
 		cb                         u32
 		PageFaultCount             u32
-		PeakWorkingSetSize         usize
-		WorkingSetSize             usize
-		QuotaPeakPagedPoolUsage    usize
-		QuotaPagedPoolUsage        usize
-		QuotaPeakNonPagedPoolUsage usize
-		QuotaNonPagedPoolUsage     usize
-		PagefileUsage              usize
-		PeakPagefileUsage          usize
+		PeakWorkingSetSize         uint
+		WorkingSetSize             uint
+		QuotaPeakPagedPoolUsage    uint
+		QuotaPagedPoolUsage        uint
+		QuotaPeakNonPagedPoolUsage uint
+		QuotaNonPagedPoolUsage     uint
+		PagefileUsage              uint
+		PeakPagefileUsage          uint
 	}
 
 	fn C.GetCurrentProcess() voidptr
@@ -72,7 +72,7 @@ fn auto_process_memory_guard_init() {
 	v_auto_process_memory_guard_enabled = true
 }
 
-fn auto_process_memory_guard_before_alloc(size isize) {
+fn auto_process_memory_guard_before_alloc(size int) {
 	$if no_auto_process_memory_guard ? {
 		return
 	}

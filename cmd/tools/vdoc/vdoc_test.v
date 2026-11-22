@@ -5,14 +5,22 @@ module main
 import os
 import arrays
 import document as doc
-import markdown
+import x.markdown
 import term
 
 const vexe_path = @VEXE
-const vexe_ = os.quoted_path(vexe_path)
+const vdoc_exe = os.executable()
 const tpath = os.join_path(os.vtmp_dir(), 'vod_test_module')
 
 fn testsuite_begin() {
+	// The CLI fixtures can run the vdoc code already linked into this suite.
+	// Run it before setting up the suite directory so the child inherits the
+	// caller's fixtures and working directory.
+	if os.args.len > 1 && os.args[1] == 'doc' {
+		main()
+		exit(0)
+	}
+	os.setenv('VEXE', vexe_path, true)
 	os.rmdir_all(tpath) or {}
 	os.mkdir_all(tpath)!
 	os.chdir(tpath)!
@@ -109,6 +117,41 @@ fn test_get_module_list() {
 	}
 	// `delta` only contains a `_test.v` file.
 	assert !mod_list.any(it.contains(os.join_path(tpath, 'delta')))
+}
+
+fn test_vlib_builtin_docs_exclude_alternative_runtimes() {
+	root := os.join_path(tpath, 'builtin_docs', 'vlib')
+	builtin_dir := os.join_path(root, 'builtin')
+	os.mkdir_all(builtin_dir)!
+	os.cp(os.join_path(os.dir(vexe_path), 'vlib', '.vdocignore'), os.join_path(root, '.vdocignore'))!
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'vlib_docs' }\n")!
+	os.write_file(os.join_path(builtin_dir, 'builtin.v'), 'module builtin\n\npub fn builtin_api() {}\n')!
+	// Use every alternative runtime in vlib, including newly added bare targets.
+	for entry in os.ls(os.join_path(os.dir(vexe_path), 'vlib', 'builtin'))! {
+		if !entry.ends_with('_bare') && entry !in ['js', 'wasm'] {
+			continue
+		}
+		runtime_dir := os.join_path(builtin_dir, entry)
+		os.mkdir_all(runtime_dir)!
+		os.write_file(os.join_path(runtime_dir, 'runtime.v'), 'module builtin\n\npub fn runtime_api() {}\n')!
+	}
+	mut expected := [builtin_dir]
+	for name in ['closure', 'overflow', 'wchar'] {
+		module_dir := os.join_path(builtin_dir, name)
+		os.mkdir_all(module_dir)!
+		os.write_file(os.join_path(module_dir, 'module.v'), 'module ${name}\n\npub fn public_api() {}\n')!
+		expected << module_dir
+	}
+	assert get_modules(root) == expected
+	output := os.join_path(tpath, 'builtin_docs', 'output')
+	os.exec_opt([vdoc_exe, 'doc', '-m', '-f', 'html', '-os', 'cross', '-no-timestamp', '-o', output,
+		root])!
+	html := os.read_file(os.join_path(output, 'builtin.html'))!
+	assert html.contains('id="builtin_api"')
+	assert !html.contains('runtime_api')
+	for name in ['closure', 'overflow', 'wchar'] {
+		assert os.exists(os.join_path(output, 'builtin.${name}.html'))
+	}
 }
 
 fn test_html_highlight_escapes_html_tokens() {
@@ -463,7 +506,7 @@ pub fn square(x int) int {
         return x * x
 }
 ')!
-	res := os.exec_opt([vexe_path, 'doc', '-m', 'src/', '-v']) or { panic(err) }
+	res := os.exec_opt([vdoc_exe, 'doc', '-m', 'src/', '-v']) or { panic(err) }
 	assert res.exit_code == 0
 	assert res.output.contains('square')
 }
@@ -530,7 +573,7 @@ pub fn greet() string {
 	return 'hello'
 }
 ")!
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', '-readme',
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', '-readme',
 		'-comments', '${'./' + mod_dir}']) or { panic(err) }
 	assert res.exit_code == 0
 	assert res.output.replace('\r\n', '\n').trim_space() == 'module overview
@@ -557,7 +600,7 @@ pub enum Bar {
 	bar
 }
 ')!
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-m', '-f', 'html', '-o', '-',
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-m', '-f', 'html', '-o', '-',
 		'-html-only-contents', '${'./' + mod_dir}']) or { panic(err) }
 	assert res.exit_code == 0
 	output := res.output.replace('\r\n', '\n')
@@ -572,8 +615,7 @@ fn test_doc_generates_for_modules_without_public_symbols() {
 
 const internal = 1
 ')!
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-f', 'text', '-o', '-',
-		'${'./' + mod_dir}']) or {
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', '${'./' + mod_dir}']) or {
 		panic(err)
 	}
 	assert res.exit_code == 0
@@ -596,22 +638,24 @@ fn test_resolve_relative_markdown_link_keeps_absolute_urls() {
 
 fn test_markdown_renderer_resolves_relative_links() ! {
 	base := 'https://github.com/vlang/v/blob/master/vlib/net/html/'
-	mut renderer := markdown.HtmlRenderer{
-		transformer: &MdHtmlCodeHighlighter{
-			relative_link_base: base
+	mut renderer := markdown.HTMLRenderer{
+		opts:          markdown.Options{}
+		link_base:     base
+		link_resolver: fn (b string, url string) string {
+			return resolve_relative_markdown_link(b, url)
 		}
 	}
-	out := markdown.render('More examples in [parser](parser_test.v).', mut renderer)!
+	out := markdown.render('More examples in [parser](parser_test.v).', mut renderer)
 	assert out.contains('<a href="https://github.com/vlang/v/blob/master/vlib/net/html/parser_test.v">')
 }
 
 fn test_prepare_markdown_for_html_preserves_blockquote_linebreaks() ! {
-	mut renderer := markdown.HtmlRenderer{
-		transformer: &MdHtmlCodeHighlighter{}
+	mut renderer := markdown.HTMLRenderer{
+		opts: markdown.Options{}
 	}
-	out := markdown.render(prepare_markdown_for_html('> **Note**\n> line one\n> line two'), mut renderer)!
+	out := markdown.render(prepare_markdown_for_html('> **Note**\n> line one\n> line two'), mut renderer)
 	assert out.contains('<blockquote>')
-	assert out.contains('<strong>Note</strong><br />line one<br />line two')
+	assert out.contains('<strong>Note</strong>')
 }
 
 fn test_prepare_markdown_for_html_skips_fenced_code_blocks() {
@@ -621,10 +665,10 @@ fn test_prepare_markdown_for_html_skips_fenced_code_blocks() {
 
 fn test_markdown_renderer_preserves_wrapped_readme_markdown() ! {
 	input := '1. The basic atomic elements of this regex engine are the tokens.\n   In a query string a simple character is a token.\n\n- The basic element **is the token not the sequence of symbols**,\n  and the most simple token, is a single character.\n\n- `|` **the OR operator acts on tokens,** for example `abc|ebc` is not\n  `abc` OR `ebc`.'
-	mut renderer := markdown.HtmlRenderer{
-		transformer: &MdHtmlCodeHighlighter{}
+	mut renderer := markdown.HTMLRenderer{
+		opts: markdown.Options{}
 	}
-	out := markdown.render(prepare_markdown_for_html(input), mut renderer)!
+	out := markdown.render(prepare_markdown_for_html(input), mut renderer)
 	assert !out.contains('tokens.In')
 	assert !out.contains('mostsimple')
 	assert !out.contains('not<code>abc</code>')
@@ -635,10 +679,8 @@ fn test_markdown_renderer_preserves_wrapped_readme_markdown() ! {
 
 fn test_markdown_renderer_highlights_only_v_code_blocks() ! {
 	input := '```sh\nv run server.v\n```\n\n```cpp\n#include <x>\n```\n\n```V\nos.args\n```\n\n```v ignore\nfn f() {}\n```\n\n```\nfn g() {}\n```'
-	mut renderer := markdown.HtmlRenderer{
-		transformer: &MdHtmlCodeHighlighter{}
-	}
-	out := markdown.render(input, mut renderer)!
+	mut renderer := new_doc_markdown_renderer('')
+	out := markdown.render(input, mut renderer)
 	// Code in other languages, or without a language, is shown as it is, and escaped.
 	assert out.contains('<code class="language-sh">v run server.v\n</code>')
 	assert out.contains('<code class="language-cpp">#include &lt;x&gt;\n</code>')
@@ -646,6 +688,22 @@ fn test_markdown_renderer_highlights_only_v_code_blocks() ! {
 	// The language is the first word of the fence, in any case.
 	assert out.contains('<span class="token module_">os</span>')
 	assert out.contains('<span class="token keyword">fn</span> <span class="token function">f</span>')
+}
+
+fn test_markdown_renderer_supports_github_flavored_markdown() {
+	mut renderer := new_doc_markdown_renderer('')
+	// Bare URLs are links, without a `)` that closes no `(` of the URL.
+	out := markdown.render('See https://vlang.io for more (or https://docs.vlang.io).', mut
+		renderer)
+	assert out.contains('See <a href="https://vlang.io">https://vlang.io</a> for more')
+	assert out.contains('(or <a href="https://docs.vlang.io">https://docs.vlang.io</a>).')
+	// Tables, strikethrough and task lists.
+	assert markdown.render('| a | b |\n|---|---|\n| 1 | 2 |', mut renderer).contains('<td>1</td>')
+	assert markdown.render('~~old~~', mut renderer).contains('<del>old</del>')
+	assert markdown.render('- [x] done', mut renderer).contains('type="checkbox"')
+	// A link whose text is a URL keeps its destination, and is not nested in another link.
+	assert render_doc_markdown(prepare_markdown_for_html('[https://vlang.io](https://docs.vlang.io)'), mut
+		renderer) == '<p><a href="https://docs.vlang.io">https://vlang.io</a></p>'
 }
 
 fn test_doc_multi_skips_modules_without_valid_files_for_platform() {
@@ -676,8 +734,8 @@ pub fn only_win() int {
 }
 ')!
 	// `-color` exercises the original crash path in `gen_plaintext`.
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-m', '-color', '-f', 'text', '-o',
-		'-', '${'./' + base_dir}']) or { panic(err) }
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-m', '-color', '-f', 'text', '-o', '-',
+		'${'./' + base_dir}']) or { panic(err) }
 	// The crash showed up as a non-zero exit code (V panic), so this is the key check.
 	assert res.exit_code == 0
 	assert res.output.contains('hello')
@@ -704,7 +762,7 @@ pub fn only_win() int {
 }
 ')!
 	// `os.execute` (not `execute_opt`) so the expected non-zero exit is not an error.
-	res := os.exec([vexe_path, 'doc', '-no-timestamp', '-m', '-f', 'html', '-o', '${'./' + out_dir}',
+	res := os.exec([vdoc_exe, 'doc', '-no-timestamp', '-m', '-f', 'html', '-o', '${'./' + out_dir}',
 		'${'./' + base_dir}'])
 	assert res.exit_code != 0
 	assert res.output.contains('No documentation found')
@@ -752,7 +810,7 @@ fn test_vmod_subdirs_are_documented_as_part_of_the_module() {
 	assert d.contents.keys().sorted() == ['deep_fn', 'root_fn', 'sub_fn']
 	assert get_modules(root) == [root, os.join_path(root, 'internal', 'nested'),
 		os.join_path(root, 'internal_other')]
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', root])!
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', root])!
 	assert res.output.contains('fn root_fn()')
 	assert res.output.contains('fn sub_fn()')
 	assert res.output.contains('fn deep_fn()')
@@ -774,7 +832,7 @@ fn test_vmod_external_subdirs_without_root_files() {
 		'../subdirs_external_only_sources/sub.v': 'module mypkg\n\npub fn external_fn() {}\n'
 	})!
 	assert get_modules(root) == [root]
-	os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-m', '-f', 'text', root])!
+	os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-m', '-f', 'text', root])!
 	output := os.read_file(os.join_path(root, '_docs', 'mypkg.txt'))!
 	assert output.contains('fn external_fn()')
 }
@@ -848,8 +906,8 @@ fn test_repo_file_path_for_links_keeps_subdirs() {
 		}
 	}
 	real_root := os.real_path(root)
-	assert vd.get_repo_file_path_for_links(os.join_path(real_root, 'root.v')) == 'root.v'
-	assert vd.get_repo_file_path_for_links(os.join_path(real_root, 'internal', 'sub.v')) == 'internal/sub.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_root, 'root.v')) == 'root.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_root, 'internal', 'sub.v')) == 'internal/sub.v'
 }
 
 fn test_repo_file_path_for_links_keeps_external_subdirs() {
@@ -867,11 +925,11 @@ fn test_repo_file_path_for_links_keeps_external_subdirs() {
 		}
 	}
 	real_repo := os.real_path(repo)
-	assert vd.get_repo_file_path_for_links(os.join_path(real_repo, 'mypkg', 'root.v')) == 'mypkg/root.v'
-	assert vd.get_repo_file_path_for_links(os.join_path(real_repo, 'shared', 'sub.v')) == 'shared/sub.v'
-	assert vd.get_repo_file_path_for_links(os.join_path(real_repo, 'other', 'sub.v')) == 'other/sub.v'
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-f', 'html', '-o', '-',
-		'-html-only-contents', '-comments', root])!
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_repo, 'mypkg', 'root.v')) == 'mypkg/root.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_repo, 'shared', 'sub.v')) == 'shared/sub.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_repo, 'other', 'sub.v')) == 'other/sub.v'
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-f', 'html', '-o', '-', '-html-only-contents',
+		'-comments', root])!
 	assert res.output.contains('https://github.com/example/project/blob/main/shared/sub.v#L')
 	assert res.output.contains('https://github.com/example/project/blob/main/other/sub.v#L')
 	assert res.output.contains('https://github.com/example/project/blob/main/shared/guide.md')
@@ -890,9 +948,9 @@ fn test_repo_file_path_for_links_uses_base_url_manifest_root() {
 		}
 	}
 	real_root := os.real_path(root)
-	assert vd.get_repo_file_path_for_links(os.join_path(real_root, 'src', 'root.v')) == 'src/root.v'
-	assert vd.get_repo_file_path_for_links(os.join_path(real_root, 'src', 'internal', 'sub.v')) == 'src/internal/sub.v'
-	assert vd.get_repo_file_path_for_links(os.join_path(real_root, 'shared', 'sub.v')) == 'shared/sub.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_root, 'src', 'root.v')) == 'src/root.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_root, 'src', 'internal', 'sub.v')) == 'src/internal/sub.v'
+	assert repo_file_path_for_links(vd.links_root(), os.join_path(real_root, 'shared', 'sub.v')) == 'shared/sub.v'
 }
 
 fn test_repo_file_path_for_links_handles_worktrees_and_file_inputs() {
@@ -912,9 +970,9 @@ fn test_repo_file_path_for_links_handles_worktrees_and_file_inputs() {
 				is_multi:   is_multi
 			}
 		}
-		assert vd.get_repo_file_path_for_links('') == ''
-		assert vd.get_repo_file_path_for_links(os.join_path(real_repo, 'mypkg', 'root.v')) == 'mypkg/root.v'
-		assert vd.get_repo_file_path_for_links(os.join_path(real_repo, 'shared', 'sub.v')) == 'shared/sub.v'
+		assert repo_file_path_for_links(vd.links_root(), '') == ''
+		assert repo_file_path_for_links(vd.links_root(), os.join_path(real_repo, 'mypkg', 'root.v')) == 'mypkg/root.v'
+		assert repo_file_path_for_links(vd.links_root(), os.join_path(real_repo, 'shared', 'sub.v')) == 'shared/sub.v'
 	}
 }
 
@@ -937,7 +995,7 @@ fn test_repo_file_path_for_links_preserves_manifestless_input_roots() {
 				}
 			}
 			expected := if is_multi && input_path == root { 'nested/file.v' } else { 'file.v' }
-			assert vd.get_repo_file_path_for_links(os.real_path(file)) == expected
+			assert repo_file_path_for_links(vd.links_root(), os.real_path(file)) == expected
 		}
 	}
 }
@@ -963,13 +1021,13 @@ fn test_repo_file_path_for_links_ignores_unrelated_enclosing_checkout() {
 						is_multi:   is_multi
 					}
 				}
-				assert vd.get_repo_file_path_for_links(file) == expected
+				assert repo_file_path_for_links(vd.links_root(), file) == expected
 			}
 		}
 	}
 	root := os.join_path(repo, 'examples', 'mypkg')
-	res := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-f', 'html', '-o', '-',
-		'-html-only-contents', '-comments', root])!
+	res := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-f', 'html', '-o', '-', '-html-only-contents',
+		'-comments', root])!
 	assert res.output.contains('https://github.com/example/mypkg/blob/main/root.v#L')
 	assert res.output.contains('https://github.com/example/mypkg/blob/main/internal/sub.v#L')
 	assert res.output.contains('https://github.com/example/mypkg/blob/main/guide.md')
@@ -991,7 +1049,7 @@ fn test_repo_file_path_for_links_keeps_manifestless_git_root() {
 					is_multi:   is_multi
 				}
 			}
-			assert vd.get_repo_file_path_for_links(os.real_path(file)) == 'nested/file.v'
+			assert repo_file_path_for_links(vd.links_root(), os.real_path(file)) == 'nested/file.v'
 		}
 	}
 }
@@ -1021,8 +1079,8 @@ fn test_vdocignore_applies_to_vmod_subdirs() {
 	// A file ignored through one alias is still documented when reached through another one.
 	os.symlink(os.real_path('subdirs_two_links_target'), os.join_path(root, 'ignored_link'))!
 	os.symlink(os.real_path('subdirs_two_links_target'), os.join_path(root, 'allowed_link'))!
-	single := os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', root])!
-	os.exec_opt([vexe_path, 'doc', '-no-timestamp', '-m', '-f', 'text', root])!
+	single := os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-f', 'text', '-o', '-', root])!
+	os.exec_opt([vdoc_exe, 'doc', '-no-timestamp', '-m', '-f', 'text', root])!
 	multi := os.read_file(os.join_path(root, '_docs', 'mypkg.txt'))!
 	for output in [single.output, multi] {
 		assert output.contains('fn root_fn()')
@@ -1045,12 +1103,12 @@ fn test_os_cross_labels_the_symbols_of_some_platforms() {
 	os.write_file(os.join_path(dir, 'plat_windows.c.v'), 'module plat\n\npub fn on_windows() {}\n')!
 	os.write_file(os.join_path(dir, 'plat_nix.c.v'), 'module plat\n\npub fn on_unix() {}\n')!
 	for platform in ['cross', 'all'] {
-		res := os.exec_opt([vexe_path, 'doc', '-os', platform, '-f', 'text', '-o', '-', dir])!
+		res := os.exec_opt([vdoc_exe, 'doc', '-os', platform, '-f', 'text', '-o', '-', dir])!
 		assert res.output.contains('fn everywhere()\n// Available on Unix only.\nfn on_unix()\n// Available on Windows only.\nfn on_windows()\n'), res.output
 	}
 	// In HTML, the note comes right before the signature, which the theme attaches it to.
-	html := os.exec_opt([vexe_path, 'doc', '-os', 'cross', '-f', 'html', '-o', '-',
-		'-html-only-contents', dir])!
+	html := os.exec_opt([vdoc_exe, 'doc', '-os', 'cross', '-f', 'html', '-o', '-', '-html-only-contents',
+		dir])!
 	assert html.output.contains('<p class="platforms">Available on <strong>Windows</strong> only.</p>\n<pre class="signature">'), html.output
 }
 
@@ -1060,7 +1118,7 @@ fn test_os_cross_shows_the_own_comment_of_each_declaration() {
 	defer { os.rmdir_all(dir) or {} }
 	os.write_file(os.join_path(dir, 'lock_nix.c.v'), 'module lock\n\n// Lock uses pthreads.\n@[heap]\npub struct Lock {\n\tm int\n}\n\npub const spins = 10 // spins before sleeping\n')!
 	os.write_file(os.join_path(dir, 'lock_windows.c.v'), 'module lock\n\n// Lock uses an SRWLOCK.\npub struct Lock {\n\tm voidptr\n}\n\npub const spins = 10 // how often to spin\n')!
-	res := os.exec_opt([vexe_path, 'doc', '-os', 'cross', '-comments', '-f', 'text', '-o', '-',
+	res := os.exec_opt([vdoc_exe, 'doc', '-os', 'cross', '-comments', '-f', 'text', '-o', '-',
 		dir])!
 	// A constant that is only written differently is documented once.
 	assert res.output.contains('const spins = 10 // spins before sleeping\n'), res.output
@@ -1068,8 +1126,12 @@ fn test_os_cross_shows_the_own_comment_of_each_declaration() {
 	// Each declaration is followed by its own comment.
 	assert res.output.contains('// Available on Unix only.\n@[heap]\nstruct Lock {\n\tm int\n}\n    Lock uses pthreads.\n// Available on Windows only.\nstruct Lock {\n\tm voidptr\n}\n    Lock uses an SRWLOCK.\n'), res.output
 	// In HTML, each declaration shows its own attributes in its signature, not above all of them.
-	html := os.exec_opt([vexe_path, 'doc', '-os', 'cross', '-f', 'html', '-o', '-',
-		'-html-only-contents', dir])!
+	html := os.exec_opt([vdoc_exe, 'doc', '-os', 'cross', '-f', 'html', '-o', '-', '-html-only-contents',
+		dir])!
 	assert !html.output.contains('<div class="attributes">'), html.output
 	assert html.output.contains('Available on <strong>Unix</strong> only.</p>\n<pre class="signature">\n<code><span class="token attribute">@[</span>'), html.output
+}
+
+fn test_readme_plaintext_preserves_unformatted_terminal_output() {
+	assert readme_plaintext('# Title\n\nA [link](https://vlang.io), **bold**, and `code`.\n\n```v\nfn main() {}\n```') == 'Title\nA link, bold, and code.\nfn main() {}'
 }

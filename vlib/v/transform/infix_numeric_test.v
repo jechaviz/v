@@ -265,7 +265,7 @@ fn test_checked_numeric_infix_recovers_index_alias_overrides_from_raw_element_ty
 	a.children << [lhs, rhs]
 	id := a.add_node(flat.Node{ kind: .infix, op: .plus, children_start: start, children_count: 2 })
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('Count', flat.source_type_int)
+	tc.type_aliases.set_id(flat.source_type_id('Count'), flat.source_type_int)
 	// A flattened index sidecar alone must not hide a declared alias operator.
 	tc.register_synth_type(lhs, types.Type(types.int_))
 	tc.register_synth_type(rhs, types.Type(types.int_))
@@ -297,7 +297,7 @@ fn test_checked_numeric_infix_keeps_named_annotations_and_casts_on_operator_path
 	a.children << [lhs, rhs]
 	id := a.add_node(flat.Node{ kind: .infix, op: .plus, children_start: start, children_count: 2 })
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('Count', flat.source_type_int)
+	tc.type_aliases.set_id(flat.source_type_id('Count'), flat.source_type_int)
 	tc.register_synth_type(lhs, types.Type(types.int_))
 	tc.register_synth_type(rhs, types.Type(types.int_))
 	mut t := new_transformer(mut a, &tc, map[string]bool{})
@@ -314,10 +314,10 @@ fn test_checked_numeric_infix_keeps_named_annotations_and_casts_on_operator_path
 	assert t.checked_numeric_infix_can_skip_handlers(a.nodes[int(id)])
 	a.nodes[int(lhs)].typ = u32(0)
 	a.nodes[int(lhs)].kind = .cast_expr
-	a.nodes[int(lhs)].value = 'Count'
+	a.nodes[int(lhs)].set_source_value_id(flat.source_type_id('Count'))
 	assert flat.source_type_name(t.operator_alias_type_for_operand(lhs, .plus) or { u32(0) }) == 'Count'
 	assert !t.checked_numeric_infix_can_skip_handlers(a.nodes[int(id)])
-	a.nodes[int(lhs)].value = 'int'
+	a.nodes[int(lhs)].set_source_value_id(flat.source_type_int)
 	assert t.checked_numeric_infix_can_skip_handlers(a.nodes[int(id)])
 }
 

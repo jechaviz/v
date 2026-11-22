@@ -129,7 +129,7 @@ fn (g &Parser) nil_starts_pointer_comparison(previous token.Token) bool {
 		tokens << FastcExpressionToken{ tok: kind, lit: look.lit }
 	}
 	typ := g.infer_expression_type(tokens) or { return false }
-	return g.nil_type_is_allowed(typ)
+	return g.nil_comparison_type_is_allowed(typ)
 }
 
 // nil_target_is_voidptr reports whether the value starting at the current `nil` is assigned to
@@ -166,7 +166,7 @@ fn (g &Parser) nil_target_is_voidptr(tokens []FastcExpressionToken, previous tok
 			}
 		}
 		typ := g.infer_expression_type(tokens[start..tokens.len - 1]) or { return false }
-		return g.nil_type_is_allowed(typ)
+		return g.nil_comparison_type_is_allowed(typ)
 	}
 	open := fastc_innermost_open_index(tokens)
 	if open >= 0 && tokens[open].tok == .lsbr
@@ -186,7 +186,7 @@ fn (g &Parser) nil_target_is_voidptr(tokens []FastcExpressionToken, previous tok
 		// A concrete voidptr local keeps the existing safe reset support.
 		if tokens.len == 2 && tokens[0].tok == .name {
 			local := g.locals[tokens[0].lit] or { return false }
-			return !g.in_generic_placeholder && g.underlying_alias_type(local.typ) == flat.source_type_voidptr && !g.fn_alias_return_types.contains(local.typ_text()) && local.fn_return_type_text() == ''
+			return !g.in_generic_placeholder && g.underlying_alias_type(local.typ) == flat.source_type_voidptr && !g.fn_alias_return_types.contains(local.typ_text()) && local.fn_return_type == 0
 		}
 		// `receiver.field =`
 		if tokens.len < 4 || tokens.last().tok != .assign {
@@ -225,7 +225,6 @@ fn (g &Parser) nil_target_is_voidptr(tokens []FastcExpressionToken, previous tok
 // nil_positional_field_is_voidptr reports whether the value being read in a positional literal
 // of `struct_type` initializes a field declared `voidptr`: the field at the value's position.
 fn (g &Parser) nil_positional_field_is_voidptr(tokens []FastcExpressionToken, struct_type_source_id u32) bool {
-	struct_type := flat.source_type_name(struct_type_source_id)
 	open := fastc_innermost_open_index(tokens)
 	if open < 0 || tokens[open].tok != .lcbr {
 		return false
@@ -254,8 +253,14 @@ fn (g &Parser) nil_positional_field_is_voidptr(tokens []FastcExpressionToken, st
 			else {}
 		}
 	}
-	fields := g.struct_field_info[fastc_trim_pointer_suffix(struct_type)] or { return false }
+	fields := g.struct_field_info[flat.source_type_name(fastc_trim_pointer_type(struct_type_source_id))] or { return false }
 	return index < fields.len && g.nil_field_is_allowed(fields[index])
+}
+
+fn (g &Parser) nil_comparison_type_is_allowed(typ u32) bool {
+	if g.in_generic_placeholder { return false }
+	underlying := g.underlying_alias_type(typ)
+	return underlying == flat.source_type_voidptr || fastc_is_pointer_type(underlying)
 }
 
 fn (g &Parser) nil_type_is_allowed(typ u32) bool {
@@ -310,7 +315,7 @@ fn (g &Parser) nil_argument_is_voidptr(tokens []FastcExpressionToken) bool {
 		index = signature.parameter_types.ids.len - 1
 		return g.nil_type_is_allowed(g.array_element_type(signature.parameter_types.ids[index]) or { return false })
 	}
-	return index < signature.parameter_types.ids.len && g.nil_type_is_allowed(signature.parameter_types.ids[index])
+	return index < signature.parameter_types.ids.len && (g.nil_type_is_allowed(signature.parameter_types.ids[index]) || g.is_function_value_type(signature.parameter_types.ids[index]))
 }
 
 // nil_ends_value reports whether the current `nil` is a whole value: the next token closes it or
@@ -329,13 +334,16 @@ fn (g &Parser) nil_ends_value(allow_boolean bool) bool {
 }
 
 fn (g &Parser) expression_name(previous token.Token, qualified_name_owner string) !string {
+	if g.lit == 'isize' || g.lit == 'usize' {
+		g.validate_expression_name(g.lit, previous)!
+	}
 	if g.selfhost {
 		return g.resolved_expression_name(g.lit, previous)
 	}
 	if previous == .dot {
 		if imported_module := g.imports[qualified_name_owner] {
 			type_key := fastc_type_key(imported_module, g.lit)
-			if type_key in g.declared_types && !g.declared_types[type_key] {
+			if fastc_source_type_key_exists(g.declared_types, type_key) && !fastc_source_type_key_value(g.declared_types, type_key) {
 				return g.unsupported('private type `${g.lit}` from imported module `${imported_module}`')
 			}
 			constant_key := fastc_constant_key(imported_module, g.lit)
@@ -364,7 +372,7 @@ fn (g &Parser) local_c_name(name string) string {
 			return local.c_name
 		}
 	}
-	return fastc_c_identifier(name)
+	return fastc_c_value_identifier(name)
 }
 
 fn (g &Parser) resolved_expression_name(name string, previous token.Token) string {
@@ -381,7 +389,7 @@ fn (g &Parser) resolved_expression_name(name string, previous token.Token) strin
 	if previous != .dot && name !in g.locals {
 		return g.resolved_nonlocal_expression_name_cached(name)
 	}
-	return fastc_c_identifier(name)
+	return if previous == .dot { fastc_c_identifier(name) } else { fastc_c_value_identifier(name) }
 }
 
 fn (g &Parser) resolved_nonlocal_expression_name_cached(name string) string {
@@ -443,9 +451,10 @@ fn (g &Parser) resolved_nonlocal_expression_name(name string) string {
 	}
 	function_key := g.unqualified_function_key(name)
 	if function_key in g.functions || function_key in g.mono_functions {
-		if !function_key.contains('.') && (name in g.constants || name in g.globals) {
-			// V accepts a main-module function that shares its name with a constant
-			// or global, and they have different C names. Keep the V name, so that
+		if fastc_constant_key(g.module_name, name) in g.constants
+			|| (!function_key.contains('.') && name in g.globals) {
+			// V accepts a function that shares its name with a constant or global,
+			// and they have different C names. Keep the V name, so that
 			// render_constant_references names the function in a call and the
 			// constant in any other use; a main global keeps the V name in C.
 			return fastc_c_identifier(name)
@@ -453,7 +462,7 @@ fn (g &Parser) resolved_nonlocal_expression_name(name string) string {
 		return g.c_function_name_for_key(function_key)
 	}
 	if type_key := g.resolve_declared_type_key(name) {
-		return fastc_c_declared_type_name(type_key)
+		return fastc_c_declared_type_name(flat.source_type_name(type_key))
 	}
 	if primitive := fastc_primitive_c_type(name) {
 		return primitive
@@ -472,6 +481,23 @@ fn (g &Parser) resolved_nonlocal_expression_name(name string) string {
 }
 
 fn (g &Parser) validate_expression_name(name string, previous token.Token) ! {
+	if previous != .dot && (name == 'isize' || name == 'usize') {
+		mut lookahead := g.s
+		next := lookahead.scan()
+		if next == .dot && name in g.imports {
+			return
+		}
+		is_type := previous in [.key_is, .not_is, .key_as]
+			|| (previous == .rsbr && next == .lcbr)
+		if is_type || (next !in [.colon, .decl_assign] && name !in g.locals && name !in g.imports
+			&& fastc_selective_import_key(name) !in g.imports
+			&& g.unqualified_function_key(name) !in g.functions
+			&& fastc_constant_key(g.module_name, name) !in g.constants
+			&& fastc_constant_key('builtin', name) !in g.constants
+			&& g.unqualified_global_key(name) == none) {
+			return g.unsupported(fastc_removed_integer_type(name))
+		}
+	}
 	// Self-host sources have already passed the bootstrap compiler. Their unresolved
 	// names are deliberately left for C to diagnose, so none of the lookup work below
 	// can change the result.
@@ -580,20 +606,30 @@ fn (g &Parser) static_function_key_for_call(tokens []FastcExpressionToken, name_
 	if owner_name.len == 0 || !owner_name[0].is_capital() {
 		return none
 	}
-	mut type_key := ''
+	mut owner_key := ''
 	if name_index >= 4 && tokens[name_index - 3].tok == .dot && tokens[name_index - 4].tok == .name {
 		module_name := g.imports[tokens[name_index - 4].lit] or { return none }
-		type_key = fastc_type_key(module_name, owner_name)
+		owner_key = fastc_type_key(module_name, owner_name)
 	} else {
-		type_key = g.resolve_declared_type_key(owner_name) or { return none }
+		type_key := g.resolve_declared_type_key(owner_name) or { return none }
+		owner_key = flat.source_type_name(type_key)
 	}
-	function_key := '${type_key}.${tokens[name_index].lit}'
-	return if function_key in g.functions { function_key } else { none }
+	function_key := '${owner_key}.${tokens[name_index].lit}'
+	if function_key in g.functions { return function_key }
+	mut owner_type := flat.source_type_id(fastc_c_declared_type_name(owner_key))
+	mut seen := map[u32]bool{}
+	for owner_type !in seen {
+		seen[owner_type] = true
+		owner_type = g.alias_base_types.type_id(flat.source_type_name(owner_type)) or { break }
+		inherited := '${flat.source_type_name(g.semantic_type_key(owner_type))}.${tokens[name_index].lit}'
+		if inherited in g.functions { return inherited }
+	}
+	return none
 }
 
 fn (g &Parser) local_is_pointer(name string) bool {
 	local := g.locals[name] or { return false }
-	return local.typ_text().ends_with('*')
+	return flat.source_type_query(local.typ).has(.c_pointer_suffix)
 }
 
 fn (g &Parser) is_enum_type_name(name string) bool {
@@ -601,14 +637,14 @@ fn (g &Parser) is_enum_type_name(name string) bool {
 	return g.underlying_enum_type_key(type_key) != none
 }
 
-fn (g &Parser) underlying_enum_type_key(type_key string) ?string {
-	if type_key == '' {
+fn (g &Parser) underlying_enum_type_key(type_key u32) ?u32 {
+	if type_key == 0 {
 		return none
 	}
-	resolved_type := g.underlying_alias_type(flat.source_type_id(fastc_c_declared_type_name(type_key)))
+	resolved_type := g.underlying_alias_type(flat.source_type_id(fastc_c_declared_type_name(flat.source_type_name(type_key))))
 	resolved_key := g.semantic_type_key(resolved_type)
-	return if g.declared_kinds[flat.source_type_name(resolved_key)] == .enum_ {
-		flat.source_type_name(resolved_key)
+	return if g.declared_kinds[resolved_key] == .enum_ {
+		resolved_key
 	} else {
 		none
 	}
@@ -616,18 +652,22 @@ fn (g &Parser) underlying_enum_type_key(type_key string) ?string {
 
 fn (g &Parser) flag_enum_type_key(c_type u32) ?string {
 	type_key := g.semantic_type_key(c_type)
-	enum_key := g.underlying_enum_type_key(flat.source_type_name(type_key)) or { return none }
-	return if g.enum_flags[enum_key] { enum_key } else { none }
+	enum_key := g.underlying_enum_type_key(type_key) or { return none }
+	return if g.enum_flags[enum_key] {
+		flat.source_type_name(enum_key)
+	} else {
+		none
+	}
 }
 
-fn (g &Parser) enum_member_owner_type_key(tokens []FastcExpressionToken, owner_index int) ?string {
+fn (g &Parser) enum_member_owner_type_key(tokens []FastcExpressionToken, owner_index int) ?u32 {
 	if owner_index < 0 || owner_index + 2 >= tokens.len || tokens[owner_index].tok != .name || tokens[owner_index + 1].tok != .dot || tokens[owner_index + 2].tok != .name {
 		return none
 	}
-	mut type_key := ''
+	mut type_key := u32(0)
 	if owner_index >= 2 && tokens[owner_index - 1].tok == .dot && tokens[owner_index - 2].tok == .name {
 		imported_module := g.imports[tokens[owner_index - 2].lit] or { return none }
-		type_key = fastc_type_key(imported_module, tokens[owner_index].lit)
+		type_key = flat.source_type_existing_id(fastc_type_key(imported_module, tokens[owner_index].lit)) or { return none }
 	} else if owner_index > 0 && tokens[owner_index - 1].tok == .dot {
 		return none
 	} else {
@@ -644,22 +684,23 @@ fn (g &Parser) render_enum_alias_member_references(tokens []FastcExpressionToken
 	mut rendered := source
 	for owner_index in 0 .. tokens.len - 2 {
 		type_key := g.enum_member_owner_type_key(tokens, owner_index) or { continue }
-		enum_type_key := g.underlying_enum_type_key(type_key) or { continue }
-		if enum_type_key == type_key {
+		type_key_id := type_key
+		enum_type_key := g.underlying_enum_type_key(type_key_id) or { continue }
+		if enum_type_key == type_key_id {
 			continue
 		}
 		member := tokens[owner_index + 2].lit
-		alias_symbol := '${fastc_c_declared_type_name(type_key)}__${member}'
-		enum_symbol := '${fastc_c_declared_type_name(enum_type_key)}__${member}'
+		alias_symbol := '${fastc_c_declared_type_name(flat.source_type_name(type_key))}__${member}'
+		enum_symbol := '${fastc_c_declared_type_name(flat.source_type_name(enum_type_key))}__${member}'
 		rendered = rendered.replace(alias_symbol, enum_symbol)
 	}
 	return rendered
 }
 
-fn (g &Parser) declared_cast_type_key(tokens []FastcExpressionToken, name_index int) ?string {
+fn (g &Parser) declared_cast_type_key(tokens []FastcExpressionToken, name_index int) ?u32 {
 	if name_index >= 2 && tokens[name_index - 1].tok == .dot && tokens[name_index - 2].tok == .name {
 		module_name := g.imports[tokens[name_index - 2].lit] or { return none }
-		type_key := fastc_type_key(module_name, tokens[name_index].lit)
+		type_key := flat.source_type_existing_id(fastc_type_key(module_name, tokens[name_index].lit)) or { return none }
 		return if type_key in g.declared_types { type_key } else { none }
 	}
 	if name_index > 0 && tokens[name_index - 1].tok == .dot {
@@ -689,7 +730,7 @@ fn (g &Parser) validate_expression_calls(tokens []FastcExpressionToken) ! {
 		is_static_call := g.static_function_key_for_call(tokens, i) != none
 		mut is_method_call := false
 		mut has_method_receiver := false
-		mut receiver_type := ''
+		mut receiver_type := u32(0)
 		// `mod.func()` is a module-qualified call, NOT a method — but only when `mod` is a
 		// bare module reference. `recv.mod.method()` (a FIELD named like an imported module,
 		// e.g. `c.ssl.set_read_timeout()` where `ssl` is both a field and `import net.ssl`)
@@ -698,10 +739,10 @@ fn (g &Parser) validate_expression_calls(tokens []FastcExpressionToken) ! {
 		name_is_module_ref := i >= 2 && tokens[i - 2].tok == .name && (tokens[i - 2].lit in g.imports || tokens[i - 2].lit == 'C') && (i < 3 || tokens[i - 3].tok != .dot)
 		if !is_static_call && i >= 2 && tokens[i - 1].tok == .dot && !name_is_module_ref {
 			receiver_start := fastc_method_receiver_start(tokens, i - 1)
-			receiver_type = flat.source_type_name(g.infer_expression_type(tokens[receiver_start..i - 1])!)
-			if receiver_type != '' {
+			receiver_type = g.infer_expression_type(tokens[receiver_start..i - 1])!
+			if receiver_type != 0 {
 				has_method_receiver = true
-				function_key, _ = g.resolve_method(flat.source_type_id(receiver_type), name)
+				function_key, _ = g.resolve_method(receiver_type, name)
 				is_method_call = function_key in g.functions
 				if !is_method_call && function_key in g.mono_functions {
 					// An on-demand monomorphized generic method (queued during rendering): its
@@ -726,7 +767,7 @@ fn (g &Parser) validate_expression_calls(tokens []FastcExpressionToken) ! {
 					return g.unsupported('cast `${name}` with ${call_args.len} arguments')
 				}
 				if g.declared_kinds[type_key] == .interface_ {
-					g.validate_interface_cast_shape(type_key, call_args[0])!
+					g.validate_interface_cast_shape(flat.source_type_name(type_key), call_args[0])!
 				}
 				i = call_end + 1
 				continue
@@ -801,7 +842,7 @@ fn (g &Parser) validate_expression_calls(tokens []FastcExpressionToken) ! {
 					g.validate_mutable_argument_fields(argument, name, argument_index)!
 				}
 			}
-		} else if has_method_receiver && name in ['has', 'set', 'clear'] && call_args.len == 1 && g.flag_enum_type_key(flat.source_type_id(receiver_type)) != none {
+		} else if has_method_receiver && name in ['has', 'set', 'clear'] && call_args.len == 1 && g.flag_enum_type_key(receiver_type) != none {
 			if name in ['set', 'clear'] {
 				receiver_start := fastc_method_receiver_start(tokens, i - 1)
 				g.validate_mutating_method_receiver(tokens[receiver_start..i - 1], name)!
@@ -837,11 +878,11 @@ fn (g &Parser) validate_expression_calls(tokens []FastcExpressionToken) ! {
 					continue
 				}
 			}
-			if g.selfhost && has_method_receiver && g.struct_member_type(flat.source_type_id(receiver_type), name) != u32(0) {
+			if g.selfhost && has_method_receiver && g.struct_member_type(receiver_type, name) != u32(0) {
 				i = call_end + 1
 				continue
 			}
-			if name == 'wait' && receiver_type.starts_with(fastc_thread_type_prefix) {
+			if name == 'wait' && flat.source_type_query(receiver_type).has(.c_thread_prefix) {
 				// `.wait()` on a spawned thread resolves through the generated
 				// join helper, not the collected function signatures.
 				if call_args.len != 0 {
@@ -855,7 +896,7 @@ fn (g &Parser) validate_expression_calls(tokens []FastcExpressionToken) ! {
 				continue
 			}
 			if g.selfhost && has_method_receiver {
-				return g.unsupported('unresolved method call `${flat.source_type_name(g.semantic_type_key(flat.source_type_id(receiver_type)))}.${name}` of `${receiver_type}`')
+				return g.unsupported('unresolved method call `${flat.source_type_name(g.semantic_type_key(receiver_type))}.${name}` of `${flat.source_type_name(receiver_type)}`')
 			}
 			if g.selfhost {
 				return g.unsupported('unresolved function call `${name}` tokens `${fastc_expression_tokens_debug(tokens)}`')
@@ -872,7 +913,7 @@ fn (g &Parser) ordinary_print_type_is_supported(typ u32) bool {
 	if underlying_type in [flat.source_type_string, flat.source_type_bool] || fastc_is_integer_type(underlying_type) {
 		return true
 	}
-	return g.underlying_enum_type_key(flat.source_type_name(g.semantic_type_key(normalized_type))) != none
+	return g.underlying_enum_type_key(g.semantic_type_key(normalized_type)) != none
 }
 
 fn fastc_argument_is_marked_mut(argument []FastcExpressionToken) bool {
@@ -901,7 +942,7 @@ fn (g &Parser) validate_mutating_method_receiver(receiver []FastcExpressionToken
 	if receiver_type_source_id := g.infer_expression_type(receiver) {
 		receiver_type := receiver_type_source_id
 
-		if flat.source_type_name(receiver_type).ends_with('*') {
+		if flat.source_type_query(receiver_type).has(.c_pointer_suffix) {
 			return
 		}
 	}
@@ -937,7 +978,7 @@ fn (g &Parser) validate_mutating_method_receiver(receiver []FastcExpressionToken
 		receiver_type := g.infer_expression_type(receiver[receiver_start..i]) or { continue }
 		field := g.struct_field_metadata(receiver_type, receiver[i + 1].lit) or { continue }
 		if field.module_name !in ['', g.module_name] && !field.is_mutable && item.unsafe_depth == 0 {
-			type_name := flat.source_type_name(g.semantic_type_key(receiver_type)).all_after_last('.')
+			type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(receiver_type)).unqualified())
 			return g.unsupported('mutating method `${method_name}` receiver field `${type_name}.${field.name}` is not `pub mut` in imported module `${field.module_name}`')
 		}
 	}
@@ -964,7 +1005,7 @@ fn (g &Parser) validate_mutable_argument_fields(argument []FastcExpressionToken,
 		receiver_type := g.infer_expression_type(argument[receiver_start..i]) or { continue }
 		field := g.struct_field_metadata(receiver_type, argument[i + 1].lit) or { continue }
 		if field.module_name !in ['', g.module_name] && !field.is_mutable {
-			type_name := flat.source_type_name(g.semantic_type_key(receiver_type)).all_after_last('.')
+			type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(receiver_type)).unqualified())
 			return g.unsupported('mutable argument field `${type_name}.${field.name}` to function `${function_name}` parameter ${argument_index + 1} is not `pub mut` in imported module `${field.module_name}`')
 		}
 	}
@@ -1010,7 +1051,7 @@ fn (g &Parser) validate_interface_cast_shape(interface_key string, operand []Fas
 			}
 		}
 	}
-	if g.selfhost && flat.source_type_name(actual_key) !in g.declared_kinds {
+	if g.selfhost && actual_key !in g.declared_kinds {
 		return
 	}
 	mut interface_field_keys := g.interface_fields.keys()
@@ -1030,7 +1071,7 @@ fn (g &Parser) validate_interface_cast_shape(interface_key string, operand []Fas
 }
 
 fn (g &Parser) interface_implementation_field(actual_type_source_id u32, actual_key string, field_name string) ?FastcInterfaceField {
-	if g.declared_kinds[actual_key] == .interface_ {
+	if fastc_declared_kind_value(g.declared_kinds, actual_key) == .interface_ {
 		return g.interface_fields['${actual_key}.${field_name}'] or { return none }
 	}
 	field := g.struct_field_metadata(actual_type_source_id, field_name) or { return none }
@@ -1150,36 +1191,77 @@ fn (g &Parser) validate_expression_mutation_lvalue(tokens []FastcExpressionToken
 		// `mut`; the specialization therefore needs the same privilege as its private
 		// field access above.
 		if !field.is_mutable && item.unsafe_depth == 0 && !can_mutate_root && !g.in_mono_drain {
-			type_name := flat.source_type_name(g.semantic_type_key(receiver_type)).all_after_last('.')
+			type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(receiver_type)).unqualified())
 			return g.unsupported('mutation of immutable field `${type_name}.${field.name}`')
 		}
 	}
 }
 
+// struct_direct_member_type caches only finalized file-generation descriptors.
+// Source and synthetic field names outlive this file worker's heap memo.
+@[inline]
 fn (g &Parser) struct_direct_member_type(receiver_type_id u32, field_name string) u32 {
+	if isnil(g.type_descriptor_memo) || receiver_type_id == 0 {
+		return g.struct_direct_member_type_uncached(receiver_type_id, field_name)
+	}
+	mut memo := g.type_descriptor_memo
+	if memo.direct_member_known && memo.direct_member_receiver == receiver_type_id
+		&& memo.direct_member_field == field_name {
+		return memo.direct_member_type
+	}
+	resolved := g.struct_direct_member_type_miss(receiver_type_id, field_name)
+	memo.direct_member_receiver = receiver_type_id
+	memo.direct_member_field = field_name
+	memo.direct_member_type = resolved
+	memo.direct_member_known = true
+	return resolved
+}
+
+@[direct_array_access]
+fn (g &Parser) struct_direct_member_type_miss(receiver_type_id u32, field_name string) u32 {
+	mut slot_key := receiver_type_id
+	if field_name.len > 0 {
+		slot_key ^= u32(field_name[0]) * 17 + u32(field_name[field_name.len - 1])
+	}
+	slot := int(slot_key & 63)
+	mut memo := g.type_descriptor_memo
+	entry := memo.direct_members[slot]
+	if entry.receiver == receiver_type_id && entry.field == field_name {
+		return entry.typ
+	}
+	resolved := g.struct_direct_member_type_uncached(receiver_type_id, field_name)
+	memo.direct_members[slot] = FastcDirectMemberMemoEntry{
+		receiver: receiver_type_id
+		field:    field_name
+		typ:      resolved
+	}
+	return resolved
+}
+
+fn (g &Parser) struct_direct_member_type_uncached(receiver_type_id u32, field_name string) u32 {
 	if field_name == 'len' && g.is_map_type(receiver_type_id) {
 		return flat.source_type_int
 	}
 	interface_key := g.semantic_type_key(receiver_type_id)
-	if g.declared_kinds[flat.source_type_name(interface_key)] == .interface_ {
+	if g.declared_kinds[interface_key] == .interface_ {
 		if field := g.interface_fields['${flat.source_type_name(interface_key)}.${field_name}'] {
 			return field.typ
 		}
 	}
-	mut layout_type := fastc_trim_pointer_suffix(flat.source_type_name(g.underlying_alias_type(receiver_type_id)))
-	if layout_type.starts_with('Array_') {
-		layout_type = 'array'
-	} else if layout_type.starts_with('Map_') {
-		layout_type = 'map'
+	mut layout_type_id := fastc_trim_pointer_type(g.underlying_alias_type(receiver_type_id))
+	if flat.source_type_query(layout_type_id).has(.c_array_prefix) {
+		layout_type_id = fastc_type_array
+	} else if flat.source_type_query(layout_type_id).has(.c_map_prefix) {
+		layout_type_id = fastc_type_map
 	}
-	if fields := g.struct_fields[layout_type] {
+	if fields := g.struct_fields[flat.source_type_name(layout_type_id)] {
 		return fields.type_id(field_name) or { u32(0) }
 	}
 	return u32(0)
 }
 
 fn (g &Parser) struct_member_type(receiver_type_id u32, field_name string) u32 {
-	if field_name == 'len' && fastc_trim_pointer_suffix(flat.source_type_name(g.underlying_alias_type(receiver_type_id))).starts_with('FixedArray_') {
+	if field_name == 'len' && flat.source_type_query(g.underlying_alias_type(receiver_type_id)).has(.c_fixed_array_prefix) {
 		// A fixed array's `len` is its length, an int; the C struct has no such member.
 		return flat.source_type_int
 	}
@@ -1226,7 +1308,9 @@ fn (g &Parser) struct_field_metadata(receiver_type u32, field_name string) ?&Fas
 	}
 	if field := g.struct_field_metadata_impl(receiver_type, field_name) {
 		stored := &FastcStructField{ ...field }
-		w.field_memo[receiver_type][field_name] = stored
+		if mut memo := w.field_memo[receiver_type] {
+			memo[field_name] = stored
+		}
 		w.last_field_receiver = receiver_type
 		w.last_field_name = field_name
 		w.last_field = stored
@@ -1234,7 +1318,9 @@ fn (g &Parser) struct_field_metadata(receiver_type u32, field_name string) ?&Fas
 		return stored
 	}
 	miss := unsafe { &FastcStructField(nil) }
-	w.field_memo[receiver_type][field_name] = miss
+	if mut memo := w.field_memo[receiver_type] {
+		memo[field_name] = miss
+	}
 	w.last_field_receiver = receiver_type
 	w.last_field_name = field_name
 	w.last_field = miss
@@ -1243,13 +1329,13 @@ fn (g &Parser) struct_field_metadata(receiver_type u32, field_name string) ?&Fas
 }
 
 fn (g &Parser) direct_struct_field_metadata(receiver_type u32, field_name string) ?&FastcStructField {
-	mut layout_type := fastc_trim_pointer_suffix(flat.source_type_name(g.underlying_alias_type(receiver_type)))
-	if layout_type.starts_with('Array_') {
-		layout_type = 'array'
-	} else if layout_type.starts_with('Map_') {
-		layout_type = 'map'
+	mut layout_type_id := fastc_trim_pointer_type(g.underlying_alias_type(receiver_type))
+	if flat.source_type_query(layout_type_id).has(.c_array_prefix) {
+		layout_type_id = fastc_type_array
+	} else if flat.source_type_query(layout_type_id).has(.c_map_prefix) {
+		layout_type_id = fastc_type_map
 	}
-	if fields := g.struct_field_lookup[layout_type] {
+	if fields := g.struct_field_lookup[flat.source_type_name(layout_type_id)] {
 		if field := fields[field_name] {
 			return field
 		}
@@ -1258,11 +1344,11 @@ fn (g &Parser) direct_struct_field_metadata(receiver_type u32, field_name string
 }
 
 fn (g &Parser) struct_field_metadata_impl(receiver_type u32, field_name string) ?FastcStructField {
-	mut layout_type := fastc_trim_pointer_suffix(flat.source_type_name(g.underlying_alias_type(receiver_type)))
-	if layout_type.starts_with('Array_') {
-		layout_type = 'array'
-	} else if layout_type.starts_with('Map_') {
-		layout_type = 'map'
+	mut layout_type_id := fastc_trim_pointer_type(g.underlying_alias_type(receiver_type))
+	if flat.source_type_query(layout_type_id).has(.c_array_prefix) {
+		layout_type_id = fastc_type_array
+	} else if flat.source_type_query(layout_type_id).has(.c_map_prefix) {
+		layout_type_id = fastc_type_map
 	}
 	direct_type := g.struct_direct_member_type(receiver_type, field_name)
 	if direct_type != 0 {
@@ -1273,7 +1359,7 @@ fn (g &Parser) struct_field_metadata_impl(receiver_type u32, field_name string) 
 			is_mutable: true
 		}
 	}
-	fields := g.struct_field_info[layout_type] or { return none }
+	fields := g.struct_field_info[flat.source_type_name(layout_type_id)] or { return none }
 	for index in 0 .. fields.len {
 		field := &fields[index]
 		if !field.name.starts_with('__embedded_') {
@@ -1281,7 +1367,7 @@ fn (g &Parser) struct_field_metadata_impl(receiver_type u32, field_name string) 
 		}
 		// Accessing the embed itself by its type name (`d.SilentStreamingDownloader`):
 		// resolve to the `__embedded_N` field, keeping its concrete type.
-		if field.typ_text() == field_name || field.typ_text().all_after_last('__') == field_name {
+		if field.typ == flat.source_type_id(field_name) || flat.source_type_syntax(field.typ).last_double_underscore_suffix() == flat.source_type_id(field_name) {
 			// The `__embedded_N` field IS the target; its name already renders the
 			// access, so return it as-is (no extra storage path).
 			return *field
@@ -1324,7 +1410,7 @@ fn (g &Parser) dot_piece(previous token.Token, previous_lit string, module_separ
 // Returns '' when the field is a direct member or cannot be resolved.
 fn (g &Parser) embedded_dot_piece_for_local(receiver_name string) string {
 	local := g.locals[receiver_name] or { return '' }
-	if local.typ_text() == '' {
+	if local.typ == 0 {
 		return ''
 	}
 	mut look := g.s
@@ -1378,7 +1464,7 @@ fn (g &Parser) validate_expression_field_visibility(tokens []FastcExpressionToke
 		}
 		field := g.struct_field_metadata(receiver_type, tokens[i + 1].lit) or { continue }
 		if !g.struct_field_is_visible(field) {
-			type_name := flat.source_type_name(g.semantic_type_key(receiver_type)).all_after_last('.')
+			type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(receiver_type)).unqualified())
 			return g.unsupported('private field `${type_name}.${field.name}` from imported module `${field.module_name}`')
 		}
 	}
@@ -1393,7 +1479,7 @@ fn (g &Parser) validate_struct_literal_field_visibility(tokens []FastcExpression
 		return
 	}
 	c_type := g.type_from_expression_tokens(tokens[type_start..open]) or { return }
-	layout_type := fastc_trim_pointer_suffix(flat.source_type_name(c_type))
+	layout_type := flat.source_type_name(fastc_trim_pointer_type(c_type))
 	if layout_type !in g.struct_field_info {
 		return
 	}
@@ -1430,13 +1516,13 @@ fn (g &Parser) validate_struct_literal_field_visibility(tokens []FastcExpression
 		field_name := tokens[index].lit
 		has_field = true
 		if field_name in initialized_fields {
-			type_name := flat.source_type_name(g.semantic_type_key(c_type)).all_after_last('.')
+			type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(c_type)).unqualified())
 			return g.unsupported('duplicate field `${type_name}.${field_name}` in struct literal')
 		}
 		field := g.struct_field_metadata(c_type, field_name) or { return }
 		initialized_fields[field_name] = true
 		if !g.struct_field_is_visible(field) {
-			type_name := flat.source_type_name(g.semantic_type_key(c_type)).all_after_last('.')
+			type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(c_type)).unqualified())
 			return g.unsupported('private field `${type_name}.${field.name}` from imported module `${field.module_name}`')
 		}
 		index++
@@ -1491,7 +1577,7 @@ fn (g &Parser) validate_struct_literal_field_visibility(tokens []FastcExpression
 	if !has_update {
 		for field in g.struct_field_info[layout_type] {
 			if field.is_required && field.name !in initialized_fields {
-				type_name := flat.source_type_name(g.semantic_type_key(c_type)).all_after_last('.')
+				type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(c_type)).unqualified())
 				return g.unsupported('field `${type_name}.${field.name}` must be initialized')
 			}
 		}
@@ -1507,12 +1593,12 @@ fn (g &Parser) validate_fixed_array_struct_field_length(c_type_source_id u32, fi
 	} else {
 		value_tokens.len
 	}
-	type_name := flat.source_type_name(g.semantic_type_key(c_type_source_id)).all_after_last('.')
+	type_name := flat.source_type_name(flat.source_type_syntax(g.semantic_type_key(c_type_source_id)).unqualified())
 	if array_end < 2 || value_tokens[0].tok != .lsbr || value_tokens[array_end - 1].tok != .rsbr {
 		return
 	}
 	items := fastc_expression_list_items(value_tokens, 1, array_end - 1)!
-	expected_length_source := fastc_fixed_array_length(field.typ_text()) or {
+	expected_length_source := fastc_fixed_array_length_id(field.typ) or {
 		return g.unsupported('unverifiable fixed-array length for struct field `${type_name}.${field.name}`')
 	}
 	if expected_length := g.fixed_array_length_value(expected_length_source) {

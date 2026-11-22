@@ -123,7 +123,7 @@ fn test_native_compiler_string_array_constants_reserve_full_headers_and_preserve
 import ssa
 import arm64
 fn C.exit(int)
-fn C.strlen(&u8) usize
+fn C.strlen(&u8) uint
 __global canary = u64(305419896)
 const neighboring = ["first", "second", "third"]
 fn main() {
@@ -169,7 +169,7 @@ fn native_constant_fixture(name string, sources []string) os.Result {
 			'__const_arm64__force_external_syms', '__const_neighboring'] {
 			globals := m.globals.filter(it.name == global_name)
 			assert globals.len == 1, global_name
-			assert m.type_size(globals[0].typ) == 32, global_name
+			assert m.type_size(globals[0].typ) == 48, global_name
 		}
 	}
 	mut g := Gen.new(m)

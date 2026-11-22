@@ -10,16 +10,16 @@ import v.token
 
 // FastC parses scanner tokens and emits C immediately. It deliberately has no
 // AST, semantic-checker, transformer, mark-used, or conventional cgen path.
-const c_preamble = r'#ifndef __cplusplus
-typedef _Bool bool;
-#define true ((bool)1)
-#define false ((bool)0)
-#endif
+const c_preamble = r'#include <stdbool.h>
 
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
 
 typedef int8_t i8;
 typedef int16_t i16;
@@ -271,6 +271,13 @@ static string v_fastc_bool_str(bool value) { return value ? "true" : "false"; }
 #define print(value) V_FASTC_PRINT_SELECT(value, v_fastc_print_string, v_fastc_print_bool, v_fastc_print_char, v_fastc_print_signed, v_fastc_print_unsigned)
 #define println(value) V_FASTC_PRINT_SELECT(value, v_fastc_println_string, v_fastc_println_bool, v_fastc_println_char, v_fastc_println_signed, v_fastc_println_unsigned)
 
+#define V_FASTC_SCANNED_ALLOC(size) malloc(size)
+#define V_FASTC_SCANNED_FREE(pointer) free(pointer)
+static void *v_fastc_heap_copy(const void *value, usize size) {
+	void *copy = V_FASTC_SCANNED_ALLOC(size);
+	if (copy != NULL) memcpy(copy, value, size);
+	return copy;
+}
 static void *v_fastc_interface_box(const void *value, usize size) {
 	void *copy = malloc(size);
 	if (copy != NULL) memcpy(copy, value, size);
@@ -310,10 +317,11 @@ const c_target_option_runtime = r'
     __vf_inline_payload; \
 })
 /* Narrowed optional members can also be mutated. This accessor takes only
-   original wrapper storage, never the temporary used by OPTION_VALUE. */
+   original wrapper storage, never the temporary used by OPTION_VALUE.
+   Put may_alias on a new wrapper: GCC ignores it on an already-defined aggregate. */
 #define V_FASTC_OPTION_STORAGE(type, expression) ({ \
     __typeof__(&(expression)) __vf_inline_storage = &(expression); \
-    typedef type __vf_inline_alias __attribute__((__may_alias__)); \
+    typedef struct __attribute__((__may_alias__)) { type value; } __vf_inline_alias; \
     (__vf_inline_alias *)(__vf_inline_storage->is_inline ? (void *)&__vf_inline_storage->inline_bits : __vf_inline_storage->data); \
 })
 
@@ -330,6 +338,7 @@ const fastc_c_reserved_identifiers = {
 	'char':     true
 	'const':    true
 	'continue': true
+	'complex':  true
 	'default':  true
 	'do':       true
 	'double':   true
@@ -371,38 +380,61 @@ const fastc_c_reserved_identifiers = {
 	'while':    true
 }
 
+@[inline]
 fn fastc_c_identifier(name string) string {
-	if name.len > 1 && name[0] == `@` {
-		return fastc_c_identifier(name[1..])
+	mut plain_name := name
+	for plain_name.len > 1 && plain_name[0] == `@` {
+		plain_name = plain_name[1..]
 	}
-	if name.len < 2 || name.len > 8 {
-		return name
+	if plain_name.len < 2 || plain_name.len > 8 {
+		return plain_name
 	}
-	first := name[0]
+	first := plain_name[0]
 	// Bitset of the initial letters used by the reserved-identifier table (`a` is bit 0).
 	if first < `a` || first > `w` || (u32(8_264_063) & (u32(1) << (first - `a`))) == 0 {
-		return name
+		return plain_name
 	}
-	return if name in fastc_c_reserved_identifiers {
-		'__vf_keyword_${name}'
+	return if plain_name in fastc_c_reserved_identifiers {
+		'__vf_keyword_${plain_name}'
 	} else {
-		name
+		plain_name
 	}
 }
 
-const c_selfhost_preamble = r'#ifndef __cplusplus
-typedef _Bool bool;
-#define true ((bool)1)
-#define false ((bool)0)
-#endif
+// fastc_is_removed_integer_name recognizes the two legacy spellings without a type lookup.
+@[inline]
+fn fastc_is_removed_integer_name(name string) bool {
+	return name.len == 5 && (name[0] == `i` || name[0] == `u`) && name[1] == `s`
+		&& name[2] == `i` && name[3] == `z` && name[4] == `e`
+}
+
+// fastc_c_value_identifier keeps value bindings from shadowing the emitter's
+// private integer typedefs. Fields use a separate C namespace and keep their names.
+@[inline]
+fn fastc_c_value_identifier(name string) string {
+	mut plain_name := name
+	for plain_name.len > 1 && plain_name[0] == `@` {
+		plain_name = plain_name[1..]
+	}
+	if fastc_is_removed_integer_name(plain_name) {
+		return '__vf_keyword_${plain_name}'
+	}
+	return fastc_c_identifier(plain_name)
+}
+
+const c_selfhost_preamble = r'#include <stdbool.h>
 
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* vlib/math declares its libm functions with `fn C.` and no header. */
+#include <math.h>
 /* V __offsetof(T, field) */
+#ifndef __offsetof
 #define __offsetof(st, m) offsetof(st, m)
+#endif
 #ifndef _WIN32
 #include <pthread.h>
 #include <unistd.h>
@@ -501,8 +533,23 @@ typedef struct { MultiReturnValue values[8]; } MultiReturn;
 /* Option, result, and interface payloads are boxed on the heap and never
    freed. Boxing through malloc made every option-returning call pay for a
    locked, zero-filling allocation, so each thread bumps its boxes out of a
-   private chunk instead; only oversized payloads still go through malloc. */
-#if !defined(_WIN32) && !defined(V_FASTC_TARGET_LIBC)
+   private chunk instead; only oversized payloads still go through malloc.
+   When V allocates from the Boehm collector (V_FASTC_GC_HEAP), a box can hold
+   the only reference to collected memory, and the collector does not scan
+   malloc memory, so boxes come from its heap there. */
+#if defined(V_FASTC_GC_HEAP)
+extern void *GC_malloc(size_t);
+extern void GC_free(void *);
+#define V_FASTC_SCANNED_ALLOC(size) GC_malloc(size)
+#define V_FASTC_SCANNED_FREE(pointer) GC_free(pointer)
+static void *v_fastc_interface_box(const void *value, usize size) {
+	void *copy = GC_malloc(size);
+	if (copy != NULL) memcpy(copy, value, size);
+	return copy;
+}
+#elif !defined(_WIN32) && !defined(V_FASTC_TARGET_LIBC)
+#define V_FASTC_SCANNED_ALLOC(size) malloc(size)
+#define V_FASTC_SCANNED_FREE(pointer) free(pointer)
 typedef struct { unsigned char *cursor; unsigned char *end; } v_fastc_box_arena;
 static pthread_key_t v_fastc_box_arena_key;
 static pthread_once_t v_fastc_box_arena_once = PTHREAD_ONCE_INIT;
@@ -533,12 +580,28 @@ static void *v_fastc_interface_box(const void *value, usize size) {
 	return copy;
 }
 #else
+#define V_FASTC_SCANNED_ALLOC(size) malloc(size)
+#define V_FASTC_SCANNED_FREE(pointer) free(pointer)
 static void *v_fastc_interface_box(const void *value, usize size) {
 	void *copy = malloc(size);
 	if (copy != NULL) memcpy(copy, value, size);
 	return copy;
 }
 #endif
+
+/* V-owned pointers can be passed to free(), unlike the internal arena boxes. */
+#if defined(_WIN32) && !defined(V_FASTC_GC_HEAP)
+extern void *_aligned_malloc(size_t, size_t);
+#endif
+static void *v_fastc_heap_copy(const void *value, usize size) {
+#if defined(_WIN32) && !defined(V_FASTC_GC_HEAP)
+	void *copy = _aligned_malloc(size, 1);
+#else
+	void *copy = V_FASTC_SCANNED_ALLOC(size);
+#endif
+	if (copy != NULL) memcpy(copy, value, size);
+	return copy;
+}
 
 static const u64 _wyp[4] = {0x2d358dccaa6c78a5ull, 0x8bb84b93962eacc9ull, 0x4b33a62ed433d4a3ull, 0x4d5a2da51de1aa47ull};
 static inline u64 _wymix(u64 a, u64 b) { u64 ha = a >> 32, hb = b >> 32, la = (u32)a, lb = (u32)b, hi, lo; u64 rh = ha * hb, rm0 = ha * lb, rm1 = hb * la, rl = la * lb, t = rl + (rm0 << 32), c = t < rl; lo = t + (rm1 << 32); c += lo < t; hi = rh + (rm0 >> 32) + (rm1 >> 32) + c; return lo ^ hi; }
@@ -591,8 +654,12 @@ const c_selfhost_preamble_includes = r'#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+/* vlib/math declares its libm functions with `fn C.` and no header. */
+#include <math.h>
 /* V __offsetof(T, field) */
+#ifndef __offsetof
 #define __offsetof(st, m) offsetof(st, m)
+#endif
 #ifndef _WIN32
 #include <pthread.h>
 #include <unistd.h>
@@ -847,7 +914,7 @@ static array builtin__array_sorted(array *values) {
 	array result = *values;
 	if (values != NULL && values->len > 0) {
 		size_t bytes = (size_t)values->len * (size_t)values->element_size;
-		result.data = malloc(bytes);
+		result.data = V_FASTC_SCANNED_ALLOC(bytes);
 		if (result.data != NULL && values->data != NULL) memcpy(result.data, values->data, bytes);
 		result.offset = 0;
 		result.cap = values->len;
@@ -888,8 +955,10 @@ struct FastcFunctionSignature {
 	// Leading array dimensions before a stored function value's signature.
 	callable_index_depth int
 	export_name          string
-	module_name          string
-	path                 string
+	// c_symbol is the native name a `@[c: 'name'] fn C.X` binding calls instead of `X`.
+	c_symbol    string
+	module_name string
+	path        string
 	// position is the byte offset of the declaration's `fn` in the file at `path`.
 	position int
 }
@@ -918,8 +987,8 @@ fn (g &Parser) multi_return_component(value string, value_type u32, index int) s
 		declared_layout := g.underlying_alias_type(declared_type)
 		is_number := fastc_is_integer_type(declared_layout)
 			|| declared_layout == flat.source_type_f32 || declared_layout == flat.source_type_f64
-		declared_kind := g.declared_kinds[flat.source_type_name(g.semantic_type_key(declared_type))]
-		value_kind := g.declared_kinds[flat.source_type_name(g.semantic_type_key(value_type))]
+		declared_kind := g.declared_kinds[g.semantic_type_key(declared_type)]
+		value_kind := g.declared_kinds[g.semantic_type_key(value_type)]
 		needs_box := g.selfhost && value_type != 0 && value_type != declared_type
 			&& (g.should_box_variant(declared_type, value_type)
 				|| (declared_kind == .interface_ && value_kind != .interface_))
@@ -959,7 +1028,10 @@ fn fastc_bool_types_equal(left []bool, right []bool) bool {
 struct FastcLocal {
 	is_mut       bool
 	is_reference bool
-	typ          u32
+	// A value local of an `@[heap]` struct uses pointer storage, but expressions
+	// and closure captures still have the struct's value type.
+	is_heap_value bool
+	typ           u32
 	// A smart-cast that narrows a local to a concrete variant may store the narrowed value
 	// in a uniquely named C temporary rather than shadowing the local's own C name, so a
 	// later `defer` body (rendered at function scope) still binds the original name. When set,
@@ -984,6 +1056,10 @@ struct FastcLocal {
 	smartcast_origin_type u32
 	// Keep the declared slot mode distinct from a narrowed payload reference.
 	smartcast_origin_is_reference bool
+	// A terminal guard narrows accesses to the payload, but a new local copied from
+	// its fall-through view keeps the boxed type. Explicit branch smart-casts still
+	// infer the concrete variant when copied.
+	smartcast_copy_is_boxed bool
 	// C expression that still names the original boxed value while this local is narrowed.
 	// Mutable calls accepting the sum type must receive this storage, not the concrete payload
 	// pointer, because their ABI expects the sum-type tag/object wrapper.
@@ -1002,10 +1078,19 @@ fn (local FastcLocal) original_is_reference() bool {
 	return local.is_reference
 }
 
+// Rare terminal option guards keep their boxed storage out of the hot local record.
+struct FastcOptionOrigin {
+	source string
+	typ    u32
+}
+
 struct FastcLocalScopeChange {
 	name         string
 	previous     FastcLocal
 	had_previous bool
+	// A member narrowing (`x.f`) scoped to the block, restored like a local.
+	is_member       bool
+	member_previous FastcMemberSmartcast
 }
 
 struct FastcFunctionDeferBlock {
@@ -1014,7 +1099,7 @@ struct FastcFunctionDeferBlock {
 }
 
 struct FastcExpressionToken {
-	source               string
+	source               &FastcTokenSource = unsafe { nil }
 	unsafe_depth         int
 	tok                  token.Token
 	chan_element_type    u32
@@ -1023,6 +1108,7 @@ struct FastcExpressionToken {
 	is_statement         bool
 	is_capturing_closure bool
 	is_storage           bool
+	is_build_metadata    bool
 mut:
 	typ u32
 	lit string
@@ -1049,6 +1135,7 @@ struct FastcStructField {
 	typ                  u32
 	is_public            bool
 	is_mutable           bool
+	is_shared            bool
 	is_required          bool
 	is_skip              bool
 	is_function          bool
@@ -1187,6 +1274,10 @@ pub:
 	// units describes how c_pieces split into translation units that the
 	// drivers can compile in parallel (see fastc_write_c_units).
 	units FastcUnitLayout
+	// native_symbols names C functions, types and constants referenced by the source graph.
+	native_symbols []string
+	// native_declarations retains V's declarations for framework functions hidden by Objective-C headers.
+	native_declarations map[string]string
 }
 
 // FastcUnitLayout locates, in a generation's pieces, the shared head (types,
@@ -1197,21 +1288,45 @@ pub:
 // (the globals), with extern_texts holding those declarations.
 pub struct FastcUnitLayout {
 pub mut:
-	head_end           int
-	solo_end           int
-	unit_starts        []int
-	extern_indexes     []int
-	extern_texts       []string
-	prototype_start    int
-	prototype_end      int
-	prototype_texts    []string
-	unit_ref_starts    []int
-	unit_ref_ids       []int
-	solo_prototype_ids []int
-	tail_prototype_ids []int
+	head_end       int
+	solo_end       int
+	unit_starts    []int
+	extern_indexes []int
+	extern_texts   []string
+	// native_headers have consumers fully described by V's function bindings.
+	// Keep their implementations in the native owner, without opening the headers.
+	native_headers       []string
+	prototype_start      int
+	prototype_end        int
+	prototype_texts      []string
+	unit_ref_starts      []int
+	unit_ref_ids         []int
+	solo_prototype_ids   []int
+	shared_prototype_ids []int
+	tail_prototype_ids   []int
+	// tail_unit is the first unit that needs tail_prototype_ids: the last source
+	// file's bodies, followed by units of on-demand generic instances.
+	tail_unit int
 	// define_texts are the same pieces with `static` dropped, for the first
 	// unit: a static definition would not satisfy the other units' externs.
 	define_texts []string
+	// solo_starts index the pieces between head_end and solo_end at which a
+	// group of complete definitions begins. Every unit declares them, so a
+	// build that shares one parse of the head may spread them over its units.
+	solo_starts []int
+	// native_owner_end is the number of head pieces a native source can name: no
+	// native directive follows them. The V declarations after them are the
+	// prototypes, constants and globals of the program, which change with ordinary
+	// edits of V code.
+	native_owner_end int
+	// native_exports declares the exported V functions among those declarations:
+	// a C binding can still name them.
+	native_exports string
+	// The head pieces from native_decl_start up to native_decl_end declare the
+	// constants and types of the V program, between the native headers and the
+	// native sources that may name some of them.
+	native_decl_start int
+	native_decl_end   int
 }
 
 // c_source joins the generated C pieces into one string.
@@ -1226,15 +1341,6 @@ pub fn (g &GenerationResult) c_size() int {
 		size += piece.len
 	}
 	return size
-}
-
-// write_c_pieces writes generated C pieces to `path` without joining them.
-pub fn write_c_pieces(path string, pieces []string) ! {
-	mut file := os.create(path)!
-	for piece in pieces {
-		file.write_string(piece)!
-	}
-	file.close()
 }
 
 // fastc_take_string turns a builder's contents into a string without copying
@@ -1279,11 +1385,17 @@ fn fastc_join_c_pieces(pieces []string) string {
 }
 
 struct FastcGlobalDeclarations {
+	option_types        flat.TypeTextBindings
 	uses_pthread_tls    bool
 	declarations        string
 	module_initializers map[string]string
+	early_initializers  map[string]string
 	composite_types     map[string]bool
 	fixed_array_types   flat.TypeTextBindings
+	// Function literals initializing globals (`__global f = fn () {}`): their hoisted
+	// definitions and `__vf_fn_type_` typedefs, keyed by C name.
+	function_definitions map[string]string
+	function_typedefs    map[string]string
 }
 
 struct FastcConstantDeclarations {
@@ -1315,7 +1427,10 @@ struct FastcConstantValue {
 	value        string
 	typ          u32
 	dependencies []string
-	is_runtime   bool
+	// call_dependencies are the constants that the functions it calls read (see
+	// fastc_constant_call_dependencies).
+	call_dependencies []string
+	is_runtime        bool
 }
 
 struct FastcComptimeCondition {
@@ -1339,16 +1454,23 @@ struct FastcDeclarationAttribute {
 	is_c_extern    bool
 	is_markused    bool
 	export_name    string
+	c_symbol       string
 	linker_section string
 	alignment      string
 	is_cinit       bool
 	is_packed      bool
+	is_heap        bool
 }
 
 struct FastcEnumInfo {
-	c_name  string
-	name    u32
-	fields  []string
+	c_name string
+	name   u32
+	fields []string
+	// field_attrs holds each value's attribute texts, parallel to fields; empty when
+	// no value has attributes.
+	field_attrs [][]string
+	// attrs holds the enum's own attribute texts (`json_as_number`).
+	attrs   []string
 	is_flag bool
 }
 
@@ -1368,13 +1490,24 @@ struct FastcTypeDeclarations {
 	// Value names declared by each enum, keyed by the enum's C name, in source
 	// order. Used to unroll `$for x in Enum.values { ... }`.
 	enum_field_names map[string][]string
+	// Attribute texts of each enum value, parallel to enum_field_names; only enums
+	// with attributed values are present.
+	enum_field_attrs map[string][][]string
+	// Attribute texts of each enum declaration with attributes, keyed by its C name.
+	enum_attrs map[string][]string
 	// Declared C names of sum types (`type X = A | B`). They share the boxed
 	// `{void*_object; uintptr_t _typ;}` layout with interfaces; construction boxes a
 	// variant and `match` dispatches on `_typ`.
 	sum_types map[string]bool
 	// Declared variants per sum type, keyed `"${sum_type_c_name}|${variant_c_name}"`
 	// (see Parser.sum_type_variants).
-	sum_type_variants map[string]bool
+	sum_type_variants map[u64]bool
+	// Thread handle types embedded in struct fields. Their typedefs cannot come only
+	// from rendering `spawn` or `.wait()`: a self-host build skips the bodies of
+	// functions nothing calls, while every struct declaration is still emitted.
+	thread_types map[string]bool
+	// C names of structs declared `@[heap]`; their locals are heap-allocated.
+	heap_structs map[string]bool
 }
 
 struct FastcLoopBlockResult {
@@ -1415,10 +1548,22 @@ struct FastcTypeDescriptorMemoEntry {
 	value u32
 }
 
+struct FastcDirectMemberMemoEntry {
+	receiver u32
+	field    string
+	typ      u32
+}
+
 struct FastcTypeDescriptorMemo {
 mut:
-	semantic_keys [64]FastcTypeDescriptorMemoEntry
-	aliases       [64]FastcTypeDescriptorMemoEntry
+	semantic_keys          [64]FastcTypeDescriptorMemoEntry
+	aliases                [64]FastcTypeDescriptorMemoEntry
+	direct_member_receiver u32
+	direct_member_field    string
+	direct_member_type     u32
+	direct_member_known    bool
+	direct_members         [64]FastcDirectMemberMemoEntry
+	equality_support       map[u32]bool
 }
 
 struct Parser {
@@ -1433,28 +1578,34 @@ struct Parser {
 	// A module imported under a second name that re-exports another (e.g. `json2` aliased
 	// at `x.json2`): resolves `<alias>.<sym>` to the loaded `<target>.<sym>`.
 	module_aliases map[string]string
-	declared_types map[string]bool
+	declared_types map[u32]bool
 	// Generated C spelling -> declared type key, precomputed once per program
 	// (see fastc_declared_type_c_names); semantic_type_key resolves through it.
 	declared_type_c_names     flat.TypeTextBindings
-	declared_type_key_by_name flat.TypeTextBindings
-	// Only final self-host file generation opts in: both descriptor maps stay
-	// immutable for this Parser's lifetime, including module/mono switches.
+	declared_type_key_by_name flat.SourceTypeBindings
+	// Only final self-host file generation opts in: type names, aliases, kinds,
+	// struct fields and interface fields stay immutable through module/mono switches.
 	type_descriptor_memo &FastcTypeDescriptorMemo = unsafe { nil }
 	// `__vf_`-prefixed generated C names, the only possible collisions for
 	// temporary_namespace candidates (see fastc_reserved_temporary_c_names).
 	fastc_prefixed_c_names []string
-	declared_kinds         map[string]FastcDeclaredTypeKind
-	enum_flags             map[string]bool
+	declared_kinds         map[u32]FastcDeclaredTypeKind
+	enum_flags             map[u32]bool
 	enum_field_types       flat.TypeTextBindings
 	enum_field_names       map[string][]string
+	enum_field_attrs       map[string][][]string
+	enum_attrs             map[string][]string
 	alias_base_types       flat.TypeTextBindings
 	fn_alias_return_types  flat.TypeTextBindings
 	sum_types              map[string]bool
 	// Declared variants of each sum type, keyed `"${sum_type_c_name}|${variant_c_name}"`.
 	// Lets an append distinguish push-many (`[]T << []T`) from boxing an array-valued
 	// variant of a recursive sum type as one element (see sumtype_has_variant).
-	sum_type_variants   map[string]bool
+	sum_type_variants map[u64]bool
+	// C names of structs declared `@[heap]`. Like the C backend, fastc allocates
+	// every local of such a struct on the heap, since `@[heap]` promises that
+	// stored addresses (`&local`, `mut local` arguments) outlive the frame.
+	heap_structs        map[string]bool
 	struct_fields       map[string]flat.TypeTextBindings
 	struct_field_info   map[string][]FastcStructField
 	struct_field_lookup map[string]map[string]&FastcStructField
@@ -1495,6 +1646,8 @@ mut:
 	lit                  string
 	out                  strings.Builder
 	protos               strings.Builder
+	// The prototypes of this file's exported C functions: see FastcUnitLayout.
+	export_prototypes []string
 	// The function definitions of this file, recorded for the reachability
 	// prune: see FastcFileGenOutput.
 	function_id_table    map[string]int
@@ -1514,27 +1667,35 @@ mut:
 	// Per-file memos for name lookups whose answers depend only on file-level
 	// tables (module, imports, functions, constants, globals, declared types)
 	// and are asked again for the same short name many times per file.
-	unqualified_key_memo       map[string]string
-	global_key_memo            map[string]string
-	c_function_name_memo       map[string]string
-	nonlocal_name_type_memo    flat.TypeTextBindings
-	resolved_name_memo         map[string]string
-	declared_type_key_memo     map[string]FastcMemoEntry
-	locals                     map[string]FastcLocal
-	local_scope_changes        []FastcLocalScopeChange
-	local_scope_depth          int
-	functions                  map[string]FastcFunctionSignature
-	constant_types             flat.TypeTextBindings
-	global_types               flat.TypeTextBindings
-	return_type                u32
-	return_type_is_function    bool
-	return_types_are_functions []bool
-	return_types               flat.TypeTextList
-	option_return_type         u32
-	current_function           string
-	current_receiver           u32
-	current_method_is_static   bool
-	expected_expression_type   u32
+	unqualified_key_memo        map[string]string
+	global_key_memo             map[string]string
+	c_function_name_memo        map[string]string
+	nonlocal_name_type_memo     flat.TypeTextBindings
+	resolved_name_memo          map[string]string
+	declared_type_key_memo      map[u32]FastcMemoEntry
+	locals                      map[string]FastcLocal
+	option_origins              map[string]FastcOptionOrigin
+	local_scope_changes         []FastcLocalScopeChange
+	local_scope_depth           int
+	functions                   map[string]FastcFunctionSignature
+	constant_types              flat.TypeTextBindings
+	sum_leaf_variants_memo      map[u32][]u32
+	interface_equality_variants map[u32][]u32
+	// The shared declaration index is immutable; arbitrary parsers memoize misses locally.
+	interface_method_names        map[u32][]string
+	interface_method_names_memo   map[u32][]string
+	interface_implementation_memo map[u64]bool
+	global_option_types           flat.TypeTextBindings
+	global_types                  flat.TypeTextBindings
+	return_type                   u32
+	return_type_is_function       bool
+	return_types_are_functions    []bool
+	return_types                  flat.TypeTextList
+	option_return_type            u32
+	current_function              string
+	current_receiver              u32
+	current_method_is_static      bool
+	expected_expression_type      u32
 	// Scoped to a whole nil reset of a concrete local; erased function values are excluded.
 	allows_nil_local_assignment bool
 	capturing_defer             bool
@@ -1549,6 +1710,7 @@ mut:
 	or_value_captured           string
 	or_value_expected_type      u32
 	defer_depth                 int
+	defer_loop_base             int // loop nesting at the innermost `defer` block's start
 	captured_defer_lines        []string
 	deferred_lines              []string
 	deferred_block_starts       []int
@@ -1577,6 +1739,7 @@ mut:
 	// whether the others apply.
 	pending_fn_pointer           bool
 	pending_fn_return_type       u32
+	pending_fn_type              u32
 	pending_fn_option_value_type u32
 	pending_fn_parameters        string
 	c_flags                      []string
@@ -1594,6 +1757,8 @@ mut:
 	// Inferred types memoized per token subrange the same way, and cleared
 	// whenever the locals or the registered functions change mid-expression.
 	type_memo map[i64]u32
+	// Generic return-source token queries share the Parser's scanner preferences.
+	generic_return_parameter_memo map[u64]bool
 	// Method keys memoized per receiver type and method name; the key only
 	// depends on the file-level tables, so it is reset with the other memos.
 	method_key_memo map[u32]map[string]string
@@ -1718,6 +1883,11 @@ fn (mut timer FastcPhaseTimer) mark(name string) {
 // generate_files_with_source_paths emits C and reports every source read from entry files,
 // entry directories, and their imports.
 pub fn generate_files_with_source_paths(paths []string, prefs &pref.Preferences) !GenerationResult {
+	return generate_files_with_native_aliases(paths, prefs, [])
+}
+
+// generate_files_with_native_aliases redirects qualified C function references to native owners.
+pub fn generate_files_with_native_aliases(paths []string, prefs &pref.Preferences, native_aliases []string) !GenerationResult {
 	mut timer := fastc_new_phase_timer()
 	// The resolve memo is written while the program is generated and joined
 	// once the C pieces exist.
@@ -1734,16 +1904,20 @@ pub fn generate_files_with_source_paths(paths []string, prefs &pref.Preferences)
 	// multi-return component is not carried correctly by the self-hosted
 	// generator yet.
 	mut units := FastcUnitLayout{}
+	mut native_symbols := []string{}
+	mut native_declarations := map[string]string{}
 	c_pieces, uses_threads, c_flags := generate_source_pieces(sources, module_aliases, &scoped_prefs,
-		mut units)!
+		native_aliases, mut units, mut native_symbols, mut native_declarations)!
 	fastc_wait_memo_store(mut pending_memo_store)
 	timer.mark('generate_total')
 	return GenerationResult{
-		c_pieces:     c_pieces
-		source_paths: source_paths
-		uses_threads: uses_threads
-		c_flags:      c_flags
-		units:        units
+		c_pieces:            c_pieces
+		source_paths:        source_paths
+		uses_threads:        uses_threads
+		c_flags:             c_flags
+		units:               units
+		native_symbols:      native_symbols
+		native_declarations: native_declarations
 	}
 }
 
@@ -1752,25 +1926,29 @@ pub fn generate_files_with_source_paths(paths []string, prefs &pref.Preferences)
 // return their per-file registration deltas to the stitch pass.
 struct FastcFileGenContext {
 	prefs                     &pref.Preferences = unsafe { nil }
-	declared_types            map[string]bool
+	declared_types            map[u32]bool
 	declared_type_c_names     flat.TypeTextBindings
-	declared_type_key_by_name flat.TypeTextBindings
+	declared_type_key_by_name flat.SourceTypeBindings
 	fastc_prefixed_c_names    []string
 	has_c_functions           bool
 	numeric_ops_are_builtin   bool
 	primitive_cmps_builtin    bool
-	declared_kinds            map[string]FastcDeclaredTypeKind
-	enum_flags                map[string]bool
+	declared_kinds            map[u32]FastcDeclaredTypeKind
+	enum_flags                map[u32]bool
 	enum_field_types          flat.TypeTextBindings
 	enum_field_names          map[string][]string
+	enum_field_attrs          map[string][][]string
+	enum_attrs                map[string][]string
 	alias_base_types          flat.TypeTextBindings
 	fn_alias_return_types     flat.TypeTextBindings
 	sum_types                 map[string]bool
-	sum_type_variants         map[string]bool
+	sum_type_variants         map[u64]bool
+	heap_structs              map[string]bool
 	struct_fields             map[string]flat.TypeTextBindings
 	struct_field_info         map[string][]FastcStructField
 	struct_field_lookup       map[string]map[string]&FastcStructField
 	interface_fields          map[string]FastcInterfaceField
+	interface_method_names    map[u32][]string
 	constants                 map[string]string
 	constant_values           map[string]string
 	public_constants          map[string]bool
@@ -1783,6 +1961,7 @@ struct FastcFileGenContext {
 	functions                 map[string]FastcFunctionSignature
 	function_c_names          map[string]string
 	constant_types            flat.TypeTextBindings
+	global_option_types       flat.TypeTextBindings
 	global_types              flat.TypeTextBindings
 	fixed_array_types         flat.TypeTextBindings
 	composite_types           map[string]bool
@@ -1844,6 +2023,7 @@ mut:
 	refs              []int
 	root_refs         []int
 	has_main_entry    bool
+	export_prototypes []string
 	fixed_array_types flat.TypeTextBindings
 	composite_types   map[string]bool
 	spawn_typedefs    map[string]string
@@ -1859,90 +2039,96 @@ fn fastc_generate_single_file(ctx &FastcFileGenContext, source_file FastcSourceF
 	prefs := ctx.prefs
 	body_capacity := source_file.source.len * (if prefs.building_v { 4 } else { 2 }) + 1024
 	mut gen := Parser{
-		prefs:                     unsafe { prefs }
-		unqualified_key_memo:      map[string]string{}
-		global_key_memo:           map[string]string{}
-		c_function_name_memo:      map[string]string{}
-		nonlocal_name_type_memo:   flat.TypeTextBindings{}
-		resolved_name_memo:        map[string]string{}
-		declared_type_key_memo:    map[string]FastcMemoEntry{}
-		path:                      source_file.path
-		source_offset:             source_file.source_offset
-		source_origins:            source_file.source_origins
-		source_line_offset:        source_file.source_line_offset
-		source_column_offset:      source_file.source_column_offset
-		module_name:               source_file.header.module_name
-		imports:                   source_file.header.imports
-		declared_types:            ctx.declared_types
-		declared_type_c_names:     ctx.declared_type_c_names
-		declared_type_key_by_name: ctx.declared_type_key_by_name
-		fastc_prefixed_c_names:    ctx.fastc_prefixed_c_names
-		has_c_functions:           ctx.has_c_functions
-		numeric_ops_are_builtin:   ctx.numeric_ops_are_builtin
-		primitive_cmps_builtin:    ctx.primitive_cmps_builtin
-		comparison_memo:           map[i64]FastcRenderedExpression{}
-		type_memo:                 map[i64]u32{}
-		method_key_memo:           map[u32]map[string]string{}
-		field_memo:                map[u32]map[string]&FastcStructField{}
-		member_smartcasts:         map[string]FastcMemberSmartcast{}
-		spawn_typedefs:            map[string]string{}
-		spawn_helpers:             map[string]string{}
-		thread_value_types:        flat.TypeTextBindings{}
-		declared_kinds:            ctx.declared_kinds
-		enum_flags:                ctx.enum_flags
-		enum_field_types:          ctx.enum_field_types
-		enum_field_names:          ctx.enum_field_names
-		alias_base_types:          ctx.alias_base_types
-		fn_alias_return_types:     ctx.fn_alias_return_types
-		sum_types:                 ctx.sum_types
-		sum_type_variants:         ctx.sum_type_variants
-		struct_fields:             ctx.struct_fields
-		struct_field_info:         ctx.struct_field_info
-		struct_field_lookup:       ctx.struct_field_lookup
-		generic_method_sources:    ctx.generic_method_sources
-		generic_method_names:      ctx.generic_method_names
-		module_aliases:            ctx.module_aliases
-		generated_mono:            map[string]bool{}
-		mono_functions:            map[string]FastcFunctionSignature{}
-		mono_definitions:          map[string]string{}
-		interface_fields:          ctx.interface_fields
-		constants:                 ctx.constants
-		constant_values:           ctx.constant_values
-		public_constants:          ctx.public_constants
-		globals:                   ctx.globals
-		global_suffix_index:       ctx.global_suffix_index
-		public_globals:            ctx.public_globals
-		used_function_names:       ctx.used_function_names
-		function_c_names:          ctx.function_c_names
-		selfhost:                  prefs.building_v
-		type_descriptor_memo:      if prefs.building_v {
+		prefs:                         unsafe { prefs }
+		unqualified_key_memo:          map[string]string{}
+		global_key_memo:               map[string]string{}
+		c_function_name_memo:          map[string]string{}
+		nonlocal_name_type_memo:       flat.TypeTextBindings{}
+		resolved_name_memo:            map[string]string{}
+		declared_type_key_memo:        map[u32]FastcMemoEntry{}
+		path:                          source_file.path
+		source_offset:                 source_file.source_offset
+		source_origins:                source_file.source_origins
+		source_line_offset:            source_file.source_line_offset
+		source_column_offset:          source_file.source_column_offset
+		module_name:                   source_file.header.module_name
+		imports:                       source_file.header.imports
+		declared_types:                ctx.declared_types
+		declared_type_c_names:         ctx.declared_type_c_names
+		declared_type_key_by_name:     ctx.declared_type_key_by_name
+		fastc_prefixed_c_names:        ctx.fastc_prefixed_c_names
+		has_c_functions:               ctx.has_c_functions
+		numeric_ops_are_builtin:       ctx.numeric_ops_are_builtin
+		primitive_cmps_builtin:        ctx.primitive_cmps_builtin
+		comparison_memo:               map[i64]FastcRenderedExpression{}
+		type_memo:                     map[i64]u32{}
+		generic_return_parameter_memo: map[u64]bool{}
+		method_key_memo:               map[u32]map[string]string{}
+		field_memo:                    map[u32]map[string]&FastcStructField{}
+		member_smartcasts:             map[string]FastcMemberSmartcast{}
+		spawn_typedefs:                map[string]string{}
+		spawn_helpers:                 map[string]string{}
+		thread_value_types:            flat.TypeTextBindings{}
+		declared_kinds:                ctx.declared_kinds
+		enum_flags:                    ctx.enum_flags
+		enum_field_types:              ctx.enum_field_types
+		enum_field_names:              ctx.enum_field_names
+		enum_field_attrs:              ctx.enum_field_attrs
+		enum_attrs:                    ctx.enum_attrs
+		alias_base_types:              ctx.alias_base_types
+		fn_alias_return_types:         ctx.fn_alias_return_types
+		sum_types:                     ctx.sum_types
+		sum_type_variants:             ctx.sum_type_variants
+		heap_structs:                  ctx.heap_structs
+		struct_fields:                 ctx.struct_fields
+		struct_field_info:             ctx.struct_field_info
+		struct_field_lookup:           ctx.struct_field_lookup
+		generic_method_sources:        ctx.generic_method_sources
+		generic_method_names:          ctx.generic_method_names
+		module_aliases:                ctx.module_aliases
+		generated_mono:                map[string]bool{}
+		mono_functions:                map[string]FastcFunctionSignature{}
+		mono_definitions:              map[string]string{}
+		interface_fields:              ctx.interface_fields
+		interface_method_names:        ctx.interface_method_names
+		constants:                     ctx.constants
+		constant_values:               ctx.constant_values
+		public_constants:              ctx.public_constants
+		globals:                       ctx.globals
+		global_suffix_index:           ctx.global_suffix_index
+		public_globals:                ctx.public_globals
+		used_function_names:           ctx.used_function_names
+		function_c_names:              ctx.function_c_names
+		selfhost:                      prefs.building_v
+		type_descriptor_memo:          if prefs.building_v {
 			&FastcTypeDescriptorMemo{}
 		} else {
 			unsafe { nil }
 		}
-		translated:                source_file.header.translated
-		source_has_select:         source_file.header.has_select
-		has_startup_inits:         ctx.has_startup_inits
-		has_cleanup_hooks:         ctx.has_cleanup_hooks
-		s:                         scanner.new_scanner(prefs, .normal)
-		out:                       strings.new_builder(body_capacity)
-		protos:                    strings.new_builder(4096)
-		functions:                 ctx.functions
-		function_id_table:         ctx.function_ids
-		constant_types:            ctx.constant_types
-		global_types:              ctx.global_types
+		translated:                    source_file.header.translated
+		source_has_select:             source_file.header.has_select
+		has_startup_inits:             ctx.has_startup_inits
+		has_cleanup_hooks:             ctx.has_cleanup_hooks
+		s:                             scanner.new_scanner(prefs, .normal)
+		out:                           strings.new_builder(body_capacity)
+		protos:                        strings.new_builder(4096)
+		functions:                     ctx.functions
+		function_id_table:             ctx.function_ids
+		constant_types:                ctx.constant_types
+		global_option_types:           ctx.global_option_types
+		global_types:                  ctx.global_types
 		// These maps are per-file registration deltas. The stitch pass already owns
 		// the declarations collected before file generation, so copying that shared
 		// seed into every parser only adds allocation and hashing work.
-		fixed_array_types:         flat.TypeTextBindings{}
-		composite_types:           map[string]bool{}
-		deferred_lines:            []string{}
-		deferred_block_starts:     []int{}
-		loop_defer_block_starts:   []int{}
-		loop_has_breaks:           []bool{}
-		loop_labels:               []string{}
-		parsing_loop_labels:       []string{}
-		statement_reachable:       true
+		fixed_array_types:             flat.TypeTextBindings{}
+		composite_types:               map[string]bool{}
+		deferred_lines:                []string{}
+		deferred_block_starts:         []int{}
+		loop_defer_block_starts:       []int{}
+		loop_has_breaks:               []bool{}
+		loop_labels:                   []string{}
+		parsing_loop_labels:           []string{}
+		statement_reachable:           true
 	}
 	// The per-file lookup memos fill up quickly; size them once instead of
 	// rehashing through the small capacities.
@@ -1994,6 +2180,7 @@ fn fastc_generate_single_file(ctx &FastcFileGenContext, source_file FastcSourceF
 		refs:              refs
 		root_refs:         root_refs
 		has_main_entry:    source_file.header.module_name in ['', 'main'] && gen.has_main
+		export_prototypes: gen.export_prototypes
 		fixed_array_types: gen.fixed_array_types
 		composite_types:   gen.composite_types
 		spawn_typedefs:    gen.spawn_typedefs
@@ -2007,14 +2194,16 @@ fn fastc_generate_single_file(ctx &FastcFileGenContext, source_file FastcSourceF
 // single-source API use it. The driver takes the pieces directly.
 fn generate_source_files(input_sources []FastcSourceFile, module_aliases map[string]string, prefs &pref.Preferences) !(string, bool, []string) {
 	mut units := FastcUnitLayout{}
-	pieces, uses_threads, c_flags := generate_source_pieces(input_sources, module_aliases, prefs, mut units)!
+	mut native_symbols := []string{}
+	mut native_declarations := map[string]string{}
+	pieces, uses_threads, c_flags := generate_source_pieces(input_sources, module_aliases, prefs, [], mut units, mut native_symbols, mut native_declarations)!
 	return fastc_join_c_pieces(pieces), uses_threads, c_flags
 }
 
 // generate_source_pieces emits the program as C pieces in output order; the
 // per-file bodies are referenced, not copied, so the multi-megabyte output is
 // never assembled into one buffer here.
-fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[string]string, input_prefs &pref.Preferences, mut units FastcUnitLayout) !([]string, bool, []string) {
+fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[string]string, input_prefs &pref.Preferences, native_aliases []string, mut units FastcUnitLayout, mut native_symbols []string, mut native_declarations map[string]string) !([]string, bool, []string) {
 	scoped_prefs := fastc_target_runtime_preferences(input_prefs)
 	prefs := &scoped_prefs
 	// The `int` C spelling is fixed before any source is generated, so the
@@ -2032,9 +2221,9 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	qualified_sources := fastc_sources_with_self_module_qualifiers(input_sources, prefs)!
 	mut sources := fastc_monomorphize_sources(qualified_sources, prefs)!
 	timer.mark('monomorphize')
-	mut declared_types := map[string]bool{}
-	mut declared_kinds := map[string]FastcDeclaredTypeKind{}
-	mut enum_flags := map[string]bool{}
+	mut declared_types := map[u32]bool{}
+	mut declared_kinds := map[u32]FastcDeclaredTypeKind{}
+	mut enum_flags := map[u32]bool{}
 	mut params_structs := map[string]bool{}
 	mut constants := map[string]string{}
 	mut public_constants := map[string]bool{}
@@ -2050,7 +2239,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// builtin declares IError as `pub struct C.IError`, which the index does not record, so
 	// signatures such as `fn f() IError` in selfhost sources would be undeclared. The arm64 path
 	// records the same intrinsic error interface.
-	declared_types['IError'] = true
+	declared_types[flat.source_type_id('IError')] = true
 	// The type declarations depend only on the declaration index, so they are
 	// rendered on a worker while the signatures are collected below; the
 	// composite typedefs that precede them need both and are rendered after.
@@ -2070,7 +2259,10 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	fastc_collect_signatures(sources, prefs, declared_types, declared_type_c_names, params_structs, mut functions, mut interface_methods, mut interface_fields, mut embed_embedders, mut embed_embeddeds)!
 	if prefs.target_libc_headers {
 		fastc_bind_legacy_native_aliases(mut functions)
+	} else if prefs.building_v && !prefs.selfhost {
+		fastc_bind_native_aliases(false, mut functions)
 	}
+
 	timer.mark('signatures')
 	// An interface that embeds another (`interface B { A; ... }`) inherits A's
 	// methods. Copy them onto B (with the receiver re-keyed to B) so calls on a B
@@ -2078,6 +2270,19 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	fastc_promote_embedded_interface_methods(embed_embedders, embed_embeddeds, mut functions, mut interface_methods)
 	mut function_c_names := fastc_compact_function_c_names(functions,
 		prefs.building_v && !prefs.target_libc_headers)
+	mut native_context := FastcNativeSourceContext{}
+	if prefs.fastc_native_bridge {
+		native_context = fastc_native_source_context(sources, prefs)
+		if native_context.needs_bridge {
+			for name, declaration in fastc_native_bridge_declarations(functions, native_context, prefs.vroot) {
+				native_declarations[name] = declaration
+				function_c_names['C.' + name] = 'v3_native_bridge_' + name
+			}
+		}
+	}
+	for name in native_aliases {
+		function_c_names['C.' + name] = 'v3_native_bridge_' + name
+	}
 	if prefs.target_libc_headers {
 		for key, signature in functions {
 			if !key.starts_with('C.') {
@@ -2098,16 +2303,69 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		}
 	}
 	for key, signature in functions {
-		if key == 'main' || key.contains('.') || signature.module_name !in ['', 'main'] {
+		if key == 'main' || key.starts_with('C.') || signature.is_global
+			|| (key !in constants && key !in globals) {
 			continue
 		}
-		// A main-module function shares the `main__` namespace with the main module's
-		// constants and the global `byte`. V accepts a constant and a function of the
-		// same name, so such a function is named in FastC's own namespace instead.
+		// V accepts a constant and a function of the same name. When their C
+		// spellings also coincide, give the function a distinct symbol.
 		c_name := function_c_names[key] or { fastc_c_function_name_for_key(key) }
-		if c_name.starts_with('main__')
-			&& ((constants[key] or { '' }) == c_name || (globals[key] or { '' }) == c_name) {
-			function_c_names[key] = '__vf_function_${c_name['main__'.len..]}'
+		if (constants[key] or { '' }) == c_name || (globals[key] or { '' }) == c_name {
+			function_c_names[key] = '__vf_function_${c_name.trim_string_left('main__')}'
+		}
+	}
+	// A method is named `<module>__<Receiver>_<method>`, which a free function of the
+	// same module can also be named (`string.index_pair` and `string_index_pair` were
+	// both `builtin__string_index_pair`). The method keeps its name, which generated
+	// code calls directly (`builtin__string_plus`), and the free function moves to
+	// FastC's own namespace.
+	mut method_c_names := map[string]bool{}
+	for key, signature in functions {
+		if key.starts_with('C.') || !key.contains('.') {
+			continue
+		}
+		if key.all_before_last('.') != signature.module_name {
+			c_name := function_c_names[key] or { fastc_signature_c_name(key, signature) }
+			method_c_names[c_name] = true
+		}
+	}
+	mut colliding_keys := []string{}
+	for key, signature in functions {
+		if key.starts_with('C.') || key == 'main' || signature.is_global
+			|| (key.contains('.') && key.all_before_last('.') != signature.module_name) {
+			continue
+		}
+		c_name := function_c_names[key] or { fastc_signature_c_name(key, signature) }
+		if c_name in method_c_names {
+			colliding_keys << key
+		}
+	}
+	if colliding_keys.len > 0 {
+		// The constant collision pass above allocates in `__vf_function_` too, so the new
+		// name must be one that no function, global or export spells yet. Generic instances
+		// are named while generating, outside `functions`, and are not covered here.
+		mut used_c_names := map[string]bool{}
+		for key, signature in functions {
+			c_name := function_c_names[key] or { fastc_signature_c_name(key, signature) }
+			used_c_names[c_name] = true
+			if signature.export_name != '' {
+				used_c_names[signature.export_name] = true
+			}
+		}
+		for _, c_name in globals {
+			used_c_names[c_name] = true
+		}
+		colliding_keys.sort()
+		for key in colliding_keys {
+			c_name := function_c_names[key] or { fastc_signature_c_name(key, functions[key]) }
+			mut renamed := '__vf_function_${c_name}'
+			mut suffix := 1
+			for used_c_names[renamed] {
+				renamed = '__vf_function_${c_name}_${suffix}'
+				suffix++
+			}
+			used_c_names[renamed] = true
+			function_c_names[key] = renamed
 		}
 	}
 	for key, signature in functions {
@@ -2152,8 +2410,11 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		composite_types['Array_char_ptr'] = true
 	}
 	for signature in functions.values() {
-		fastc_register_composite_type(signature.return_type_text(), mut composite_types)
-		for parameter_type in signature.parameter_types_text() {
+		fastc_register_composite_type(signature.return_type, mut composite_types)
+		for component in signature.return_types.ids {
+			fastc_register_composite_type(component, mut composite_types)
+		}
+		for parameter_type in signature.parameter_types.ids {
 			fastc_register_composite_type(parameter_type, mut composite_types)
 		}
 	}
@@ -2161,12 +2422,10 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	for name, _ in type_result.composite_types {
 		composite_types[name] = true
 	}
-	composite_typedefs := fastc_composite_typedefs(composite_types)
 	type_output := type_result.output
 	struct_fields := type_result.struct_fields.move()
 	mut struct_field_info := type_result.struct_field_info.move()
 	timer.mark('type_declarations')
-	declared_composite_types := composite_types.clone()
 	type_declarations := type_output.declarations
 	enum_field_types := type_output.enum_field_types.clone()
 	mut constant_types := flat.TypeTextBindings{}
@@ -2180,6 +2439,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// see the same files.
 	constant_candidates := fastc_constant_candidates(ordered_sources, constant_sources, constant_spans)
 	mut parallel_constant_results := []FastcConstantFileResult{}
+	mut seeded_constant_files := []FastcSeededConstantFile{}
 	if fastc_field_defaults_reference_constants(struct_field_info, constants) {
 		seed_ctx := FastcConstantGenContext{
 			prefs:                     unsafe { prefs }
@@ -2204,12 +2464,13 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 			public_globals:            public_globals
 		}
 		parallel_constant_results = fastc_parse_constant_files_parallel(&seed_ctx, constant_candidates, constant_types)
-		fastc_seed_constant_types(&seed_ctx, constant_candidates, parallel_constant_results, mut constant_types)
+		seeded_constant_files = fastc_seed_constant_types(&seed_ctx, constant_candidates,
+			parallel_constant_results, mut constant_types)
 	}
 	// The struct field defaults render on a worker while the constants are
 	// pre-parsed; a constant file that consulted them is re-parsed after.
 	mut pending_defaults := fastc_start_field_defaults(source_imports, prefs, declared_types, declared_type_c_names, fastc_prefixed_c_names, declared_kinds, enum_flags, enum_field_types, type_output.enum_field_names, type_output.alias_base_types, struct_fields, struct_field_info, functions, function_c_names, constants, public_constants, constant_types, globals, public_globals, global_types, type_output.sum_types)
-	mut constant_output := fastc_generate_constant_declarations(constant_candidates, prefs, declared_types, declared_type_c_names, fastc_prefixed_c_names, declared_kinds, enum_flags, enum_field_types, type_output.alias_base_types, struct_fields, struct_field_info, type_output.sum_types, type_output.sum_type_variants, mut pending_defaults, functions, function_c_names, constants, public_constants, globals, public_globals, parallel_constant_results, mut constant_types)!
+	mut constant_output := fastc_generate_constant_declarations(constant_candidates, prefs, declared_types, declared_type_c_names, fastc_prefixed_c_names, declared_kinds, enum_flags, enum_field_types, type_output.alias_base_types, struct_fields, struct_field_info, type_output.sum_types, type_output.sum_type_variants, mut pending_defaults, functions, function_c_names, constants, public_constants, globals, public_globals, parallel_constant_results, seeded_constant_files, mut constant_types)!
 	struct_field_info = constant_output.struct_field_info.move()
 	timer.mark('constant_declarations')
 	for name, _ in constant_output.composite_types {
@@ -2218,17 +2479,30 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// Leave native headers to the C compiler, including compiler self-builds.
 	header_free := false
 	global_output := fastc_generate_global_declarations(ordered_sources, global_sources, prefs, header_free, declared_types, declared_type_c_names, fastc_prefixed_c_names, declared_kinds, enum_flags, enum_field_types, type_output.alias_base_types, struct_fields, struct_field_info, functions, function_c_names, constants, constant_output.compile_time_values, public_constants, constant_types, globals, public_globals, mut global_types)!
+	for global_key, global_type in global_types.ids {
+		if global_key in functions { continue }
+		if signature := functions[flat.source_type_name(global_type)] {
+			if type_output.fn_alias_return_types.contains(flat.source_type_name(global_type)) {
+				functions[global_key] = FastcFunctionSignature{
+					...signature
+					is_global: true
+					is_public: global_key in public_globals
+				}
+			}
+		}
+	}
 	timer.mark('global_declarations')
 	for name, _ in global_output.composite_types {
 		composite_types[name] = true
 	}
-	for constant_type in constant_types.values() {
+	for constant_type in constant_types.ids.values() {
 		fastc_register_composite_type(constant_type, mut composite_types)
 	}
-	for global_type in global_types.values() {
+	for global_type in global_types.ids.values() {
 		fastc_register_composite_type(global_type, mut composite_types)
 	}
-	startup_initializers := fastc_generate_startup_initializers(ordered_sources, constant_output.module_initializers, global_output.module_initializers, module_init_calls, function_c_names)!
+	startup_initializers := fastc_gc_startup_initializer(prefs, functions, function_c_names) +
+		fastc_generate_startup_initializers(ordered_sources, constant_output.module_initializers, global_output.module_initializers, global_output.early_initializers, module_init_calls, function_c_names)!
 	timer.mark('startup_initializers')
 	mut used_function_names := fastc_wait_referenced_function_names(mut pending_references)
 	for key, signature in functions {
@@ -2258,6 +2532,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut output_body_offsets := []int{cap: sources.len + 16}
 	mut output_proto_offsets := []int{cap: sources.len + 16}
 	mut body_directive_lines := []FastcCDirectiveLine{}
+	mut directive_groups := []string{}
 	mut fixed_array_types := constant_output.fixed_array_types.clone()
 	for name, array_type_id in global_output.fixed_array_types.ids {
 		fixed_array_types.set_id(name, array_type_id)
@@ -2286,10 +2561,13 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		enum_flags:                enum_flags
 		enum_field_types:          enum_field_types
 		enum_field_names:          type_output.enum_field_names
+		enum_field_attrs:          type_output.enum_field_attrs
+		enum_attrs:                type_output.enum_attrs
 		alias_base_types:          type_output.alias_base_types
 		fn_alias_return_types:     type_output.fn_alias_return_types
 		sum_types:                 type_output.sum_types
 		sum_type_variants:         type_output.sum_type_variants
+		heap_structs:              type_output.heap_structs
 		struct_fields:             struct_fields
 		struct_field_info:         struct_field_info
 		struct_field_lookup:       struct_field_lookup
@@ -2297,6 +2575,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		generic_method_names:      fastc_generic_method_names(generic_method_sources)
 		module_aliases:            module_aliases
 		interface_fields:          interface_fields
+		interface_method_names:    fastc_interface_method_names(functions, declared_kinds)
 		constants:                 constants
 		constant_values:           constant_output.compile_time_values
 		public_constants:          public_constants
@@ -2309,6 +2588,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		functions:                 functions
 		function_c_names:          function_c_names
 		constant_types:            constant_types
+		global_option_types:       global_output.option_types
 		global_types:              global_types
 		fixed_array_types:         fixed_array_types
 		composite_types:           composite_types
@@ -2319,10 +2599,15 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut c_flags := []string{}
 	generation_sources := fastc_wait_generation_fragments(mut pending_fragments)
 	timer.mark('wait_fragments')
+	// Asset encoding is independent of per-file rendering. Finish it before
+	// assembling the head, retaining the same deterministic definition order.
+	mut pending_payloads := fastc_start_embedded_payloads(sources, prefs)
+	defer { fastc_wait_embedded_payloads(mut pending_payloads) or {} }
 	generation := fastc_generate_file_outputs(&ctx, generation_sources)
 	mut outputs := generation.outputs.clone()
 	fastc_deduplicate_fragment_prototypes(mut outputs, generation_sources)
 	timer.mark('file_outputs')
+
 	for output in outputs {
 		if output.failed {
 			return error(output.error_message)
@@ -2336,6 +2621,12 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		output_body_offsets << body_offset
 		body_pieces << fastc_piece(output.body)
 		body_len += output.body.len
+		if output.directive_lines.len > 0 {
+			partition := fastc_partition_c_directive_ranges(output.body.len, output.directive_lines)
+			mut directives := strings.new_builder(256)
+			fastc_write_c_source_ranges(mut directives, output.body, partition.directive_ranges)
+			directive_groups << directives.str()
+		}
 		for line in output.directive_lines {
 			kind := line.kind
 			body_directive_lines << FastcCDirectiveLine{
@@ -2364,6 +2655,17 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		}
 		c_flags << output.c_flags
 	}
+	for thread_type, _ in type_output.thread_types {
+		if thread_type !in spawn_typedefs {
+			spawn_typedefs[thread_type] = fastc_thread_typedef(thread_type)
+		}
+	}
+	for name, text in global_output.function_typedefs {
+		spawn_typedefs[name] = text
+	}
+	for name, text in global_output.function_definitions {
+		spawn_helpers[name] = text
+	}
 	for name, array_type_id in generation.fixed_array_types.ids {
 		fixed_array_types.set_id(name, array_type_id)
 	}
@@ -2374,10 +2676,19 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut mono_names := mono_definitions.keys()
 	mono_names.sort()
 	timer.mark('stitch')
+	mono_body_start := body_len
+	// Generic instances become several units, so one TinyCC job does not compile them all.
+	mut mono_unit_offsets := []int{}
+	mut mono_unit_size := 0
 	for mono_name in mono_names {
 		mono_definition := mono_definitions[mono_name]
+		if mono_unit_offsets.len == 0 || mono_unit_size >= fastc_mono_unit_bytes {
+			mono_unit_offsets << body_len
+			mono_unit_size = 0
+		}
 		body_pieces << fastc_piece(mono_definition)
 		body_len += mono_definition.len
+		mono_unit_size += mono_definition.len
 	}
 	if prefs.is_test {
 		// The test main synthesized below is this program's entry.
@@ -2400,14 +2711,6 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		// (1..N) and the primitive ids (0x40000000+). Only unique/consistent values
 		// matter: construction and `match` both reference `__v_typeid_<composite>`.
 		late_composite_declarations.writeln('#define __v_typeid_${composite_name} ${u32(0x50000000) + u32(index)}')
-		if composite_name !in declared_composite_types {
-			declaration := 'typedef ${if composite_name.starts_with('Array_') {
-				'array'
-			} else {
-				'map'
-			}} ${composite_name};'
-			late_composite_declarations.writeln(declaration)
-		}
 	}
 	if late_composite_declarations.len > 0 {
 		late_composite_declarations.writeln('')
@@ -2418,8 +2721,17 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// the expression renderer, so register their raw markers before emitting typedefs.
 	// Function signatures are present in the prototypes; fixed arrays reached while
 	// rendering function bodies are registered directly on the per-file parser.
+	for _, fields in struct_field_info {
+		for field in fields {
+			// Defaults can use an initializer alias without spelling its scanner marker in C.
+			fastc_register_fixed_array_type(fastc_underlying_alias_type(field.typ, type_output.alias_base_types), mut fixed_array_types)
+		}
+	}
 	fastc_collect_referenced_fixed_array_types(type_output.declarations_head, mut fixed_array_types)
 	fastc_collect_referenced_fixed_array_types(type_declarations, mut fixed_array_types)
+	fastc_collect_referenced_fixed_array_types(constant_output.declarations, mut fixed_array_types)
+	fastc_collect_referenced_fixed_array_types(global_output.declarations, mut fixed_array_types)
+	fastc_collect_referenced_fixed_array_types(startup_initializers, mut fixed_array_types)
 	for prototype_piece in prototype_pieces {
 		fastc_collect_referenced_fixed_array_types(prototype_piece, mut fixed_array_types)
 	}
@@ -2435,10 +2747,11 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	mut callback_fixed_array_types := flat.TypeTextBindings{}
 	for name, typ_id in fixed_array_types.ids {
 		element_type := fastc_fixed_array_element_type(typ_id) or { continue }
-		if flat.source_type_name(element_type).contains('__vf_fn_type_') {
+		if flat.source_type_syntax(element_type).c_fn_type_fragment() {
 			callback_fixed_array_types.set_id(name, typ_id)
-		} else if fastc_primitive_c_type(flat.source_type_name(element_type)) != none
-			&& flat.source_type_name(element_type) !in ['string', 'array', 'map', 'Option', '__v_result'] {
+		} else if fastc_primitive_c_type_id(element_type) != none
+			&& element_type !in [flat.source_type_string, fastc_type_array, fastc_type_map,
+				fastc_type_option, fastc_type_result] {
 			scalar_fixed_array_types.set_id(name, typ_id)
 		} else {
 			aggregate_fixed_array_types.set_id(name, typ_id)
@@ -2449,21 +2762,58 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	scalar_fixed_array_declarations := fastc_generate_fixed_array_declarations(scalar_fixed_array_types)
 	fixed_array_declarations := fastc_generate_fixed_array_declarations(aggregate_fixed_array_types)
 	callback_fixed_array_declarations := fastc_generate_fixed_array_declarations(callback_fixed_array_types)
+	// V_FASTC_GC_HEAP makes the runtime box values in the collector's heap.
+	gc_heap := if fastc_program_uses_gc(prefs) { '#define V_FASTC_GC_HEAP 1\n' } else { '' }
 	preamble := if prefs.target_libc_headers {
 		fastc_target_libc_preamble() + c_target_option_runtime
 	} else if header_free {
-		c_selfhost_preamble.replace(c_selfhost_preamble_includes, fastc_c_abi_prelude(prefs.target.os, prefs.target.arch, ''))
+		gc_heap + c_selfhost_preamble.replace('#include <stdbool.h>', '#ifndef __cplusplus\ntypedef _Bool bool;\n#define true ((bool)1)\n#define false ((bool)0)\n#endif').replace(c_selfhost_preamble_includes, fastc_c_abi_prelude(prefs.target.os, prefs.target.arch, ''))
 	} else if prefs.building_v {
-		c_selfhost_preamble
+		gc_heap + c_selfhost_preamble
 	} else {
 		c_preamble + c_collection_runtime
 	}
 	hoisted_body := fastc_partition_c_directive_ranges(body_len, body_directive_lines)
 	timer.mark('partition_directives')
 	mut kept_body_ranges := hoisted_body.body_ranges.clone()
-	mut kept_conditional_ranges := hoisted_body.conditional_ranges.clone()
+	mut kept_conditional_ranges := []int{}
+	mut shared_conditional_includes := []string{}
+	mut conditional_ranges := []int{}
+	for i := 0; i + 1 < hoisted_body.conditional_ranges.len; i += 2 {
+		start := hoisted_body.conditional_ranges[i]
+		end := hoisted_body.conditional_ranges[i + 1]
+		if conditional_ranges.len > 0 && conditional_ranges.last() == start {
+			conditional_ranges[conditional_ranges.len - 1] = end
+		} else {
+			conditional_ranges << [start, end]
+		}
+	}
+	for i := 0; i + 1 < conditional_ranges.len; i += 2 {
+		start := conditional_ranges[i]
+		end := conditional_ranges[i + 1]
+		mut inside_function := false
+		for oi, output in outputs {
+			for fi := 0; fi + 1 < output.function_spans.len; fi += 2 {
+				if start < output_body_offsets[oi] + output.function_spans[fi + 1]
+					&& end > output_body_offsets[oi] + output.function_spans[fi] {
+					inside_function = true
+					break
+				}
+			}
+			if inside_function { break }
+		}
+		mut fragments := []string{}
+		fastc_collect_c_piece_ranges(mut fragments, body_pieces, [start, end])
+		if !inside_function && fastc_conditional_directives_only(fragments) {
+			shared_conditional_includes << fragments
+		} else {
+			kept_conditional_ranges << [start, end]
+		}
+	}
 	mut kept_proto_ranges := [0, proto_len]
 	mut solo_prototype_ids := []int{}
+	mut shared_prototype_ids := []int{}
+	fastc_collect_c_name_ids(constant_output.macros, 0, constant_output.macros.len, function_ids, mut shared_prototype_ids)
 	mut enum_helpers_len := 0
 	for helper_text in type_output.enum_helper_texts {
 		enum_helpers_len += helper_text.len
@@ -2635,13 +2985,27 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		}
 		unit_ref_starts << unit_ref_ids.len
 	}
+	composite_typedefs := fastc_composite_typedefs(composite_types)
 	mut pieces := []string{cap: 64 + body_pieces.len * 3}
 	mut extern_indexes := []int{}
 	mut extern_texts := []string{}
 	mut define_texts := []string{}
 	fastc_append_split_head_piece(mut pieces, mut extern_indexes, mut extern_texts, mut define_texts, preamble)
+	if prefs.building_v && !prefs.selfhost {
+		payloads := fastc_wait_embedded_payloads(mut pending_payloads)!
+		mut names := payloads.keys()
+		names.sort()
+		for name in names {
+			definition := payloads[name]
+			extern_indexes << pieces.len
+			extern_texts << 'extern const u8 ${name}[];\n'
+			define_texts << definition
+			pieces << definition
+		}
+	}
 	fastc_append_split_head_piece(mut pieces, mut extern_indexes, mut extern_texts, mut define_texts, c_integer_comparison_helpers)
-	fastc_collect_c_piece_ranges(mut pieces, body_pieces, hoisted_body.directive_ranges)
+	header_directives, native_source_includes := fastc_split_native_directives(directive_groups)
+	pieces << header_directives
 	timer.mark('assemble.directives')
 	if hoisted_body.final_kind == 1 {
 		pieces << '\n'
@@ -2669,11 +3033,17 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		}
 		pieces << '\n'
 	}
+	units.native_decl_start = pieces.len
 	pieces << fastc_piece(constant_output.macros)
 	pieces << fastc_piece(type_output.declarations_head)
 	pieces << fastc_piece(composite_typedefs)
 	pieces << scalar_fixed_array_declarations
-	pieces << fastc_piece(type_declarations)
+	callable_typedefs := fastc_callable_typedefs(composite_types)
+	pieces << if callable_typedefs == '' {
+		fastc_piece(type_declarations)
+	} else {
+		fastc_hoist_c_type_aliases(callable_typedefs + type_declarations)
+	}
 	pieces << late_composite_declarations.str()
 	pieces << fastc_piece(fixed_array_declarations)
 	// Function signatures can refer to aliases, composite types, and fixed arrays.
@@ -2683,15 +3053,36 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		pieces << spawn_typedefs[function_type_name]
 	}
 	pieces << fastc_piece(callback_fixed_array_declarations)
-	native_context := if prefs.target_libc_headers || c_flags.any(it.ends_with('.c') || it.ends_with('.o')) {
-		fastc_native_source_context(sources, prefs)
-	} else {
-		FastcNativeSourceContext{}
+	units.native_decl_end = pieces.len
+	for include in native_source_includes {
+		pieces << include
 	}
-	pieces << fastc_c_extern_prototypes_for_source_inputs(functions, c_flags, native_context)
+
+	if !prefs.fastc_native_bridge && (prefs.target_libc_headers || c_flags.any(it.ends_with('.c') || it.ends_with('.o'))
+		|| (prefs.normalized_target_os() == 'macos' && prefs.ccompiler == 'tinyc'
+			&& c_flags.any(it == '-framework' || it.starts_with('-fobjc-')))) {
+		native_context = fastc_native_source_context(sources, prefs)
+	}
+	if prefs.normalized_target_os() == 'macos' && prefs.ccompiler == 'tinyc' {
+		if !prefs.fastc_native_bridge {
+			native_declarations = fastc_native_bridge_declarations(functions, native_context, prefs.vroot)
+		}
+		native_symbols = native_context.references.keys()
+	}
+	units.native_headers = fastc_native_function_only_headers(sources, functions, declared_types, native_context)
+	pieces << fastc_c_extern_prototypes_for_source_inputs(functions, c_flags, native_context,
+		prefs.vroot) + fastc_gc_thread_redirects(prefs)
 	if prefs.target_libc_headers {
 		pieces << fastc_target_c_extern_prototypes_for_context(functions, used_function_names, prefs, native_context)
 	}
+	units.native_owner_end = pieces.len
+	mut export_prototypes := strings.new_builder(256)
+	for output in outputs {
+		for prototype in output.export_prototypes {
+			export_prototypes.writeln(prototype)
+		}
+	}
+	units.native_exports = fastc_take_string(mut export_prototypes)
 	extern_indexes << pieces.len
 	extern_texts << fastc_extern_declarations(constant_output.declarations, true)
 	define_texts << fastc_extern_declarations(constant_output.declarations, false)
@@ -2746,17 +3137,29 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// The interface dispatch functions are definitions, so they belong to
 	// one unit; every unit sees their prototypes.
 	pieces << fastc_definition_prototypes(interface_dispatches)
+	pieces << shared_conditional_includes
 	head_end := pieces.len
+	mut solo_starts := []int{cap: 64}
+	solo_starts << pieces.len
 	pieces << fastc_piece(runtime_definitions)
+	// Every kept helper range holds complete functions.
+	helpers_start := pieces.len
 	fastc_collect_c_piece_ranges(mut pieces, type_output.enum_helper_texts, kept_helper_ranges)
+	for k in helpers_start .. pieces.len {
+		solo_starts << k
+	}
 	if spawn_helpers.len > 0 {
 		for spawn_helper_name in spawn_helper_names {
+			solo_starts << pieces.len
 			pieces << spawn_helpers[spawn_helper_name]
 			pieces << '\n'
 			pieces << '\n'
 		}
 	}
+	solo_starts << pieces.len
 	pieces << fastc_piece(interface_dispatches)
+	// The initializer, the cleanup hook and the entry are one function each.
+	solo_starts << pieces.len
 	if startup_initializers.len > 0 {
 		pieces << 'void v_fastc_init_globals(void) {'
 		pieces << '\n'
@@ -2765,6 +3168,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		pieces << '\n'
 		pieces << '\n'
 	}
+	solo_starts << pieces.len
 	if module_cleanup_calls.len > 0 {
 		pieces << 'void v_fastc_cleanup_modules(void) {'
 		pieces << '\n'
@@ -2792,14 +3196,34 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	// unit; the generic instances (after the last file) join the last unit.
 	// Conditional blocks would be body text shared by every unit, so a
 	// program with any keeps a single unit.
-	mut unit_starts := []int{cap: outputs.len + 2}
+	mut unit_starts := []int{cap: outputs.len + mono_unit_offsets.len + 2}
 	if kept_conditional_ranges.len == 0 && outputs.len > 0 {
 		for i, _ in outputs {
 			window_start := output_body_offsets[i]
-			window_end := if i + 1 < outputs.len { output_body_offsets[i + 1] } else { body_len }
+			window_end := if i + 1 < outputs.len {
+				output_body_offsets[i + 1]
+			} else {
+				mono_body_start
+			}
 			unit_starts << pieces.len
 			fastc_collect_c_piece_ranges(mut pieces, body_pieces, fastc_window_ranges(kept_body_ranges, window_start, window_end))
 		}
+		for m, window_start in mono_unit_offsets {
+			window_end := if m + 1 < mono_unit_offsets.len {
+				mono_unit_offsets[m + 1]
+			} else {
+				body_len
+			}
+			if m > 0 {
+				unit_starts << pieces.len
+				if unit_ref_starts.len > 0 {
+					// Generic instances read their declarations through tail_prototype_ids.
+					unit_ref_starts << unit_ref_ids.len
+				}
+			}
+			fastc_collect_c_piece_ranges(mut pieces, body_pieces, fastc_window_ranges(kept_body_ranges, window_start, window_end))
+		}
+		units.tail_unit = outputs.len - 1
 	} else {
 		fastc_collect_c_piece_ranges(mut pieces, body_pieces, kept_body_ranges)
 	}
@@ -2813,6 +3237,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 	units.extern_indexes = extern_indexes
 	units.extern_texts = extern_texts
 	units.define_texts = define_texts
+	units.solo_starts = solo_starts
 	if prune_unreachable {
 		units.prototype_start = prototype_start
 		units.prototype_end = prototype_end
@@ -2820,6 +3245,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		units.unit_ref_starts = unit_ref_starts
 		units.unit_ref_ids = unit_ref_ids
 		units.solo_prototype_ids = solo_prototype_ids
+		units.shared_prototype_ids = shared_prototype_ids
 		units.tail_prototype_ids = tail_prototype_ids
 	}
 	timer.mark('assemble')
@@ -2863,7 +3289,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 					break
 				}
 			}
-			if module_name in global_output.module_initializers
+			if module_name in global_output.module_initializers || module_name in global_output.early_initializers
 				|| module_name in constant_output.module_initializers {
 				live_modules[module_id] = true
 			}
@@ -2925,6 +3351,7 @@ fn generate_source_pieces(input_sources []FastcSourceFile, module_aliases map[st
 		}
 		c_flags = c_flags.filter(!fastc_flag_is_native_input(it) || it in required_native_inputs)
 	}
+	c_flags = fastc_deduplicate_native_files(c_flags)
 	return pieces, spawn_typedefs.len > 0 || global_output.uses_pthread_tls, c_flags
 }
 
@@ -2979,6 +3406,72 @@ fn fastc_definition_prototypes(text string) string {
 	return out.str()
 }
 
+// fastc_program_uses_gc reports whether a full-runtime build allocates from the Boehm
+// collector. The bootstrap runtime has no collector, and `-prealloc` allocates from
+// arenas the collector does not scan.
+fn fastc_program_uses_gc(prefs &pref.Preferences) bool {
+	return prefs.building_v && !prefs.target_libc_headers && 'gcboehm' in prefs.user_defines
+		&& 'prealloc' !in prefs.user_defines
+}
+
+// fastc_gc_startup_initializer starts the collector before the first allocation, as the
+// C backend's main does. It is the first statement of `v_fastc_init_globals`.
+fn fastc_gc_startup_initializer(prefs &pref.Preferences, functions map[string]FastcFunctionSignature, function_c_names map[string]string) string {
+	if !fastc_program_uses_gc(prefs) {
+		return ''
+	}
+	key := fastc_function_key('builtin', 'gc_runtime_init')
+	signature := functions[key] or { return '' }
+	if signature.is_disabled {
+		return ''
+	}
+	c_name := function_c_names[key] or { fastc_signature_c_name(key, signature) }
+	return '\t${c_name}();\n'
+}
+
+// fastc_gc_thread_redirects routes thread calls through V's collector helpers
+// (builtin/gc_boehm_helpers.c), as the C backend does: the collector must stop and scan
+// every thread that can hold a collected pointer. A header that already redirects a
+// call keeps its own redirect.
+fn fastc_gc_thread_redirects(prefs &pref.Preferences) string {
+	if !fastc_program_uses_gc(prefs) || prefs.normalized_target_os() == 'windows' {
+		return ''
+	}
+	return '#if !defined(_WIN32)
+int v_gc_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int v_gc_pthread_join(pthread_t, void **);
+int v_gc_pthread_detach(pthread_t);
+int v_gc_pthread_sigmask(int, const sigset_t *, sigset_t *);
+void v_gc_pthread_exit(void *);
+void *v_gc_dlopen(const char *, int);
+#ifndef pthread_create
+#define pthread_create v_gc_pthread_create
+#endif
+#ifndef pthread_join
+#define pthread_join v_gc_pthread_join
+#endif
+#ifndef pthread_detach
+#define pthread_detach v_gc_pthread_detach
+#endif
+#ifndef pthread_sigmask
+#define pthread_sigmask v_gc_pthread_sigmask
+#endif
+#ifndef pthread_exit
+#define pthread_exit v_gc_pthread_exit
+#endif
+#ifndef dlopen
+#define dlopen v_gc_dlopen
+#endif
+#if !defined(__ANDROID__)
+int v_gc_pthread_cancel(pthread_t);
+#ifndef pthread_cancel
+#define pthread_cancel v_gc_pthread_cancel
+#endif
+#endif
+#endif
+'
+}
+
 // fastc_c_extern_prototypes emits declarations explicitly requested with `@[c_extern]`.
 // Such symbols come from linked system libraries rather than an included header, so C99 must
 // see their V-declared ABI before a call (matching the main C backend's behavior).
@@ -3008,11 +3501,137 @@ fn fastc_c_declaration_has_native_input(path string, inputs []string) bool {
 	return false
 }
 
-fn fastc_c_extern_prototypes_for_inputs(functions map[string]FastcFunctionSignature, inputs []string) string {
-	return fastc_c_extern_prototypes_for_source_inputs(functions, inputs, FastcNativeSourceContext{})
+// fastc_vlib_native_helper_has_input mirrors cgen: vlib's shipped native objects
+// export private facades (`v3_`, `v_runtime_`, ...) whose declaring file may include
+// an unrelated header and need not share the object's stem
+// (builtin_d_gcboehm.c.v links gc_boehm_helpers.o). The declaring vlib file must
+// itself link a native source or object.
+fn fastc_vlib_native_helper_has_input(name string, paths []string, inputs []string, context FastcNativeSourceContext, vroot string) bool {
+	if !(name.starts_with('v3_') || name.starts_with('v_runtime_') || name.starts_with('v_time_')
+		|| name.starts_with('v_builtin_') || name.starts_with('v_set_')
+		|| name.starts_with('v__gc_')) {
+		return false
+	}
+	root := vroot.replace('\\', '/').trim_right('/')
+	if root.len == 0 {
+		return false
+	}
+	vlib := '${root}/vlib/'
+	if !(paths.any(context.files_linking_native_sources[it]
+		&& it.replace('\\', '/').starts_with(vlib))
+		&& inputs.any((it.ends_with('.c') || it.ends_with('.o'))
+			&& it.replace('\\', '/').starts_with(vlib))) {
+		return false
+	}
+	return name !in ['v_set_unhandled_exception_filter', 'v_builtin_windows_stream',
+		'v_builtin_windows_debugbreak']
 }
 
-fn fastc_c_extern_prototypes_for_source_inputs(functions map[string]FastcFunctionSignature, inputs []string, context FastcNativeSourceContext) string {
+fn fastc_c_extern_prototypes_for_inputs(functions map[string]FastcFunctionSignature, inputs []string) string {
+	return fastc_c_extern_prototypes_for_source_inputs(functions, inputs, FastcNativeSourceContext{},
+		'')
+}
+
+// Conditional directives without generated bodies can be shared by the C units.
+fn fastc_conditional_directives_only(pieces []string) bool {
+	mut has_macro := false
+	mut has_include := false
+	for piece in pieces {
+		for line in piece.split_into_lines() {
+			clean := line.trim_space()
+			if clean == '' { continue }
+			if !clean.starts_with('#') { return false }
+			word := clean[1..].trim_left(' \t').all_before(' ').all_before('\t')
+			// Macro definitions are shared like the unconditional ones hoisted to the head.
+			if word !in ['if', 'ifdef', 'ifndef', 'else', 'elif', 'endif', 'include', 'import',
+				'error', 'warning', 'define', 'undef'] {
+				return false
+			}
+			has_macro = has_macro || word in ['define', 'undef']
+			has_include = has_include || word in ['include', 'import']
+		}
+	}
+	// A macro beside an include can select the header's definitions, as with
+	// `#define X_IMPLEMENTATION`; a copy in every unit would define them in each.
+	return pieces.len > 0 && !(has_macro && has_include)
+}
+
+// Only V tokens establish ownership. Native constants or undeclared native
+// types keep their module's headers in the consumer for the C compiler.
+fn fastc_native_function_only_headers(sources []FastcSourceFile, functions map[string]FastcFunctionSignature, declared_types map[u32]bool, context FastcNativeSourceContext) []string {
+	mut needs_headers := map[string]bool{}
+	for source in sources {
+		for name in context.references_by_file[source.path] {
+			if 'C.' + name !in functions
+				&& !fastc_source_type_key_exists(declared_types, '#Cstruct#' + name)
+				&& !fastc_source_type_key_exists(declared_types, '#Ctypedef#' + name) {
+				needs_headers[source.header.module_name] = true
+			}
+		}
+	}
+	mut headers := []string{}
+	for source in sources {
+		if needs_headers[source.header.module_name] { continue }
+		references := context.references_by_file[source.path]
+		if references.len == 0 || references.any('C.' + it !in functions) { continue }
+		for header in context.local_headers[source.path] {
+			if header !in headers { headers << header }
+		}
+	}
+	return headers
+}
+
+fn fastc_native_bridge_declarations(functions map[string]FastcFunctionSignature, context FastcNativeSourceContext, vroot string) map[string]string {
+	mut declarations := map[string]string{}
+	vlib_root := os.real_path(os.join_path(vroot, 'vlib')) + os.path_separator
+	// One file declares many C functions; resolve each declaring path once.
+	mut in_vlib := map[string]bool{}
+	for key, signature in functions {
+		if !key.starts_with('C.') || signature.is_disabled { continue }
+		name := key[2..]
+		if !context.references[name] || name.starts_with('__builtin_') || name.starts_with('__atomic_') || name.starts_with('__sync_') || name in [
+			'va_arg',
+			'va_start',
+			'va_end',
+			'va_copy',
+		] {
+			continue
+		}
+		paths := context.declaration_paths[name]
+		for path in paths {
+			path_in_vlib := in_vlib[path] or {
+				resolved_in_vlib := os.real_path(path).starts_with(vlib_root)
+				in_vlib[path] = resolved_in_vlib
+				resolved_in_vlib
+			}
+			if !path_in_vlib || path.contains('/vlib/macos/')
+				|| (context.local_headers[path] or { []string{} }).any(it.ends_with('.m') || it.ends_with('.mm')) {
+				declarations[name] = fastc_native_function_declaration(name, signature)
+				break
+			}
+		}
+	}
+	return declarations
+}
+
+fn fastc_native_function_declaration(name string, signature FastcFunctionSignature) string {
+	mut parameters := []string{cap: signature.parameter_types.ids.len + 1}
+	for i, typ in signature.parameter_types_text() {
+		parameters << if i < signature.parameter_constness.len && signature.parameter_constness[i] {
+			'const ${typ}'
+		} else {
+			typ
+		}
+	}
+	if signature.is_variadic {
+		parameters << '...'
+	} else if parameters.len == 0 {
+		parameters << 'void'
+	}
+	return '${signature.return_type_text()} ${name}(${parameters.join(', ')});'
+}
+
+fn fastc_c_extern_prototypes_for_source_inputs(functions map[string]FastcFunctionSignature, inputs []string, context FastcNativeSourceContext, vroot string) string {
 	mut keys := functions.keys().filter(it.starts_with('C.'))
 	keys.sort()
 	mut out := strings.new_builder(128)
@@ -3022,24 +3641,20 @@ fn fastc_c_extern_prototypes_for_source_inputs(functions map[string]FastcFunctio
 			continue
 		}
 		name := key.all_after_first('C.')
-		paths := context.declaration_paths[name] or { [signature.path] }
-		if !signature.is_c_extern && !paths.any(!context.files_with_headers[it]
-			&& fastc_c_declaration_has_native_input(it, inputs)) {
+		if signature.c_symbol != '' {
+			// `@[c: 'v_gc_malloc'] fn C.GC_MALLOC` calls a symbol of V's own native
+			// objects, which no header declares. A header macro of the same name wins.
+			out.writeln('#ifndef ${name}')
+			out.writeln('extern ' + fastc_native_function_declaration(signature.c_symbol, signature))
+			out.writeln('#define ${name} ${signature.c_symbol}')
+			out.writeln('#endif')
 			continue
 		}
-		mut parameters := []string{cap: signature.parameter_types.ids.len + 1}
-		for i, parameter_type in signature.parameter_types_text() {
-			parameters << if i < signature.parameter_constness.len
-				&& signature.parameter_constness[i] {
-				'const ${parameter_type}'
-			} else {
-				parameter_type
-			}
-		}
-		if signature.is_variadic {
-			parameters << '...'
-		} else if parameters.len == 0 {
-			parameters << 'void'
+		paths := context.declaration_paths[name] or { [signature.path] }
+		if !signature.is_c_extern && !paths.any(!context.files_with_headers[it]
+			&& fastc_c_declaration_has_native_input(it, inputs))
+			&& !fastc_vlib_native_helper_has_input(name, paths, inputs, context, vroot) {
+			continue
 		}
 		// The selected pthread helper header owns these native callback signatures.
 		// Keep explicit declarations available when that header is absent.
@@ -3048,7 +3663,7 @@ fn fastc_c_extern_prototypes_for_source_inputs(functions map[string]FastcFunctio
 		} else {
 			out.writeln('#ifndef ${name}')
 		}
-		out.writeln('extern ${signature.return_type_text()} ${name}(${parameters.join(', ')});')
+		out.writeln('extern ' + fastc_native_function_declaration(name, signature))
 		out.writeln('#endif')
 	}
 	return out.str()
@@ -3058,12 +3673,20 @@ fn fastc_c_extern_prototypes_for_source_inputs(functions map[string]FastcFunctio
 // `ranges` inside [window_start, window_end).
 fn fastc_window_ranges(ranges []int, window_start int, window_end int) []int {
 	mut out := []int{}
-	for i := 0; i + 1 < ranges.len; i += 2 {
+	// Find the first range whose end is beyond the window's start.
+	mut low := 0
+	mut high := ranges.len / 2
+	for low < high {
+		mid := low + (high - low) / 2
+		if ranges[mid * 2 + 1] <= window_start {
+			low = mid + 1
+		} else {
+			high = mid
+		}
+	}
+	for i := low * 2; i + 1 < ranges.len; i += 2 {
 		start := ranges[i]
 		end := ranges[i + 1]
-		if end <= window_start {
-			continue
-		}
 		if start >= window_end {
 			break
 		}
@@ -3074,15 +3697,93 @@ fn fastc_window_ranges(ranges []int, window_start int, window_end int) []int {
 }
 
 fn fastc_range_is_kept(ranges []int, start int, end int) bool {
-	for i := 0; i + 1 < ranges.len; i += 2 {
-		if ranges[i] <= start && end <= ranges[i + 1] {
-			return true
-		}
-		if ranges[i] > start {
-			break
+	// The ranges are ordered and disjoint. Only the last range beginning at
+	// or before start can contain the complete queried span.
+	mut low := 0
+	mut high := ranges.len / 2
+	for low < high {
+		mid := low + (high - low) / 2
+		if ranges[mid * 2] <= start {
+			low = mid + 1
+		} else {
+			high = mid
 		}
 	}
-	return false
+	return low > 0 && end <= ranges[low * 2 - 1]
+}
+
+fn fastc_native_implementation_include(line string) bool {
+	clean := line.trim_space()
+	if !clean.starts_with('#include "') {
+		return false
+	}
+	path := clean.all_after('"').all_before('"')
+	return path.ends_with('.m') || path.ends_with('.mm')
+}
+
+// fastc_split_native_directives keeps headers before V declarations and replays explicit
+// macro context in source order before compiling the deferred native implementations.
+fn fastc_split_native_directives(groups []string) ([]string, []string) {
+	mut lines := []string{}
+	mut has_native := false
+	for group in groups {
+		for line in group.split_into_lines() {
+			lines << line
+			has_native = has_native || fastc_native_implementation_include(line)
+		}
+	}
+	mut headers := []string{cap: lines.len}
+	mut native := []string{}
+	if !has_native {
+		for line in lines {
+			headers << line + '\n'
+		}
+		return headers, native
+	}
+	mut macros := map[string]int{}
+	for index, line in lines {
+		trimmed := line.trim_space()
+		if !trimmed.starts_with('#') {
+			continue
+		}
+		clean := trimmed[1..].trim_left(' \t')
+		if clean.starts_with('define ') || clean.starts_with('define\t')
+			|| clean.starts_with('undef ') || clean.starts_with('undef\t') {
+			keyword_len := if clean.starts_with('define') { 6 } else { 5 }
+			declaration := clean[keyword_len..].trim_left(' \t')
+			mut end := 0
+			for end < declaration.len && (declaration[end].is_alnum() || declaration[end] == `_`) {
+				end++
+			}
+			if end > 0 && declaration[..end] !in macros {
+				macros[declaration[..end]] = index
+			}
+		}
+	}
+	mut macro_names := macros.keys()
+	macro_names.sort()
+	for name in macro_names {
+		native << '#pragma pop_macro("${name}")\n'
+	}
+	mut macro_starts := map[int][]string{}
+	for name, index in macros {
+		macro_starts[index] << name
+	}
+	for index, line in lines {
+		for name in macro_starts[index] {
+			// Preserve header-provided defaults before their first explicit mutation.
+			headers << '#pragma push_macro("${name}")\n'
+		}
+		is_native := fastc_native_implementation_include(line)
+		if !is_native {
+			headers << line + '\n'
+		}
+		clean := line.trim_space()
+		if is_native || (!clean.starts_with('#include') && !clean.starts_with('#import')) {
+			native << line + '\n'
+		}
+	}
+	return headers, native
 }
 
 fn fastc_append_split_head_piece(mut pieces []string, mut extern_indexes []int, mut extern_texts []string, mut define_texts []string, text string) {
@@ -3156,6 +3857,54 @@ fn fastc_extern_declarations(text string, as_extern bool) string {
 	return out.str()
 }
 
+// fastc_c_conditional_directive reports whether the line is `#if`, `#ifdef`,
+// `#ifndef`, `#elif`, `#else` or `#endif`.
+fn fastc_c_conditional_directive(line string) bool {
+	if line.len < 3 || line[0] != `#` {
+		return false
+	}
+	directive := line[1..].trim_left(' \t')
+	return directive.starts_with('if') || directive.starts_with('el')
+		|| directive.starts_with('endif')
+}
+
+// fastc_external_definitions returns only the definitions that
+// fastc_extern_declarations makes external. A translation unit that already
+// holds the `extern` declarations of `text` defines them with this. The
+// conditional directives around them stay, so the same alternative is defined.
+fn fastc_external_definitions(text string) string {
+	if !fastc_contains(text, 'static ') {
+		return ''
+	}
+	mut out := strings.new_builder(text.len)
+	lines := text.split_into_lines()
+	mut i := 0
+	for i < lines.len {
+		line := lines[i]
+		if fastc_c_conditional_directive(line) {
+			out.writeln(line)
+			i++
+			continue
+		}
+		if line.starts_with('static ') && line.contains(') {') {
+			out.writeln(fastc_external_function_header(line, false))
+			mut depth := line.count('{') - line.count('}')
+			i++
+			for i < lines.len && depth > 0 {
+				out.writeln(lines[i])
+				depth += lines[i].count('{') - lines[i].count('}')
+				i++
+			}
+			continue
+		}
+		if line.starts_with('static ') && !fastc_contains(line, '(') && line.ends_with(';') {
+			out.writeln(line['static '.len..])
+		}
+		i++
+	}
+	return out.str()
+}
+
 // fastc_parallel_worker_limit is the number of worker threads or compiler
 // processes a parallel phase may run at once: the CPU count, overridden by
 // VJOBS, and 1 when parallelism is disabled.
@@ -3191,16 +3940,26 @@ pub fn fastc_tcc_job_count(prefs &pref.Preferences) int {
 // for the C text prepended to each translation unit. The first unit also owns
 // the runtime/startup/main definitions, so balancing only the bodies makes it
 // the slowest TinyCC job. Dynamic programming finds the partition whose
-// largest emitted source is smallest; there are at most 16 groups and a few
-// hundred source files, so this costs much less than writing one unit.
+// largest emitted source is smallest. Monotone costs permit binary search
+// for each split; other inputs retain the original linear search.
 fn fastc_unit_group_starts(unit_sizes []int, groups int, first_overhead int, shared_overhead int) []int {
 	unit_count := unit_sizes.len
 	if groups < 1 || unit_count < groups {
 		return []int{}
 	}
+	// Deleting a final item preserves exact-group monotonicity only when
+	// moving an item right cannot increase its overhead. Other inputs keep
+	// the original linear search, including its max_int sentinel behavior.
+	mut use_binary_search := first_overhead >= shared_overhead && shared_overhead >= 0
 	mut prefix := []int{len: unit_count + 1}
 	for i, size in unit_sizes {
+		if use_binary_search && (size < 0 || size > max_int - prefix[i]) {
+			use_binary_search = false
+		}
 		prefix[i + 1] = prefix[i] + size
+	}
+	if use_binary_search && prefix[unit_count] >= max_int - first_overhead {
+		use_binary_search = false
 	}
 	mut previous := []int{len: unit_count + 1, init: max_int}
 	previous[0] = 0
@@ -3210,17 +3969,63 @@ fn fastc_unit_group_starts(unit_sizes []int, groups int, first_overhead int, sha
 		splits[count] = []int{len: unit_count + 1, init: -1}
 		overhead := if count == 1 { first_overhead } else { shared_overhead }
 		for end in count .. unit_count + 1 {
-			for start in count - 1 .. end {
-				if previous[start] == max_int {
-					continue
+			if !use_binary_search {
+				for start in count - 1 .. end {
+					if previous[start] == max_int {
+						continue
+					}
+					group_size := overhead + prefix[end] - prefix[start]
+					largest := if previous[start] > group_size {
+						previous[start]
+					} else {
+						group_size
+					}
+					if largest < current[end] {
+						current[end] = largest
+						splits[count][end] = start
+					}
 				}
-				group_size := overhead + prefix[end] - prefix[start]
-				largest := if previous[start] > group_size { previous[start] } else { group_size }
-				if largest < current[end] {
-					current[end] = largest
-					splits[count][end] = start
+				continue
+			}
+			// Prefix sizes and the previous row are nondecreasing. The minimum
+			// lies where the previous cost crosses the decreasing final group.
+			mut low := count - 1
+			mut high := end
+			for low < high {
+				middle := low + (high - low) / 2
+				if previous[middle] < overhead + prefix[end] - prefix[middle] {
+					low = middle + 1
+				} else {
+					high = middle
 				}
 			}
+			mut best := max_int
+			if low < end {
+				group_size := overhead + prefix[end] - prefix[low]
+				best = if previous[low] > group_size { previous[low] } else { group_size }
+			}
+			if low > count - 1 {
+				group_size := overhead + prefix[end] - prefix[low - 1]
+				candidate := if previous[low - 1] > group_size {
+					previous[low - 1]
+				} else {
+					group_size
+				}
+				if candidate < best { best = candidate }
+			}
+			// Match the original first-minimum tie rule, including zero-size units.
+			low = count - 1
+			high = end
+			for low < high {
+				middle := low + (high - low) / 2
+				if overhead + prefix[end] - prefix[middle] > best {
+					low = middle + 1
+				} else {
+					high = middle
+				}
+			}
+			current[end] = best
+			splits[count][end] = low
 		}
 		previous = current.clone()
 	}
@@ -3259,6 +4064,7 @@ fn fastc_c_unit_plan(prefix string, pieces []string, units FastcUnitLayout, jobs
 	}
 	groups := if jobs < unit_count { jobs } else { unit_count }
 	mut first_overhead := 1
+	mut first_weight := 1
 	mut shared_overhead := 1
 	for k in 0 .. units.head_end {
 		if units.prototype_start < units.prototype_end && k >= units.prototype_start
@@ -3267,20 +4073,27 @@ fn fastc_c_unit_plan(prefix string, pieces []string, units FastcUnitLayout, jobs
 		}
 		mut first_text := pieces[k]
 		mut shared_text := pieces[k]
+		mut embedded_payload := false
 		for e, index in units.extern_indexes {
 			if index == k {
 				first_text = units.define_texts[e]
 				shared_text = units.extern_texts[e]
+				embedded_payload = shared_text.starts_with('extern const u8 __vf_embed_')
 				break
 			}
 		}
 		first_overhead += first_text.len
+		// Escaped resource strings are much cheaper to compile per byte than
+		// function bodies. Counting their full size puts almost all code in
+		// the last worker, while the resource worker finishes early.
+		first_weight += if embedded_payload { first_text.len / 8 } else { first_text.len }
 		shared_overhead += shared_text.len
 	}
 	for k in units.head_end .. units.solo_end {
 		first_overhead += pieces[k].len
+		first_weight += pieces[k].len
 	}
-	first_units := fastc_unit_group_starts(unit_sizes, groups, first_overhead, shared_overhead)
+	first_units := fastc_unit_group_starts(unit_sizes, groups, first_weight, shared_overhead)
 	if first_units.len == 0 {
 		return FastcCUnitPlan{}
 	}
@@ -3380,6 +4193,9 @@ mut:
 	read_fds  []int
 	write_fds []int
 	active    bool
+pub mut:
+	// zygote compiles the units of a build that does not use the processes above.
+	zygote FastcZygote
 }
 
 // FastcFeedingCUnits holds the workers that copy rendered translation units
@@ -3388,7 +4204,7 @@ pub struct FastcFeedingCUnits {
 pub:
 	paths []string
 mut:
-	writers []thread
+	writers []thread bool
 }
 
 // fastc_prestarted_c_units_match reports whether `units` can consume a build
@@ -3415,6 +4231,9 @@ fn fastc_render_c_unit(pieces []string, units &FastcUnitLayout, g int, first_uni
 	if units.prototype_start < units.prototype_end && units.prototype_texts.len > 0
 		&& units.unit_ref_starts.len == units.unit_starts.len {
 		mut needed := []bool{len: units.prototype_texts.len}
+		for id in units.shared_prototype_ids {
+			needed[id] = true
+		}
 		if g == 0 {
 			for id in units.solo_prototype_ids {
 				needed[id] = true
@@ -3425,7 +4244,7 @@ fn fastc_render_c_unit(pieces []string, units &FastcUnitLayout, g int, first_uni
 				needed[units.unit_ref_ids[r]] = true
 			}
 		}
-		if end_unit == units.unit_starts.len - 1 {
+		if end_unit > units.tail_unit {
 			for id in units.tail_prototype_ids {
 				needed[id] = true
 			}
@@ -3447,6 +4266,9 @@ fn fastc_render_c_unit(pieces []string, units &FastcUnitLayout, g int, first_uni
 	}
 	return fastc_take_string(mut out)
 }
+
+// fastc_mono_unit_bytes is roughly how much generic instance code forms one unit.
+const fastc_mono_unit_bytes = 1 << 20
 
 fn fastc_descending_size_order(sizes []int) []int {
 	mut order := []int{cap: sizes.len}
@@ -3676,7 +4498,7 @@ pub fn fastc_generation_link_cache_key(tcc string, compile_args []string, final_
 			stable_final_args << arg
 		}
 	}
-	configuration := 'fastc-generation-link-v1\x00${fastc_unit_cache_configuration(tcc, compile_args)}\x00${stable_final_args.join('\x00')}\x00${jobs}\x00${units.head_end}\x00${units.solo_end}\x00${units.prototype_start}\x00${units.prototype_end}\x00${units.unit_starts}\x00${units.extern_indexes}\x00${units.unit_ref_starts}\x00${units.unit_ref_ids}\x00${units.solo_prototype_ids}\x00${units.tail_prototype_ids}'
+	configuration := 'fastc-generation-link-v3\x00${fastc_unit_cache_configuration(tcc, compile_args)}\x00${stable_final_args.join('\x00')}\x00${jobs}\x00${units.head_end}\x00${units.solo_end}\x00${units.prototype_start}\x00${units.prototype_end}\x00${units.unit_starts}\x00${units.extern_indexes}\x00${units.unit_ref_starts}\x00${units.unit_ref_ids}\x00${units.solo_prototype_ids}\x00${units.shared_prototype_ids}\x00${units.tail_prototype_ids}\x00${units.tail_unit}'
 	mut hash := fastc_unit_cache_hash(configuration, u64(0x510e527fade682d1))
 	for piece in pieces {
 		hash = fastc_unit_cache_hash(piece, hash ^ u64(piece.len))
@@ -3745,6 +4567,27 @@ fn fastc_generic_method_names(generic_method_sources map[string]FastcGenericMeth
 	return names
 }
 
+fn fastc_interface_method_names(functions map[string]FastcFunctionSignature, kinds map[u32]FastcDeclaredTypeKind) map[u32][]string {
+	mut owners := map[string]u32{}
+	mut names := map[u32][]string{}
+	for typ, kind in kinds {
+		if kind == .interface_ {
+			owners[flat.source_type_name(typ)] = typ
+			names[typ] = []string{}
+		}
+	}
+	// Scan once per generation instead of cloning every function key for each
+	// interface queried by each source file and generic specialization.
+	for key, _ in functions {
+		separator := key.last_index_u8(`.`)
+		if separator < 0 { continue }
+		if owner := owners[key[..separator]] {
+			names[owner] << key[separator + 1..]
+		}
+	}
+	return names
+}
+
 // fastc_build_struct_field_lookup owns the immutable records indexed by name.
 // Separate allocations keep pointers stable when the index maps grow.
 fn fastc_build_struct_field_lookup(struct_field_info map[string][]FastcStructField) map[string]map[string]&FastcStructField {
@@ -3780,11 +4623,26 @@ fn fastc_c_main_parameters(prefs &pref.Preferences) string {
 	}
 }
 
+// fastc_c_main_binary_stdio_lines returns the entry statements that switch stdout and
+// stderr out of the CRT's text mode on Windows, so a FastC program prints `\n` like the
+// same source built with cgen instead of `\r\n`. Selfhost builds get this from
+// builtin (`set_stream_binary_mode` in builtin_windows.c.v); header-targeted builds
+// emit no stdio setup at all, matching the `setvbuf` call they also skip.
+fn fastc_c_main_binary_stdio_lines(prefs &pref.Preferences) []string {
+	if prefs.building_v || prefs.target_libc_headers || prefs.normalized_target_os() != 'windows' {
+		return []
+	}
+	return ['_setmode(1, _O_BINARY);', '_setmode(2, _O_BINARY);']
+}
+
 fn fastc_synthesized_main(prefs &pref.Preferences, has_startup_inits bool, has_cleanup_hooks bool) string {
 	mut result := strings.new_builder(256)
 	selfhost := prefs.building_v
 	target_libc_headers := prefs.target_libc_headers
 	result.writeln('int ${fastc_c_main_name(prefs)}(${fastc_c_main_parameters(prefs)}) {')
+	for line in fastc_c_main_binary_stdio_lines(prefs) {
+		result.writeln('\t${line}')
+	}
 	if !target_libc_headers {
 		result.writeln('\tsetvbuf(stdout, NULL, _IONBF, 0);')
 	}
@@ -3870,7 +4728,7 @@ fn fastc_promote_embedded_interface_methods(embed_embedders []u32, embed_embedde
 	}
 }
 
-fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTypeKind, functions map[string]FastcFunctionSignature, function_c_names map[string]string, interface_methods map[string]bool, struct_field_info map[string][]FastcStructField, used_function_names map[string]bool, selfhost bool) string {
+fn fastc_generate_interface_dispatches(declared_kinds map[u32]FastcDeclaredTypeKind, functions map[string]FastcFunctionSignature, function_c_names map[string]string, interface_methods map[string]bool, struct_field_info map[string][]FastcStructField, used_function_names map[string]bool, selfhost bool) string {
 	mut out := strings.new_builder(1024)
 	mut function_keys := functions.keys()
 	function_keys.sort()
@@ -3883,7 +4741,8 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 	// Structs may implement an interface through an embedded struct's methods.
 	mut struct_keys_by_c_type := map[string]string{}
 	mut embedding_structs := []string{}
-	for key, kind in declared_kinds {
+	for key_id, kind in declared_kinds {
+		key := flat.source_type_name(key_id)
 		if kind != .struct_ {
 			continue
 		}
@@ -3895,7 +4754,8 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 		}
 	}
 	embedding_structs.sort()
-	for interface_key, kind in declared_kinds {
+	for interface_key_id, kind in declared_kinds {
+		interface_key := flat.source_type_name(interface_key_id)
 		if kind != .interface_ {
 			continue
 		}
@@ -3940,7 +4800,11 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 					continue
 				}
 				receiver_key := candidate_key.all_before_last('.')
-				if declared_kinds[receiver_key] in [.interface_, .enum_, .alias_] || receiver_key !in declared_kinds {
+				if fastc_declared_kind_value(declared_kinds, receiver_key) in [
+					.interface_,
+					.enum_,
+					.alias_,
+				] || !fastc_declared_kind_exists(declared_kinds, receiver_key) {
 					continue
 				}
 				candidate_signature := functions[candidate_key]
@@ -3949,8 +4813,7 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 				}
 				implemented[receiver_key] = true
 				receiver_type := fastc_c_declared_type_name(receiver_key)
-				expected_receiver := candidate_signature.parameter_types.at(0)
-				receiver_argument := if expected_receiver.ends_with('*') {
+				receiver_argument := if flat.source_type_query(candidate_signature.parameter_types.ids[0]).has(.c_pointer_suffix) {
 					'(${receiver_type} *)value._object'
 				} else {
 					'*(${receiver_type} *)value._object'
@@ -3966,7 +4829,7 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 					fastc_method_c_name(candidate_signature.module_name, receiver_type, method_name)
 				}
 				call := '${candidate_c_name}(${receiver_argument}${call_arguments})'
-				out.writeln('\tcase __v_typeid_${receiver_type}: ${if interface_signature.return_type_text() == 'void' {
+				out.writeln('\tcase __v_typeid_${receiver_type}: ${if interface_signature.return_type == flat.source_type_void {
 					call + '; return;'
 				} else {
 					'return ' + call + ';'
@@ -3983,7 +4846,7 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 					}
 					embedded_signature := functions[embedded.key]
 					field := '((${struct_type} *)value._object)->${embedded.path}'
-					receiver_argument := if embedded_signature.parameter_types.at(0).ends_with('*') {
+					receiver_argument := if flat.source_type_query(embedded_signature.parameter_types.ids[0]).has(.c_pointer_suffix) {
 						'&(${field})'
 					} else {
 						field
@@ -3999,7 +4862,7 @@ fn fastc_generate_interface_dispatches(declared_kinds map[string]FastcDeclaredTy
 						fastc_method_c_name(embedded_signature.module_name, fastc_c_declared_type_name(embedded.key.all_before_last('.')), method_name)
 					}
 					call := '${embedded_c_name}(${receiver_argument}${call_arguments})'
-					out.writeln('\tcase __v_typeid_${struct_type}: ${if interface_signature.return_type_text() == 'void' {
+					out.writeln('\tcase __v_typeid_${struct_type}: ${if interface_signature.return_type == flat.source_type_void {
 						call + '; return;'
 					} else {
 						'return ' + call + ';'
@@ -4213,7 +5076,7 @@ fn fastc_partition_c_directive_ranges(total_len int, lines []FastcCDirectiveLine
 // fastc_function_id_table numbers the C names of the indexed functions and
 // methods (the keys of the signature index), as the emitted definitions and
 // calls spell them.
-fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function_c_names map[string]string, declared_kinds map[string]FastcDeclaredTypeKind) map[string]int {
+fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function_c_names map[string]string, declared_kinds map[u32]FastcDeclaredTypeKind) map[string]int {
 	mut ids := map[string]int{}
 	ids.reserve(u32(functions.len))
 	for key, signature in functions {
@@ -4243,7 +5106,7 @@ fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function
 		if kind != .enum_ {
 			continue
 		}
-		c_name := fastc_c_declared_type_name(type_key)
+		c_name := fastc_c_declared_type_name(flat.source_type_name(type_key))
 		for helper in ['v_fastc_enum_str_${c_name}', 'v_fastc_print_enum_${c_name}'] {
 			if helper !in ids {
 				ids[helper] = ids.len
@@ -4253,7 +5116,7 @@ fn fastc_function_id_table(functions map[string]FastcFunctionSignature, function
 	// Native adapters share their implementation's emitted span. References to
 	// either spelling must retain that span without adding another graph node.
 	for key, signature in functions {
-		if key.starts_with('C.') || signature.return_type_text() != 'MultiReturn'
+		if key.starts_with('C.') || signature.return_type != fastc_type_multi_return
 			|| signature.return_types.ids.len != 2 {
 			continue
 		}
@@ -4570,12 +5433,6 @@ fn (value &FastcExpressionToken) typ_text() string {
 	return flat.source_type_name(value.typ)
 }
 
-// chan_element_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcExpressionToken) chan_element_type_text() string {
-	return flat.source_type_name(value.chan_element_type)
-}
-
 // option_value_type_text resolves the indexed source type spelling.
 @[inline]
 fn (value &FastcExpressionToken) option_value_type_text() string {
@@ -4630,24 +5487,6 @@ fn (value &FastcFunctionSignature) option_type_text() string {
 	return flat.source_type_name(value.option_type)
 }
 
-// chan_element_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcLocal) chan_element_type_text() string {
-	return flat.source_type_name(value.chan_element_type)
-}
-
-// fn_option_value_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcLocal) fn_option_value_type_text() string {
-	return flat.source_type_name(value.fn_option_value_type)
-}
-
-// fn_return_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcLocal) fn_return_type_text() string {
-	return flat.source_type_name(value.fn_return_type)
-}
-
 // option_value_type_text resolves the indexed source type spelling.
 @[inline]
 fn (value &FastcLocal) option_value_type_text() string {
@@ -4658,30 +5497,6 @@ fn (value &FastcLocal) option_value_type_text() string {
 @[inline]
 fn (value &FastcLocal) smartcast_origin_type_text() string {
 	return flat.source_type_name(value.smartcast_origin_type)
-}
-
-// chan_element_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcStructField) chan_element_type_text() string {
-	return flat.source_type_name(value.chan_element_type)
-}
-
-// fn_option_value_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcStructField) fn_option_value_type_text() string {
-	return flat.source_type_name(value.fn_option_value_type)
-}
-
-// fn_return_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcStructField) fn_return_type_text() string {
-	return flat.source_type_name(value.fn_return_type)
-}
-
-// generic_argument_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &FastcStructField) generic_argument_type_text() string {
-	return flat.source_type_name(value.generic_argument_type)
 }
 
 // option_value_type_text resolves the indexed source type spelling.
@@ -4702,40 +5517,10 @@ fn (value &Parser) last_expression_type_text() string {
 	return flat.source_type_name(value.last_expression_type)
 }
 
-// last_option_value_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &Parser) last_option_value_type_text() string {
-	return flat.source_type_name(value.last_option_value_type)
-}
-
 // option_return_type_text resolves the indexed source type spelling.
 @[inline]
 fn (value &Parser) option_return_type_text() string {
 	return flat.source_type_name(value.option_return_type)
-}
-
-// or_value_expected_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &Parser) or_value_expected_type_text() string {
-	return flat.source_type_name(value.or_value_expected_type)
-}
-
-// pending_fn_option_value_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &Parser) pending_fn_option_value_type_text() string {
-	return flat.source_type_name(value.pending_fn_option_value_type)
-}
-
-// pending_fn_return_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &Parser) pending_fn_return_type_text() string {
-	return flat.source_type_name(value.pending_fn_return_type)
-}
-
-// pending_option_value_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &Parser) pending_option_value_type_text() string {
-	return flat.source_type_name(value.pending_option_value_type)
 }
 
 // parameter_types_text resolves indexed types at a text integration boundary.
@@ -4743,40 +5528,10 @@ fn (value &FastcFunctionSignature) parameter_types_text() []string {
 	return value.parameter_types.names()
 }
 
-// return_types_text resolves indexed types at a text integration boundary.
-fn (value &FastcFunctionSignature) return_types_text() []string {
-	return value.return_types.names()
-}
-
-// fn_parameter_types_text resolves indexed types at a text integration boundary.
-fn (value &FastcStructField) fn_parameter_types_text() []string {
-	return value.fn_parameter_types.names()
-}
-
-// last_multi_return_types_text resolves indexed types at a text integration boundary.
-fn (value &Parser) last_multi_return_types_text() []string {
-	return value.last_multi_return_types.names()
-}
-
-// return_types_text resolves indexed types at a text integration boundary.
-fn (value &Parser) return_types_text() []string {
-	return value.return_types.names()
-}
-
 // current_receiver_text resolves the indexed source type spelling.
 @[inline]
 fn (value &Parser) current_receiver_text() string {
 	return flat.source_type_name(value.current_receiver)
-}
-
-// last_field_receiver_text resolves the indexed source type spelling.
-@[inline]
-fn (value &Parser) last_field_receiver_text() string {
-	return flat.source_type_name(value.last_field_receiver)
-}
-
-fn (smartcast &FastcMemberSmartcast) variants_text() []string {
-	return smartcast.variants.names()
 }
 
 // value_type_text resolves the tested value's indexed type spelling.

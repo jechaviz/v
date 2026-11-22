@@ -22,18 +22,54 @@
 V `char`, `&char`, or `charptr` when you need to match C `char`, `char*`,
 or `char**`.
 
-* A V `isize` is equivalent to C `ssize_t`.
-It is a signed integer, and `isize` is guaranteed to be at least 16 bits.
-It is 32 bit on 32 bit platforms, and 64 bits on 64 bit ones.
+* A V `int` is a platform-width signed integer: 32 bits on 32-bit targets and
+64 bits on 64-bit targets.
 
-* A V `usize` is equivalent to C `size_t`.
-It is an unsigned integer, and `usize` is guaranteed to be at least 16 bits.
-It is 32 bit on 32 bit platforms, and 64 bits on 64 bit ones.
+* A V `uint` is a platform-width unsigned integer, equivalent to C `size_t` or `uintptr_t`.
+It is 32 bits on 32-bit targets and 64 bits on 64-bit targets.
 
-* A V `int` is currently equivalent to C `int`,  or `int64_t`.
-There are plans to make it equivalent to `isize`, so if you want to write C
-library wrappers, it is better to describe your `fn C.` parameters using `i32`
-instead of using `int`.
+`isize` and `usize` are deprecated. Use `int` and `uint`, respectively.
+For C library wrappers, use `i32` for C `int` parameters, fields, and return values.
+Plain `int` in a `fn C.` signature retains the C `int` ABI for compatibility.
+Use `C.ptrdiff_t` for signed pointer-width parameters and return values, including C
+`intptr_t`, `ptrdiff_t`, and `ssize_t`. It is an alias of V `int` that preserves the C ABI.
+
+### C names for V's platform types
+
+Generated C spells `int` as `i64` on 64-bit targets and `i32` on 32-bit ones, and
+`uint` as `size_t`. C code included after the compiler's preamble can use the
+target-independent names instead. Generated C defines them before ordinary quoted
+`#include` and `#insert` directives:
+
+| V type | C name | Defined in generated C as |
+| --- | --- | --- |
+| `int` | `__v_int` | `typedef i64 __v_int;` (64-bit), `typedef i32 __v_int;` (32-bit) |
+| `uint` | `__v_uint` | `typedef size_t __v_uint;` |
+| `isize` (deprecated) | `isize` | `typedef ptrdiff_t isize;` |
+| `usize` (deprecated) | `usize` | `typedef size_t usize;` |
+
+`__v_int` is a typedef of the type V already emits, so a C prototype spelled with it
+has the same function type as the generated one on every target:
+
+```c
+__v_int get_count(__v_int id); // matches the generated `i64 get_count(i64 id)`
+```
+
+Place this declaration in a header included with quotes:
+
+```v ignore
+#include "v_counts.h"
+```
+
+`#preinclude` directives and angle-bracket headers such as `#include <v_counts.h>`
+are emitted before the compiler's preamble, so they cannot use these generated
+type names. Use standard C types in those early headers, or include a header that
+uses V's generated names with quotes instead. This ordering lets early headers
+configure the system libraries before V includes them.
+
+Use `__v_uint` (or `size_t`) for V `uint`, which a `fn C.` signature also lowers to
+`size_t`. The `isize` and `usize` typedefs remain for C code that already uses them,
+independently of the deprecated V types of the same name.
 
 
 ## Representing pointers in C and V:
@@ -49,7 +85,7 @@ unsigned char func_name(int * p, index int);
 ... then you can represent its function signature in V like this:
 
 ```v ignore
-fn C.func_name(p &int, index i32) u8
+fn C.func_name(p &i32, index i32) u8
 ```
 
 For a C output parameter, pass the address of the variable or struct field that C should update.
@@ -64,14 +100,15 @@ types, but the order of declaring field names and their types in C structs
 and V structs is different - in C you use: `short field_name;`, but in V,
 that would be: `field_name i16`.
 
-V does not scan C headers to discover declarations. Redeclare the fields you use
-in a `.c.v` file, and mark a C typedef with `@[typedef]`. For example,
+V never parses or recursively expands C headers, including bundled headers. The C toolchain
+handles preprocessing and include cycles. Redeclare the fields you use in a `.c.v` file,
+and mark a C typedef with `@[typedef]`. For example,
 `typedef struct { int x; } Foo;` needs this V binding:
 
 ```v ignore
 @[typedef]
 struct C.Foo {
-	x int
+	x i32
 }
 ```
 
@@ -134,6 +171,8 @@ given that the types of the parameters are equivalent.
 Ordinary V functions named `sync` or `syncfs` can coexist with the system C functions.
 Their generated C names also remain distinct from V functions named `main__sync` or `main__syncfs`.
 Use the `C.` prefix to refer to the C function.
+Their return types also remain distinct: V's `malloc` returns `&u8`, while `C.malloc`
+returns `voidptr`. A same-named C declaration does not change the type of a V call.
 For Linux bindings that declare `fn C.syncfs`, V enables GNU header declarations before
 including C headers, so `<unistd.h>` supplies the `syncfs` prototype.
 
@@ -178,3 +217,17 @@ pointers, to keep them from being freed, while the call to your `C.fname()`
 function has not returned.
 For more details, see also this
 [test for keep_args_alive](vlib/v/slow_tests/keep_args_alive_test.c.v) .
+
+When a module supplies a quoted header for a separate Objective-C++ source, the header owns
+its native declarations. Use `@[c_extern]` on a V function binding when that header does not
+provide a prototype. V does not inspect the header to infer which functions it declares.
+
+With Objective-C ARC enabled, `isnil` compares native pointers directly, preserving their ownership.
+
+C generated by the normal compiler self build contains no preprocessor `#include` directives.
+Native function declarations and compiler runtime support come from V sources. Heap-mode guards
+are written directly in `builtin/allocation.c.v`; generating a compiler never expands a C header.
+
+Older bootstrap snapshots can retain native includes. The compatibility filter relocates their
+V-owned paths to the current checkout, leaving the files to the C compiler. The legacy heap guard
+header remains available for those snapshots.

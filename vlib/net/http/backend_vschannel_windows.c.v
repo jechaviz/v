@@ -25,7 +25,7 @@ fn C.vschannel_request_on_open(&C.TlsContext, &u8, u32, &&char, fn (voidptr, i64
 
 // Match the void-pointer allocator callback expected by SChannel.
 fn vschannel_realloc(buffer voidptr, new_size i64) voidptr {
-	return unsafe { v_realloc(&u8(buffer), isize(new_size)) }
+	return unsafe { v_realloc(&u8(buffer), int(new_size)) }
 }
 
 fn vschannel_ssl_do(req &Request, port int, method Method, host_name string, path string, data string, header Header) !Response {
@@ -97,5 +97,9 @@ fn (req &Request) vschannel_finish_response(buff &u8, length int, err_code int) 
 	if req.on_finish != unsafe { nil } {
 		req.on_finish(req, u64(response_text.len))!
 	}
-	return vschannel_parse_response(response_text, err_code, raw_body: req.raw_response_body)
+	return vschannel_parse_response(response_text, err_code,
+		raw_body:                     req.raw_response_body
+		max_total_decompressed_bytes: req.max_total_decompressed_bytes
+		stop_copying_limit:           req.stop_copying_limit
+	)
 }

@@ -46,13 +46,17 @@ fn (b &Builder) native_const_requires_storage(id flat.NodeId, module_name string
 	if node.kind == .call {
 		callee := b.qualified_expr_name(b.a.child(node, 0))
 		required = callee !in ['int', 'i8', 'i16', 'i32', 'i64', 'isize', 'u8', 'u16', 'u32', 'u64',
-			'usize', 'rune', 'f32', 'f64', 'bool', 'voidptr', 'char']
+			'uint', 'rune', 'f32', 'f64', 'bool', 'voidptr', 'char']
 	}
 	if node.kind == .infix && b.checked_expr_type_name(id) == flat.source_type_string {
 		required = true
 	}
 	if node.kind in [.ident, .selector] {
-		name := if node.kind == .ident { node.value } else { b.selector_qualified_name(*node) }
+		name := if node.kind == .ident {
+			node.value_text()
+		} else {
+			b.selector_qualified_name(*node)
+		}
 		if key := b.native_const_key(name, module_name) {
 			expr := b.const_exprs[key]
 			declaring_module := if key.contains('.') { key.all_before_last('.') } else { 'main' }
@@ -82,7 +86,7 @@ fn (mut b Builder) register_native_initializers() {
 		if node.kind == .file {
 			module_name = 'main'
 		} else if node.kind == .module_decl {
-			module_name = node.value
+			module_name = node.value_text()
 		}
 		if node.kind !in [.const_decl, .global_decl] {
 			continue
@@ -109,6 +113,9 @@ fn (mut b Builder) register_native_initializers() {
 				typ := b.resolve_struct_storage_type(type_name_source_id, module_name)
 				addr := b.m.add_global('__const_' + ssa_c_name(name), typ)
 				b.global_vars[name] = addr
+				for _, mut template in b.var_templates {
+					template.vars[name] = addr
+				}
 				b.global_type_names.set_id(name, type_name_source_id)
 				b.global_aliases[module_name + '.' + field.value] = name
 			}
@@ -124,6 +131,39 @@ fn (mut b Builder) register_native_initializers() {
 }
 
 fn (b &Builder) native_const_storage_type_name(field flat.Node, expr_id flat.NodeId, module_name string) u32 {
+	expr := b.a.node(expr_id)
+	if expr.kind == .array_literal && !b.is_fixed_array_type_name(expr.typ)
+		&& expr.children_count > 0 {
+		mut all_int_literals := true
+		for index in 0 .. expr.children_count {
+			if !b.is_integer_literal_expr(b.a.child(expr, index)) {
+				all_int_literals = false
+				break
+			}
+		}
+		if all_int_literals {
+			return flat.source_type_id('[]int')
+		}
+	}
+	if expr.kind == .infix && expr.children_count >= 2 {
+		left_type := b.native_const_storage_type_name(flat.Node{}, b.a.child(expr, 0),
+			module_name)
+		if left_type == flat.source_type_f64 || left_type == flat.source_type_f32 {
+			return left_type
+		}
+		right_type := b.native_const_storage_type_name(flat.Node{}, b.a.child(expr, 1),
+			module_name)
+		if right_type == flat.source_type_f64 || right_type == flat.source_type_f32 {
+			return right_type
+		}
+	}
+	checked_source_id := b.checked_expr_type_name(expr_id)
+	if checked_source_id != 0 && checked_source_id != flat.source_type_unknown {
+		return checked_source_id
+	}
+	if field.typ != 0 && field.typ != flat.source_type_unknown {
+		return field.typ
+	}
 	if b.tc != unsafe { nil } {
 		if typ := b.tc.const_types[module_name + '.' + field.value] {
 			if typ !is types.Unknown && typ !is types.Void {
@@ -131,10 +171,6 @@ fn (b &Builder) native_const_storage_type_name(field flat.Node, expr_id flat.Nod
 			}
 		}
 	}
-	if field.typ != 0 && field.typ != flat.source_type_unknown {
-		return field.typ
-	}
-	expr := b.a.node(expr_id)
 	if expr.kind == .array_literal {
 		if b.is_fixed_array_type_name(expr.typ) {
 			return expr.typ
@@ -147,17 +183,12 @@ fn (b &Builder) native_const_storage_type_name(field flat.Node, expr_id flat.Nod
 		return flat.source_type_id('[]' + element)
 	}
 	if expr.kind in [.array_init, .struct_init] {
-		return flat.source_type_id(expr.value)
-	}
-	checked_source_id := b.checked_expr_type_name(expr_id)
-
-	if checked_source_id != 0 {
-		return checked_source_id
+		return expr.source_value_id()
 	}
 	if expr.kind == .call && expr.children_count > 0 {
 		callee := b.qualified_expr_name(b.a.child(expr, 0))
 		for node in b.a.nodes {
-			if node.kind == .fn_decl && node.value == callee && node.typ != 0 {
+			if node.kind == .fn_decl && node.value_text() == callee && node.typ != 0 {
 				return qualify_type_ref_name(node.typ, module_name)
 			}
 		}
@@ -165,14 +196,15 @@ fn (b &Builder) native_const_storage_type_name(field flat.Node, expr_id flat.Nod
 	return b.infer_v_type(expr_id)
 }
 
-fn (b &Builder) native_initializer_references(function int, names map[ValueID]string, mut visited map[int]bool, mut references map[string]bool) {
+@[direct_array_access]
+fn (b &Builder) native_initializer_references(function int, names []string, mut visited map[int]bool, mut references map[string]bool) {
 	if function < 0 || function >= b.m.funcs.len || visited[function] {
 		return
 	}
 	visited[function] = true
 	for block in b.m.funcs[function].blocks {
 		for value_id in b.m.blocks[block].instrs {
-			instruction := b.m.instrs[b.m.values[value_id].index]
+			instruction := unsafe { &b.m.instrs[b.m.values[value_id].index] }
 			if instruction.op in [.br, .jmp, .switch_] {
 				continue
 			}
@@ -180,8 +212,8 @@ fn (b &Builder) native_initializer_references(function int, names map[ValueID]st
 				if instruction.op == .phi && index % 2 == 1 {
 					continue
 				}
-				if name := names[operand] {
-					references[name] = true
+				if int(operand) < names.len && names[int(operand)].len > 0 {
+					references[names[int(operand)]] = true
 				}
 			}
 			if instruction.op in [.call, .call_sret] && instruction.operands.len > 0 {
@@ -195,10 +227,21 @@ fn (b &Builder) native_initializer_references(function int, names map[ValueID]st
 }
 
 fn (mut b Builder) build_native_initializer_functions() {
-	mut names := map[ValueID]string{}
+	// Indexed by value: this walks every instruction of the program.
+	mut last_address := -1
 	for name, _ in b.native_initializers {
 		if addr := b.global_vars[name] {
-			names[addr] = name
+			if int(addr) > last_address {
+				last_address = int(addr)
+			}
+		}
+	}
+	// Addresses are registered before any body, so this table stays small while
+	// the instruction walk below visits every value of the program.
+	mut names := []string{len: last_address + 1}
+	for name, _ in b.native_initializers {
+		if addr := b.global_vars[name] {
+			names[int(addr)] = name
 		}
 	}
 	mut required := map[string]bool{}

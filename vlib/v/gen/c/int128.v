@@ -7,8 +7,8 @@ import v.types { unalias_type }
 //
 // The C type names `u128` and `i128` come from `prim_c_type`, which already
 // falls through by size. What they mean is decided by the helper header
-// (`int128_helpers.h`, embedded below): the compiler's own `__int128` where it
-// exists, a two-u64 struct everywhere else.
+// (`int128_helpers.h`, embedded below): the compiler's own `__int128` where the
+// toolchain supports it, a two-u64 struct everywhere else.
 //
 // Every 128-bit operation is emitted as a call to a `__v_u128_*` / `__v_i128_*`
 // helper, never as a C operator. That keeps one code path for both
@@ -16,10 +16,10 @@ import v.types { unalias_type }
 // tests as the native one.
 
 // int128_portable reports whether this build must use the struct
-// representation. The header decides for itself from `__SIZEOF_INT128__`, which
-// the compilers that have the native type set; `-d v3_no_native_int128` forces
-// the fallback so the MSVC code path can be built and run on a host with no
-// MSVC.
+// representation. The header uses `__SIZEOF_INT128__` outside the MSVC ABI,
+// whose runtime lacks the native division helpers. `-d v3_no_native_int128`
+// forces the fallback so the MSVC code path can be built and run on another
+// host.
 fn (g &FlatGen) int128_portable() bool {
 	return 'v3_no_native_int128' in g.compile_defines
 }
@@ -96,6 +96,9 @@ const int128_shift_ops = [flat.Op.left_shift, .right_shift, .right_shift_unsigne
 // its existing path.
 fn (mut g FlatGen) gen_int128_infix(id flat.NodeId, node flat.Node, lhs_id flat.NodeId, rhs_id flat.NodeId, lhs_type types.Type, rhs_type types.Type) bool {
 	op := node.op
+	if op !in int128_arith_ops && op !in int128_comparison_ops && op !in int128_shift_ops {
+		return false
+	}
 	lhs_signed := int128_signedness(lhs_type)
 	rhs_signed := int128_signedness(rhs_type)
 	if op in int128_shift_ops {
@@ -419,14 +422,16 @@ fn (mut g FlatGen) gen_int128_cast(target_type types.Type, source_id flat.NodeId
 }
 
 // int128_narrow_c_type returns the C type a 128-bit value narrows into, or none
-// when the target is not a narrower integer. `isize`, `usize`, `rune` and `char`
+// when the target is not a narrower integer. `isize`, `uint`, `rune` and `char`
 // are types of their own in V rather than primitives, so they need naming here
 // too, or the cast falls through to a C cast the struct representation rejects.
 fn (mut g FlatGen) int128_narrow_c_type(t types.Type) ?string {
 	clean := types.Type(*unalias_type(t))
 	match clean {
 		types.Primitive {
-			if clean.props.has(.integer) && clean.size > 0 && clean.size < 128 {
+			// The platform `int` has size 0 in the type model, but its C type is
+			// still narrower than 128 bits and needs the same truncation helper.
+			if clean.props.has(.integer) && clean.size < 128 {
 				return g.value_c_type(t)
 			}
 		}
@@ -593,7 +598,7 @@ fn source_signedness_known(t &types.Type) bool {
 }
 
 // int128_source_is_signed reports whether an integer source casts with a sign
-// extension. `isize` is signed, `usize` and the unsigned primitives are not.
+// extension. `isize` is signed, `uint` and the unsigned primitives are not.
 fn int128_source_is_signed(t &types.Type) bool {
 	clean := unalias_type(t)
 	if clean is types.Primitive {

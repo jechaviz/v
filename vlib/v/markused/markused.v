@@ -1,6 +1,5 @@
 module markused
 
-import strings
 import time
 import os
 import v.flat
@@ -15,19 +14,19 @@ const markused_source_type_builtin_ierror = flat.source_type_id('builtin.IError'
 const markused_source_type_i128 = flat.source_type_id('i128')
 const markused_source_type_u128 = flat.source_type_id('u128')
 const markused_source_type_float_literal = flat.source_type_id('float literal')
+const markused_source_type_closure_runtime = flat.source_type_id('__v3_builtin_closure_runtime')
+const markused_source_type_veb_result = flat.source_type_id('veb.Result')
 
 // library_seeds are the functions that every program keeps, whatever it calls.
-const library_seeds = ['time.Time.new', 'Time.new', 'gen_expr_lvalue', 'c.gen_expr_lvalue', 'gen_assign',
-	'c.gen_assign']
+// Compiler helpers, including interface generators, follow ordinary call edges.
+// Unconditional roots retain the code generator in tests that only use a small
+// part of a compiler module.
+const library_seeds = ['time.Time.new', 'Time.new']
 
 // parallel_callback_seeds are the callbacks that the compiler hands to its workers.
-const parallel_callback_seeds = ['c.FlatGen.gen_fn_items_scoped_batches',
-	'markused.CallCollector.collect_bodies_scoped_batches',
-	'parser.Parser.precollect_parallel_comptime_consts', 'types.TypeChecker.check_scoped_batches',
-	'driver.compare_print_notices', 'pref.detect_vroot', 'pref.detect_vexe', 'v.pref.detect_vroot',
-	'v.pref.detect_vexe', 'types.compare_type_errors', 'types.compare_type_notices',
-	'types.TypeChecker.result_return_uses_multi_tail', 'sync.Semaphore.timed_wait',
-	'sync.Semaphore.destroy']
+const parallel_callback_seeds = ['driver.compare_print_notices', 'pref.detect_vroot', 'pref.detect_vexe',
+	'v.pref.detect_vroot', 'v.pref.detect_vexe', 'types.compare_type_errors',
+	'types.compare_type_notices', 'sync.Semaphore.timed_wait', 'sync.Semaphore.destroy']
 
 // core_runtime_seeds and lowered_runtime_seeds are the runtime functions that the
 // code generator calls for the constructs of the language. No call in a program
@@ -57,7 +56,8 @@ const lowered_runtime_seeds = ['new_array_from_c_array_aligned', 'new_array_from
 	'embed_file.Decoder.decompress', 'embed_file.join_chunks', 'exit', 'v_exit']
 
 // float_runtime_seeds format the floats of a program that can have them.
-const float_runtime_seeds = ['f32.str', 'f64.str', 'strconv__f32_to_str_l', 'strconv__f64_to_str_l']
+const float_runtime_seeds = ['f32.str', 'f64.str', 'strconv__f32_to_str_l', 'strconv__f64_to_str_l',
+	'strconv.f64_to_decimal', 'strconv.f64_to_decimal_exact_int']
 
 const ownership_runtime_seeds = ['array.free', 'array__free', 'map.free', 'map__free', 'free']
 
@@ -107,7 +107,7 @@ pub fn seeded_fn_names() []string {
 
 // mark_used updates mark used state for markused.
 pub fn mark_used(a &flat.FlatAst, tc &types.TypeChecker) map[string]bool {
-	used, _ := mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false)
+	used, _ := mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
 	return used
 }
 
@@ -119,26 +119,39 @@ pub fn mark_used_for_tests(a &flat.FlatAst, tc &types.TypeChecker, test_files []
 // mark_used_with_generic_usage also reports whether reachable code uses a generic
 // function, struct, or sum type and therefore requires monomorphization.
 pub fn mark_used_with_generic_usage(a &flat.FlatAst, tc &types.TypeChecker) (map[string]bool, bool) {
-	return mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false)
+	return mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
+}
+
+// mark_used_with_generic_usage_cached is mark_used_with_generic_usage that keeps
+// its declaration indexes in `decl_cache`, so a later pass over the same
+// declarations (after semantic checks of more library bodies) reuses them.
+pub fn mark_used_with_generic_usage_cached(a &flat.FlatAst, tc &types.TypeChecker, decl_cache &MarkusedDeclCache) (map[string]bool, bool) {
+	return mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false, decl_cache, false)
+}
+
+// mark_used_with_generic_usage_full_runtime_cached is the decl_cache variant of
+// mark_used_with_generic_usage_full_runtime.
+pub fn mark_used_with_generic_usage_full_runtime_cached(a &flat.FlatAst, tc &types.TypeChecker, decl_cache &MarkusedDeclCache) (map[string]bool, bool) {
+	return mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, false, unsafe { nil }, unsafe { nil }, false, decl_cache, false)
 }
 
 // mark_used_with_generic_usage_full_runtime disables the literal-output shortcut so
 // compatibility fixtures retain helpers referenced by the complete builtin runtime.
 pub fn mark_used_with_generic_usage_full_runtime(a &flat.FlatAst, tc &types.TypeChecker) (map[string]bool, bool) {
-	return mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, false, unsafe { nil }, unsafe { nil }, false)
+	return mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, true, false, false, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
 }
 
 // mark_used_without_generic_detection is the self-host variant for inputs whose caller
 // already guarantees that monomorphization is unnecessary.
 pub fn mark_used_without_generic_detection(a &flat.FlatAst, tc &types.TypeChecker) map[string]bool {
-	used, _ := mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, false, false, true, unsafe { nil }, unsafe { nil }, false)
+	used, _ := mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, false, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
 	return used
 }
 
 // mark_used_without_generic_detection_prepared consumes declaration indexes
 // built concurrently with checking for the no-generic self-host path.
 pub fn mark_used_without_generic_detection_prepared(a &flat.FlatAst, tc &types.TypeChecker, mut prepared PreparedMarkusedDecls) map[string]bool {
-	used, _ := mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, false, false, true, prepared, unsafe { nil }, false)
+	used, _ := mark_used_with_test_files(a, tc, map[string]bool{}, map[string]bool{}, false, false, false, true, prepared, unsafe { nil }, false, unsafe { nil }, false)
 	return used
 }
 
@@ -149,7 +162,17 @@ pub fn mark_used_for_tests_with_generic_usage(a &flat.FlatAst, tc &types.TypeChe
 	for file in test_files {
 		file_map[file] = true
 	}
-	return mark_used_with_test_files(a, tc, file_map, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false)
+	return mark_used_with_test_files(a, tc, file_map, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
+}
+
+// mark_used_for_native_tests_with_generic_usage roots test hooks and discovers
+// runtime helpers only in reachable bodies, avoiding unused unsupported native code.
+pub fn mark_used_for_native_tests_with_generic_usage(a &flat.FlatAst, tc &types.TypeChecker, test_files []string) (map[string]bool, bool) {
+	mut file_map := map[string]bool{}
+	for file in test_files {
+		file_map[file] = true
+	}
+	return mark_used_with_test_files(a, tc, file_map, map[string]bool{}, false, true, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, true)
 }
 
 // mark_all_used_with_generic_usage roots every concrete function while preserving
@@ -159,7 +182,7 @@ pub fn mark_all_used_with_generic_usage(a &flat.FlatAst, tc &types.TypeChecker, 
 	for file in test_files {
 		file_map[file] = true
 	}
-	return mark_used_with_test_files(a, tc, file_map, map[string]bool{}, false, true, true, true, unsafe { nil }, unsafe { nil }, false)
+	return mark_used_with_test_files(a, tc, file_map, map[string]bool{}, false, true, true, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
 }
 
 // mark_used_for_cache roots every concrete function in modules being built for the object cache.
@@ -175,7 +198,7 @@ pub fn mark_used_for_cache_with_generic_usage(a &flat.FlatAst, tc &types.TypeChe
 	for file in test_files {
 		file_map[file] = true
 	}
-	return mark_used_with_test_files(a, tc, file_map, source_modules, true, true, false, true, unsafe { nil }, unsafe { nil }, false)
+	return mark_used_with_test_files(a, tc, file_map, source_modules, true, true, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
 }
 
 // mark_used_for_cache_without_generic_detection is the self-host cache variant for inputs
@@ -185,22 +208,8 @@ pub fn mark_used_for_cache_without_generic_detection(a &flat.FlatAst, tc &types.
 	for file in test_files {
 		file_map[file] = true
 	}
-	used, _ := mark_used_with_test_files(a, tc, file_map, source_modules, true, false, false, true, unsafe { nil }, unsafe { nil }, false)
+	used, _ := mark_used_with_test_files(a, tc, file_map, source_modules, true, false, false, true, unsafe { nil }, unsafe { nil }, false, unsafe { nil }, false)
 	return used
-}
-
-// can_check_library_body_frontiers keeps the on-demand checker on the lazy body path.
-pub fn can_check_library_body_frontiers(a &flat.FlatAst, tc &types.TypeChecker) bool {
-	mut body_count := 0
-	for idx in tc.top_level_idx {
-		if a.nodes[idx].kind in [.fn_decl, .c_fn_decl] {
-			body_count++
-			if body_count >= min_eager_markused_bodies {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // mark_used_checking_library_bodies checks each reached concrete library body before
@@ -209,7 +218,17 @@ pub fn can_check_library_body_frontiers(a &flat.FlatAst, tc &types.TypeChecker) 
 pub fn mark_used_checking_library_bodies(a &flat.FlatAst, mut tc types.TypeChecker, parallel bool) (map[string]bool, bool) {
 	tc.library_body_convergence_complete = false
 	return mark_used_with_test_files(a, &tc, map[string]bool{}, map[string]bool{}, false, true,
-		false, true, unsafe { nil }, unsafe { voidptr(&tc) }, parallel)
+		false, true, unsafe { nil }, unsafe { voidptr(&tc) }, parallel, unsafe { nil }, false)
+}
+
+// mark_used_checking_library_bodies_full_runtime is mark_used_checking_library_bodies
+// for a build that emits the whole runtime even for a program that only prints
+// literals, such as a debug build, whose backtrace printers call helpers that the
+// transform introduces after markused.
+pub fn mark_used_checking_library_bodies_full_runtime(a &flat.FlatAst, mut tc types.TypeChecker, parallel bool) (map[string]bool, bool) {
+	tc.library_body_convergence_complete = false
+	return mark_used_with_test_files(a, &tc, map[string]bool{}, map[string]bool{}, false, true,
+		false, false, unsafe { nil }, unsafe { voidptr(&tc) }, parallel, unsafe { nil }, false)
 }
 
 // reachable_const_exprs returns const initializer expressions referenced by the supplied
@@ -242,14 +261,14 @@ pub fn reachable_const_exprs(a &flat.FlatAst, tc &types.TypeChecker, root_ids []
 		tc:                      tc
 		fn_decls:                map[string]FnDeclInfo{}
 		fn_suffixes:             map[string]bool{}
-		struct_decls:            map[string]StructDeclInfo{}
+		struct_decls:            map[u32]StructDeclInfo{}
 		const_decls:             const_decls
 		const_suffixes:          const_suffixes
 		const_suffixes_complete: true
 		import_contexts:         import_contexts
-		selective_alias_targets: map[string][]u32{}
+		selective_alias_targets: map[u32][]u32{}
 		iface_param_gate:        map[string]bool{}
-		generic_type_bases:      map[string]bool{}
+		generic_type_bases:      map[u32]bool{}
 	}
 	mut pending := []string{cap: 16}
 	for i, root_id in root_ids {
@@ -283,8 +302,313 @@ pub fn reachable_const_exprs(a &flat.FlatAst, tc &types.TypeChecker, root_ids []
 	return result
 }
 
+// MarkusedDeclScan holds the declaration indexes that one reachability pass
+// derives from the top-level AST and the checker's declaration tables.
+struct MarkusedDeclScan {
+mut:
+	fn_decls                     map[string]FnDeclInfo
+	fn_decl_lists                map[string][]FnDeclInfo
+	struct_decls                 map[u32]StructDeclInfo
+	const_decls                  map[string]ConstDeclInfo
+	fn_name_suffixes             map[string]bool
+	const_name_suffixes          map[string]bool
+	suffix_map                   map[string][]string
+	import_contexts              []map[string]string
+	body_ids                     []int
+	body_modules                 []string
+	body_import_contexts         []int
+	cache_roots                  []string
+	cached_header_enum_str_roots []u32
+	marked_roots                 []string
+	convergence_index_complete   bool
+	fn_count                     int
+	fn_with_dot                  int
+	contains2_total              int
+}
+
+// build_markused_decl_scan indexes every top-level declaration. Its result is a
+// function of the AST, `tc.top_level_idx`, and the checker's file, module and
+// function-file tables only.
+fn build_markused_decl_scan(a &flat.FlatAst, tc &types.TypeChecker, cache_mode bool, cache_modules map[string]bool) MarkusedDeclScan {
+	has_cached_headers := tc.file_modules.keys().any(it.ends_with('.vh'))
+	mut result := MarkusedDeclScan{
+		fn_decls:                   map[string]FnDeclInfo{}
+		fn_decl_lists:              map[string][]FnDeclInfo{}
+		struct_decls:               map[u32]StructDeclInfo{}
+		const_decls:                map[string]ConstDeclInfo{}
+		fn_name_suffixes:           map[string]bool{}
+		const_name_suffixes:        map[string]bool{}
+		suffix_map:                 map[string][]string{}
+		import_contexts:            []map[string]string{cap: 256}
+		body_ids:                   []int{cap: 8192}
+		body_modules:               []string{cap: 8192}
+		body_import_contexts:       []int{cap: 8192}
+		convergence_index_complete: true
+	}
+	result.import_contexts << map[string]string{}
+	// The checker already knows the declaration cardinalities. Reserve once here
+	// instead of repeatedly growing the alias-heavy reachability indexes.
+	result.fn_decls.reserve(u32(tc.fn_ret_types.len))
+	result.fn_decl_lists.reserve(u32(tc.fn_ret_types.len))
+	result.struct_decls.reserve(u32(tc.structs.len * 2))
+	result.const_decls.reserve(u32(tc.const_types.len))
+	result.fn_name_suffixes.reserve(u32(tc.fn_ret_types.len))
+	result.const_name_suffixes.reserve(u32(tc.const_types.len))
+	result.suffix_map.reserve(u32(tc.fn_ret_types.len / 2))
+	mut cur_module := ''
+	mut cur_file := ''
+	mut import_context_by_file := map[string]int{}
+	mut cur_import_context := 0
+	// Body-call metadata feeds the reachability BFS's discovery of lowering-introduced
+	// implicit helpers, which is required on every path (not just generics detection).
+	collect_body_metadata := true
+	for node_idx in tc.top_level_idx {
+		node := a.nodes[node_idx]
+		if node.kind == .file {
+			cur_file = node.value
+			cur_module = ''
+			result.import_contexts << markused_top_level_file_imports(a, node)
+			cur_import_context = result.import_contexts.len - 1
+			import_context_by_file[cur_file] = cur_import_context
+			continue
+		}
+		if node.kind == .module_decl {
+			cur_module = node.value
+			continue
+		}
+		if node.kind == .import_decl {
+			if cur_import_context >= 0 && cur_import_context < result.import_contexts.len {
+				result.import_contexts[cur_import_context][node.typ_text()] = node.value
+			}
+			continue
+		}
+		decl_file := if source_file := a.source_files[node.pos.id] {
+			source_file.name
+		} else {
+			cur_file
+		}
+		decl_module := tc.file_modules[decl_file] or { cur_module }
+		decl_import_context := import_context_by_file[decl_file] or { cur_import_context }
+		if node.kind == .enum_decl && has_cached_headers {
+			result.cached_header_enum_str_roots << markused_qualify_source_type(decl_module, node.source_value_id())
+		}
+		if node.kind == .struct_decl {
+			name_id := node.source_value_id()
+			full_name := markused_qualify_source_type(decl_module, name_id)
+			info := StructDeclInfo{
+				node_id:        flat.NodeId(node_idx)
+				module:         decl_module
+				import_context: decl_import_context
+			}
+			result.struct_decls[full_name] = info
+			if name_id !in result.struct_decls {
+				result.struct_decls[name_id] = info
+			}
+			continue
+		}
+		if node.kind == .const_decl || node.kind == .global_decl {
+			for i in 0 .. node.children_count {
+				field_id := a.child(&node, i)
+				field := a.node(field_id)
+				if field.kind != .const_field || field.children_count == 0 {
+					continue
+				}
+				info := ConstDeclInfo{
+					expr_id:        a.child(field, 0)
+					module:         decl_module
+					import_context: decl_import_context
+				}
+				result.const_decls[field.value] = info
+				add_candidate_suffix(mut result.const_name_suffixes, field.value)
+				full_name := qualify_fn(decl_module, field.value)
+				if full_name != field.value {
+					result.const_decls[full_name] = info
+					add_candidate_suffix(mut result.const_name_suffixes, full_name)
+				}
+			}
+			continue
+		}
+		if node.kind == .fn_decl || node.kind == .c_fn_decl {
+			decl_qname := qualify_fn(decl_module, node.value)
+			fn_decl_file := tc.fn_type_files[decl_qname] or { decl_file }
+			fn_decl_module := tc.fn_type_modules[decl_qname] or { decl_module }
+			if fn_decl_module != decl_module {
+				result.convergence_index_complete = false
+			}
+			fn_decl_import_context := import_context_by_file[fn_decl_file] or {
+				decl_import_context
+			}
+			if collect_body_metadata {
+				result.body_ids << node_idx
+				result.body_modules << fn_decl_module
+				result.body_import_contexts << fn_decl_import_context
+			}
+			has_dot := node.value.index_u8(`.`) >= 0
+			can_suffix_match := !markused_fn_decl_is_generic_template(node, a)
+			if trace_markused {
+				result.fn_count++
+				if has_dot {
+					result.fn_with_dot++
+					if result.fn_with_dot <= 5 {
+						eprintln('  fn with dot: "${node.value}"')
+					}
+				}
+			}
+			info := FnDeclInfo{
+				node_id:           flat.NodeId(node_idx)
+				module:            fn_decl_module
+				import_context:    fn_decl_import_context
+				positional_params: markused_positional_param_count(a, &node)
+				body_idx:          i32(result.body_ids.len - 1)
+			}
+			qname := qualify_fn(fn_decl_module, node.value)
+			lowered_name := markused_c_name(node.value)
+			lowered_qname := if qname != node.value { markused_c_name(qname) } else { lowered_name }
+			add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, node.value, info,
+				markused_fn_decl_key_is_exact(node.value, qname, lowered_qname))
+			if can_suffix_match {
+				add_candidate_suffix(mut result.fn_name_suffixes, node.value)
+			}
+			if lowered_name != node.value {
+				add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, lowered_name, info,
+					markused_fn_decl_key_is_exact(lowered_name, qname, lowered_qname))
+				if can_suffix_match {
+					add_candidate_suffix(mut result.fn_name_suffixes, lowered_name)
+				}
+			}
+			if markused_fn_has_attribute(a, node_idx, 'markused') {
+				result.marked_roots << qname
+			}
+			// Cached headers retain bodies only when the warm pass must recreate
+			// generated specializations or closure support symbols. Root those bodies
+			// even though their ordinary caller can live entirely in another cached
+			// object and therefore be invisible to the program AST.
+			cached_header_body := fn_decl_file.ends_with('.vh') && !node.is_mut
+			if cache_mode && node.kind == .fn_decl && node.generic_params().len == 0
+				&& (cache_modules[fn_decl_module] || cached_header_body) {
+				result.cache_roots << qname
+			}
+			if qname != node.value {
+				add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, qname, info, true)
+				if can_suffix_match {
+					add_candidate_suffix(mut result.fn_name_suffixes, qname)
+				}
+				if lowered_qname != qname {
+					add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, lowered_qname, info,
+						true)
+					if can_suffix_match {
+						add_candidate_suffix(mut result.fn_name_suffixes, lowered_qname)
+					}
+				}
+			}
+			// Build result.suffix_map entries
+			if has_dot && can_suffix_match {
+				if trace_markused {
+					result.contains2_total++
+				}
+				short := node.value.all_after_last('.')
+				add_suffix_candidate(mut result.suffix_map, short, node.value)
+				if qname != node.value {
+					add_suffix_candidate(mut result.suffix_map, short, qname)
+				}
+			}
+			if qname != node.value && qname.index_u8(`.`) >= 0 && can_suffix_match {
+				short := qname.all_after_last('.')
+				add_suffix_candidate(mut result.suffix_map, short, qname)
+			}
+		}
+	}
+	return result
+}
+
+// MarkusedDeclCache lets a later reachability pass reuse the declaration scan
+// of an earlier one (see mark_used_with_generic_usage_cached). The indexes live
+// in the cache's own arena until `release`.
+@[heap]
+pub struct MarkusedDeclCache {
+mut:
+	scope               voidptr
+	ready               bool
+	ast                 voidptr
+	node_count          int
+	children_count      int
+	source_files_len    int
+	file_modules_len    int
+	fn_type_files_len   int
+	fn_type_modules_len int
+	top_level           []i32
+	scan                MarkusedDeclScan
+}
+
+// new_markused_decl_cache returns an empty declaration-scan cache.
+pub fn new_markused_decl_cache() &MarkusedDeclCache {
+	return &MarkusedDeclCache{}
+}
+
+// release frees the cached declaration indexes. The caller must have copied
+// every reachability result that can name their strings.
+pub fn (mut cache MarkusedDeclCache) release() {
+	scope := cache.scope
+	cache.scope = unsafe { nil }
+	// `matches` checks this first; the stale index headers are never read.
+	cache.ready = false
+	markused_worker_scope_free(scope)
+}
+
+// matches reports whether the scan inputs are unchanged: no node, child or
+// top-level declaration was added, and no file module or function file was
+// registered. Semantic body checks never rewrite those inputs in place.
 @[direct_array_access]
-fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files map[string]bool, cache_modules map[string]bool, cache_mode bool, detect_generics bool, all_functions bool, allow_trivial_literal_output bool, prepared &PreparedMarkusedDecls, library_body_checker voidptr, library_check_parallel bool) (map[string]bool, bool) {
+fn (cache &MarkusedDeclCache) matches(a &flat.FlatAst, tc &types.TypeChecker) bool {
+	if !cache.ready || cache.ast != voidptr(a) || cache.node_count != a.nodes.len
+		|| cache.children_count != a.children.len || cache.source_files_len != a.source_files.len
+		|| cache.file_modules_len != tc.file_modules.len
+		|| cache.fn_type_files_len != tc.fn_type_files.len
+		|| cache.fn_type_modules_len != tc.fn_type_modules.len
+		|| cache.top_level.len != tc.top_level_idx.len {
+		return false
+	}
+	for i, idx in cache.top_level {
+		if tc.top_level_idx[i] != idx {
+			return false
+		}
+	}
+	return true
+}
+
+// markused_decl_scan returns the declaration indexes for this pass, reusing or
+// filling `decl_cache` when the caller supplied one.
+fn markused_decl_scan(a &flat.FlatAst, tc &types.TypeChecker, cache_mode bool, cache_modules map[string]bool, decl_cache &MarkusedDeclCache) MarkusedDeclScan {
+	if isnil(decl_cache) || cache_mode || cache_modules.len > 0 {
+		return build_markused_decl_scan(a, tc, cache_mode, cache_modules)
+	}
+	mut cache := unsafe { decl_cache }
+	if cache.matches(a, tc) {
+		return cache.scan
+	}
+	if cache.ready {
+		// The declarations changed under an earlier pass. Its results were
+		// already copied out of the cache arena; index this pass afresh.
+		cache.release()
+	}
+	scope := markused_worker_scope_begin(true)
+	cache.scan = build_markused_decl_scan(a, tc, false, map[string]bool{})
+	cache.top_level = tc.top_level_idx.clone()
+	markused_worker_scope_leave(scope)
+	cache.scope = scope
+	cache.ast = voidptr(a)
+	cache.node_count = a.nodes.len
+	cache.children_count = a.children.len
+	cache.source_files_len = a.source_files.len
+	cache.file_modules_len = tc.file_modules.len
+	cache.fn_type_files_len = tc.fn_type_files.len
+	cache.fn_type_modules_len = tc.fn_type_modules.len
+	cache.ready = true
+	return cache.scan
+}
+
+@[direct_array_access]
+fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files map[string]bool, cache_modules map[string]bool, cache_mode bool, detect_generics bool, all_functions bool, allow_trivial_literal_output bool, prepared &PreparedMarkusedDecls, library_body_checker voidptr, library_check_parallel bool, decl_cache &MarkusedDeclCache, reachable_test_helpers bool) (map[string]bool, bool) {
 	mut mu_sw := time.new_stopwatch()
 	trivial_literal_output := allow_trivial_literal_output && !cache_mode && cache_modules.len == 0
 		&& test_files.len == 0 && !all_functions
@@ -294,11 +618,12 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	// just as the known non-generic self-host path does. A mark-all build also emits
 	// library bodies, whose generic calls still need specialization.
 	detect_reachable_generics := detect_generics && !trivial_literal_output
-	// Full-runtime fixtures, tests, module caches, and self-host builds retain the
-	// conservative whole-program scan. Ordinary builds discover expression helpers
-	// while following their reachable function bodies.
+	// Full-runtime fixtures, C tests, module caches, and self-host builds retain
+	// the conservative whole-program scan. Ordinary and native test builds discover
+	// expression helpers while following their reachable function bodies.
 	reachable_runtime_helpers := detect_reachable_generics && allow_trivial_literal_output
-		&& !cache_mode && cache_modules.len == 0 && test_files.len == 0 && !all_functions
+		&& !cache_mode && cache_modules.len == 0
+		&& (test_files.len == 0 || reachable_test_helpers) && !all_functions
 	use_prepared := !isnil(prepared) && prepared.ready && !detect_reachable_generics && !cache_mode
 		&& !all_functions
 	// Runtime-helper detection reads completed semantic types. Start it here,
@@ -311,59 +636,44 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 		a:  a
 		tc: if rt_scan_parallel { tc.fork_for_parallel_transform(a) } else { tc }
 	}
+	if rt_scan_parallel {
+		// The list is in the caller's cache when the caller derived it; it
+		// outlives the scan thread, which is joined before this pass returns.
+		rt_scan.tc.share_ierror_impl_names_from(tc)
+	}
 	rt_scan.enabled = rt_scan_parallel
 	mut rt_scan_threads := []thread{cap: 1}
 	if rt_scan_parallel {
 		rt_scan_threads << spawn markused_rt_helpers_thread(mut rt_scan)
 	}
-	mut cur_module := ''
-	mut cur_file := ''
-	mut import_contexts := []map[string]string{cap: 256}
-	import_contexts << map[string]string{}
-	mut import_context_by_file := map[string]int{}
-	mut cur_import_context := 0
+	mut import_contexts := []map[string]string{}
 	mut fn_decls := map[string]FnDeclInfo{}
 	mut fn_decl_lists := map[string][]FnDeclInfo{}
-	mut struct_decls := map[string]StructDeclInfo{}
+	mut struct_decls := map[u32]StructDeclInfo{}
 	mut const_decls := map[string]ConstDeclInfo{}
 	mut fn_name_suffixes := map[string]bool{}
 	mut const_name_suffixes := map[string]bool{}
-	// The checker already knows the declaration cardinalities. Reserve once here
-	// instead of repeatedly growing the alias-heavy reachability indexes.
-	if !use_prepared {
-		fn_decls.reserve(u32(tc.fn_ret_types.len))
-		fn_decl_lists.reserve(u32(tc.fn_ret_types.len))
-		struct_decls.reserve(u32(tc.structs.len * 2))
-		const_decls.reserve(u32(tc.const_types.len))
-		fn_name_suffixes.reserve(u32(tc.fn_ret_types.len))
-		const_name_suffixes.reserve(u32(tc.const_types.len))
-	}
-	mut generic_type_bases := map[string]bool{}
+	mut generic_type_bases := map[u32]bool{}
 	if detect_reachable_generics {
-		for node in a.nodes {
+		for node_idx in 0 .. a.nodes.len {
+			// Read the node in place: the loop copies only the few declarations.
+			node := unsafe { &a.nodes[node_idx] }
 			if node.kind in [.struct_decl, .type_decl] && node.generic_params().len > 0 {
-				generic_type_bases[node.value] = true
+				generic_type_bases[node.source_value_id()] = true
 			}
 		}
 	}
 
 	// Reverse index: short name (after last '.') -> list of full qualified names
 	mut suffix_map := map[string][]string{}
-	if !use_prepared {
-		suffix_map.reserve(u32(tc.fn_ret_types.len / 2))
-	}
 
 	// Every fn_decl/c_fn_decl node (and its module), in AST order: the worklist
 	// for the parallel body-call precollection below.
-	mut body_ids := []int{cap: 8192}
-	mut body_modules := []string{cap: 8192}
-	mut body_import_contexts := []int{cap: 8192}
-	// Body-call metadata feeds the reachability BFS's discovery of lowering-introduced
-	// implicit helpers, which is required on every path (not just generics detection).
-	collect_body_metadata := true
+	mut body_ids := []int{}
+	mut body_modules := []string{}
+	mut body_import_contexts := []int{}
 	mut cache_roots := []string{}
 	mut cached_header_enum_str_roots := []u32{}
-	mut c_interface_roots := []string{}
 	mut marked_roots := []string{}
 	if use_prepared {
 		// These indexes remain owned by the retained helper arena until the
@@ -379,7 +689,6 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 			import_contexts = prepared.import_contexts
 			marked_roots = prepared.marked_roots
 			cached_header_enum_str_roots = prepared.cached_header_enum_str_roots
-			c_interface_roots = prepared.c_interface_roots
 			body_ids = prepared.body_ids
 			body_modules = prepared.body_modules
 			body_import_contexts = prepared.body_import_contexts
@@ -393,168 +702,140 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	mut fn_with_dot := 0
 	mut contains2_total := 0
 	if !use_prepared {
-		for node_idx in tc.top_level_idx {
-			node := a.nodes[node_idx]
-			if node.kind == .file {
-				cur_file = node.value
-				cur_module = ''
-				import_contexts << markused_top_level_file_imports(a, node)
-				cur_import_context = import_contexts.len - 1
-				import_context_by_file[cur_file] = cur_import_context
-				continue
-			}
-			if node.kind == .module_decl {
-				cur_module = node.value
-				continue
-			}
-			if node.kind == .import_decl {
-				if cur_import_context >= 0 && cur_import_context < import_contexts.len {
-					import_contexts[cur_import_context][node.typ_text()] = node.value
-				}
-				continue
-			}
-			decl_file := if source_file := a.source_files[node.pos.id] {
-				source_file.name
-			} else {
-				cur_file
-			}
-			decl_module := tc.file_modules[decl_file] or { cur_module }
-			decl_import_context := import_context_by_file[decl_file] or { cur_import_context }
-			if node.kind == .enum_decl && decl_file.ends_with('.vh') {
-				cached_header_enum_str_roots << flat.source_type_id(qualify_fn(decl_module, node.value))
-			}
-			if node.kind == .struct_decl {
-				full_name := qualify_fn(decl_module, node.value)
-				info := StructDeclInfo{
-					node_id:        flat.NodeId(node_idx)
-					module:         decl_module
-					import_context: decl_import_context
-				}
-				struct_decls[full_name] = info
-				if node.value !in struct_decls {
-					struct_decls[node.value] = info
-				}
-				continue
-			}
-			if node.kind == .const_decl || node.kind == .global_decl {
-				for i in 0 .. node.children_count {
-					field_id := a.child(&node, i)
-					field := a.node(field_id)
-					if field.kind != .const_field || field.children_count == 0 {
-						continue
-					}
-					info := ConstDeclInfo{
-						expr_id:        a.child(field, 0)
-						module:         decl_module
-						import_context: decl_import_context
-					}
-					const_decls[field.value] = info
-					add_candidate_suffix(mut const_name_suffixes, field.value)
-					full_name := qualify_fn(decl_module, field.value)
-					if full_name != field.value {
-						const_decls[full_name] = info
-						add_candidate_suffix(mut const_name_suffixes, full_name)
-					}
-				}
-				continue
-			}
-			if node.kind == .fn_decl || node.kind == .c_fn_decl {
-				decl_qname := qualify_fn(decl_module, node.value)
-				fn_decl_file := tc.fn_type_files[decl_qname] or { decl_file }
-				fn_decl_module := tc.fn_type_modules[decl_qname] or { decl_module }
-				if fn_decl_module != decl_module {
-					convergence_index_complete = false
-				}
-				fn_decl_import_context := import_context_by_file[fn_decl_file] or {
-					decl_import_context
-				}
-				if collect_body_metadata {
-					body_ids << node_idx
-					body_modules << fn_decl_module
-					body_import_contexts << fn_decl_import_context
-				}
-				has_dot := node.value.index_u8(`.`) >= 0
-				can_suffix_match := !markused_fn_decl_is_generic_template(node, a)
-				if trace_markused {
-					fn_count++
-					if has_dot {
-						fn_with_dot++
-						if fn_with_dot <= 5 {
-							eprintln('  fn with dot: "${node.value}"')
-						}
-					}
-				}
-				info := FnDeclInfo{
-					node_id:        flat.NodeId(node_idx)
-					module:         fn_decl_module
-					import_context: fn_decl_import_context
-				}
-				add_fn_decl_info(mut fn_decls, mut fn_decl_lists, node.value, info)
-				if can_suffix_match {
-					add_candidate_suffix(mut fn_name_suffixes, node.value)
-				}
-				lowered_name := markused_c_name(node.value)
-				if lowered_name != node.value {
-					add_fn_decl_info(mut fn_decls, mut fn_decl_lists, lowered_name, info)
-					if can_suffix_match {
-						add_candidate_suffix(mut fn_name_suffixes, lowered_name)
-					}
-				}
-				qname := qualify_fn(fn_decl_module, node.value)
-				if markused_fn_has_attribute(a, node_idx, 'markused') {
-					marked_roots << qname
-				}
-				// Cached headers retain bodies only when the warm pass must recreate
-				// generated specializations or closure support symbols. Root those bodies
-				// even though their ordinary caller can live entirely in another cached
-				// object and therefore be invisible to the program AST.
-				cached_header_body := fn_decl_file.ends_with('.vh') && !node.is_mut
-				if cache_mode && node.kind == .fn_decl && node.generic_params().len == 0
-					&& (cache_modules[fn_decl_module] || cached_header_body) {
-					cache_roots << qname
-				}
-				if qname != node.value {
-					add_fn_decl_info(mut fn_decls, mut fn_decl_lists, qname, info)
-					if can_suffix_match {
-						add_candidate_suffix(mut fn_name_suffixes, qname)
-					}
-					lowered_qname := markused_c_name(qname)
-					if lowered_qname != qname {
-						add_fn_decl_info(mut fn_decls, mut fn_decl_lists, lowered_qname, info)
-						if can_suffix_match {
-							add_candidate_suffix(mut fn_name_suffixes, lowered_qname)
-						}
-					}
-				}
-				// Build suffix_map entries
-				if has_dot && can_suffix_match {
-					if trace_markused {
-						contains2_total++
-					}
-					short := node.value.all_after_last('.')
-					add_suffix_candidate(mut suffix_map, short, node.value)
-					if qname != node.value {
-						add_suffix_candidate(mut suffix_map, short, qname)
-					}
-				}
-				if qname != node.value && qname.index_u8(`.`) >= 0 && can_suffix_match {
-					short := qname.all_after_last('.')
-					add_suffix_candidate(mut suffix_map, short, qname)
-				}
-				if fn_decl_module == 'c' && fn_decl_file.ends_with('/gen/c/interface.v') {
-					c_interface_roots << node.value
-					if qname != node.value {
-						c_interface_roots << qname
-					}
-					lowered_qname := markused_c_name(qname)
-					if lowered_qname != qname {
-						c_interface_roots << lowered_qname
-					}
-				}
-			}
+		scan := markused_decl_scan(a, tc, cache_mode, cache_modules, decl_cache)
+		// The scan's indexes are read-only below; share them instead of copying.
+		unsafe {
+			fn_decls = scan.fn_decls
+			fn_decl_lists = scan.fn_decl_lists
+			struct_decls = scan.struct_decls
+			const_decls = scan.const_decls
+			fn_name_suffixes = scan.fn_name_suffixes
+			const_name_suffixes = scan.const_name_suffixes
+			suffix_map = scan.suffix_map
+			import_contexts = scan.import_contexts
+			body_ids = scan.body_ids
+			body_modules = scan.body_modules
+			body_import_contexts = scan.body_import_contexts
+			cache_roots = scan.cache_roots
+			cached_header_enum_str_roots = scan.cached_header_enum_str_roots
+			marked_roots = scan.marked_roots
 		}
+		convergence_index_complete = scan.convergence_index_complete
+		fn_count = scan.fn_count
+		fn_with_dot = scan.fn_with_dot
+		contains2_total = scan.contains2_total
 	}
 
+	has_entry_main := markused_has_entry_main_indexed(a, tc)
+	auto_str_skipped_fields := if reachable_runtime_helpers || !has_entry_main {
+		markused_auto_str_skipped_fields(a)
+	} else {
+		map[u32]&MarkusedSkippedFields{}
+	}
+	collector := CallCollector{
+		a:                     a
+		tc:                    tc
+		receiver_method_cache: &MarkusedMethodCache{}
+		local_walk_scratch:    &MarkusedLocalWalkScratch{}
+		decl_name_cache:       &DeclNameCache{}
+
+		source_type_cache:                &SourceTypeCache{}
+		default_calls:                    &StructDefaultCalls{}
+		fn_decls:                         fn_decls
+		fn_suffixes:                      fn_name_suffixes
+		struct_decls:                     struct_decls
+		const_decls:                      const_decls
+		const_suffixes:                   const_name_suffixes
+		const_suffixes_complete:          true
+		import_contexts:                  import_contexts
+		selective_alias_targets:          if detect_reachable_generics {
+			markused_selective_alias_targets(tc)
+		} else {
+			map[u32][]u32{}
+		}
+		iface_param_gate:                 if detect_reachable_generics {
+			markused_interface_param_gate(tc)
+		} else {
+			map[string]bool{}
+		}
+		generic_type_bases:               generic_type_bases
+		generic_calls:                    if detect_reachable_generics {
+			markused_generic_calls(a, tc, fn_decls)
+		} else {
+			unsafe { nil }
+		}
+		auto_str_skipped_fields:          auto_str_skipped_fields
+		detect_generics:                  detect_reachable_generics
+		body_checker_edges_authoritative: use_prepared && !detect_reachable_generics
+		alias_suffixes:                   markused_alias_name_suffixes(tc)
+		alias_suffix_count:               tc.type_aliases.ids.len
+		alias_suffixes_built:             true
+	}
+	// Precollect every body's call/initializer-ref lists up front (across
+	// threads when available): the BFS below then only does the cheap
+	// name-resolution work. Collecting inline used to serialize ~80% of
+	// markused's time inside the BFS loop. Keep skipped library bodies out of
+	// the eager pass, and collect reached bodies inline when there are no workers.
+	if tc.verbose {
+		eprintln('  [ttime] mu decl scan       ${f64(mu_sw.elapsed().microseconds()) / 1000.0:7.2f} ms')
+		mu_sw.restart()
+	}
+	// The slot of each declaration of `body_ids` in `body_results`, or -1.
+	mut body_slots := []i32{}
+	mut body_results := []BodyCalls{}
+	mut precollect := &MarkusedPrecollect(unsafe { nil })
+	// Frontier checking discovers bodies on demand; eagerly collecting checked bodies
+	// repeats work and retains call lists for declarations the queue never reaches.
+	if library_body_checker == unsafe { nil } && body_ids.len >= min_eager_markused_bodies
+		&& (!use_prepared || markused_can_parallel_precollect(&collector))
+		&& (!tc.skips_library_bodies || a.worker_count() > 0) {
+		mut checked_ids := []int{}
+		mut checked_modules := []string{}
+		mut checked_import_contexts := []int{}
+		body_slots = []i32{len: body_ids.len}
+		if tc.skips_library_bodies {
+			for i, id in body_ids {
+				node := a.node(flat.NodeId(id))
+				file := if source := a.source_files[node.pos.id] { source.name } else { '' }
+				if tc.skips_library_body_in_file(*node, file, body_modules[i]) {
+					body_slots[i] = -1
+					continue
+				}
+				body_slots[i] = i32(checked_ids.len)
+				checked_ids << id
+				checked_modules << body_modules[i]
+				checked_import_contexts << body_import_contexts[i]
+			}
+		} else {
+			for i in 0 .. body_ids.len {
+				body_slots[i] = i32(i)
+			}
+		}
+		collect_ids := if tc.skips_library_bodies { checked_ids } else { body_ids }
+		collect_modules := if tc.skips_library_bodies { checked_modules } else { body_modules }
+		collect_import_contexts := if tc.skips_library_bodies {
+			checked_import_contexts
+		} else {
+			body_import_contexts
+		}
+		precollect = start_precollect_body_calls(collector, collect_ids, collect_modules,
+			collect_import_contexts, true)
+	}
+	// With scoped pool workers the collection is still running here. The roots
+	// below do not read its results, so they are seeded meanwhile; the pieces
+	// fork `tc` on the pool threads, so this thread queries a fork of its own
+	// until they are done. A fork answers every query as `tc` does.
+	precollect_async := !isnil(precollect) && precollect.is_async()
+	precollect_started_us := mu_sw.elapsed().microseconds()
+	mut seed_tc := unsafe { tc }
+	mut seed_collector := collector
+	if precollect_async {
+		seed_tc = tc.fork_for_parallel_transform(a)
+		seed_tc.share_ierror_impl_names_from(tc)
+		seed_collector = collector.fork_with_tc(seed_tc)
+	}
+	// The roots below are seeded while the pool collects bodies (see above), so
+	// they query `seed_tc` like the roots that follow them.
 	// BFS from main
 	mut used := map[string]bool{}
 	used.reserve(u32(fn_decls.len))
@@ -562,18 +843,20 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	reachable_modules := if use_prepared {
 		map[string]bool{}
 	} else {
-		markused_reachable_modules(a, tc)
+		markused_reachable_modules(a, seed_tc)
 	}
 	queue << 'main'
 	used['main'] = true
 	if cache_mode {
 		// Cached bodies can call an interface without exposing that call in their
 		// declaration header. Keep the program's implementations and their callees.
-		for iface_name in tc.interface_names.keys() {
-			iface_id := flat.source_type_id(iface_name)
-			for method in tc.interface_abstract_method_names(iface_id) {
-				key := tc.interface_method_signature_key(iface_id, method) or { continue }
-				if (tc.fn_type_files[key] or { '' }).ends_with('.vh') {
+		for iface_name_source_id in seed_tc.interface_names.keys() {
+			iface_name := flat.source_type_name(iface_name_source_id)
+			iface_id := iface_name_source_id
+			for method in seed_tc.interface_abstract_method_names(iface_id) {
+				key := seed_tc.interface_method_signature_key(iface_id, method) or { continue }
+				if cache_modules[iface_name.all_before_last('.')]
+					|| (seed_tc.fn_type_files[key] or { '' }).ends_with('.vh') {
 					enqueue('${iface_name}.${method}', mut used, mut queue)
 				}
 			}
@@ -581,9 +864,9 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 		// Cached IError dispatchers name every implementer's methods, even when
 		// their callers have no body in the warm AST. Cgen emits these methods,
 		// so retain their transformations and the helpers their bodies call.
-		for impl_source_id in tc.ierror_impl_names() {
+		for impl_source_id in seed_tc.ierror_impl_names() {
 			for method in ['msg', 'code'] {
-				for alias in interface_implementer_method_aliases(impl_source_id, method, tc) {
+				for alias in interface_implementer_method_aliases(impl_source_id, method, seed_tc) {
 					enqueue(alias, mut used, mut queue)
 				}
 			}
@@ -598,9 +881,9 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 		}
 		// The `_result` destructor names every IError implementer's destructor, with no
 		// source-AST call site to follow. The branch below emits it too, so root them here.
-		ierror_destructor := if tc.autofree_mode { 'free' } else { 'drop' }
-		for impl_source_id_2 in tc.ierror_impl_names() {
-			for alias in interface_implementer_method_aliases(impl_source_id_2, ierror_destructor, tc) {
+		ierror_destructor := if seed_tc.autofree_mode { 'free' } else { 'drop' }
+		for impl_source_id_2 in seed_tc.ierror_impl_names() {
+			for alias in interface_implementer_method_aliases(impl_source_id_2, ierror_destructor, seed_tc) {
 				enqueue(alias, mut used, mut queue)
 			}
 		}
@@ -613,7 +896,7 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	} else {
 		enqueue_auto_roots(a, fn_decls, reachable_modules, mut used, mut queue)
 	}
-	enqueue_implicit_global_container_roots(a, tc, fn_decls, fn_decl_lists, mut used, mut queue)
+	enqueue_implicit_global_container_roots(a, seed_tc, fn_decls, fn_decl_lists, mut used, mut queue)
 	for root in marked_roots {
 		enqueue(root, mut used, mut queue)
 	}
@@ -647,7 +930,7 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	}
 	// Exported functions are externally reachable even when the input has no V
 	// entry point (for example `-is_o` modules called from C).
-	enqueue_export_roots(a, tc, mut used, mut queue)
+	enqueue_export_roots(a, seed_tc, mut used, mut queue)
 	if trivial_literal_output {
 		// Bounds-checking helpers are part of the generated C prelude even when the
 		// user program only prints a literal. Their diagnostics stringify indexes
@@ -665,7 +948,7 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 		}
 	}
 	if !trivial_literal_output {
-		enqueue_veb_handler_roots(a, tc, mut used, mut queue)
+		enqueue_veb_handler_roots(a, seed_tc, mut used, mut queue)
 		enqueue_test_file_roots(a, test_files, mut used, mut queue)
 		for seed in library_seeds {
 			queue << seed
@@ -686,7 +969,7 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 			used[seed] = true
 		}
 		mut runtime_seeds := lowered_runtime_seeds.clone()
-		if !tc.nofloat && !reachable_runtime_helpers {
+		if !seed_tc.nofloat && !reachable_runtime_helpers {
 			runtime_seeds << float_runtime_seeds
 		}
 		for seed in runtime_seeds {
@@ -732,9 +1015,9 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 			}
 			enqueue(helper, mut used, mut queue)
 		}
-		for type_name_id in tc.ownership_drop_type_names() {
+		for type_name_id in seed_tc.ownership_drop_type_names() {
 			type_name := flat.source_type_name(type_name_id)
-			method := if tc.autofree_mode { '${type_name}.free' } else { '${type_name}.drop' }
+			method := if seed_tc.autofree_mode { '${type_name}.free' } else { '${type_name}.drop' }
 			enqueue(method, mut used, mut queue)
 			lowered := markused_c_name(method)
 			if lowered != method {
@@ -748,19 +1031,19 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	}
 	// Cached module objects can call generated enum stringifiers from bodies that
 	// are intentionally absent from their public headers. Keep those program-level
-	// helpers even when no visible caller remains in the warm-cache AST.
+	// helpers even when no visible caller remains in the warm-cache AST. Their enums
+	// can belong to dependencies reloaded from source, not just cached headers.
 	for type_name in cached_header_enum_str_roots {
-		enqueue_enum_str_method(type_name, '', tc, mut used, mut queue)
+		enqueue_enum_str_method(type_name, '', seed_tc, mut used, mut queue)
 	}
 	for name in cache_roots {
 		enqueue(name, mut used, mut queue)
 	}
-	for name in c_interface_roots {
-		enqueue(name, mut used, mut queue)
-	}
-	if a.nodes.any(it.kind == .debugger_stmt) {
+	// Only the parser makes debugger statements before this pass, and it counts
+	// them: without one there is no need to read the kind of every node.
+	if a.debugger_stmts > 0 && markused_has_node_kind(a, .debugger_stmt) {
 		enqueue('debug.Debugger.interact', mut used, mut queue)
-		enqueue_debugger_custom_str_methods(tc, mut used, mut queue)
+		enqueue_debugger_custom_str_methods(seed_tc, mut used, mut queue)
 	}
 	// Trace calls are injected by Cgen after AST reachability has been computed,
 	// so retain their two runtime entry points whenever the debug module exists.
@@ -799,99 +1082,12 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	mut in_cg := 0
 	mut not_in_cg := 0
 	mut total_callees := 0
-	has_entry_main := markused_has_entry_main_indexed(a, tc)
-	auto_str_skipped_fields := if reachable_runtime_helpers || !has_entry_main {
-		markused_auto_str_skipped_fields(a)
-	} else {
-		map[u32]&MarkusedSkippedFields{}
-	}
-	collector := CallCollector{
-		a:                     a
-		tc:                    tc
-		receiver_method_cache: &MarkusedMethodCache{}
-		local_walk_scratch:    &MarkusedLocalWalkScratch{}
-		decl_name_cache:       &DeclNameCache{}
-
-		source_type_cache:                &SourceTypeCache{}
-		default_calls:                    &StructDefaultCalls{}
-		fn_decls:                         fn_decls
-		fn_suffixes:                      fn_name_suffixes
-		struct_decls:                     struct_decls
-		const_decls:                      const_decls
-		const_suffixes:                   const_name_suffixes
-		const_suffixes_complete:          true
-		import_contexts:                  import_contexts
-		selective_alias_targets:          if detect_reachable_generics {
-			markused_selective_alias_targets(tc)
-		} else {
-			map[string][]u32{}
-		}
-		iface_param_gate:                 if detect_reachable_generics {
-			markused_interface_param_gate(tc)
-		} else {
-			map[string]bool{}
-		}
-		generic_type_bases:               generic_type_bases
-		generic_calls:                    if detect_reachable_generics {
-			markused_generic_calls(a, tc, fn_decls)
-		} else {
-			unsafe { nil }
-		}
-		auto_str_skipped_fields:          auto_str_skipped_fields
-		detect_generics:                  detect_reachable_generics
-		body_checker_edges_authoritative: use_prepared && !detect_reachable_generics
-	}
-	// Precollect every body's call/initializer-ref lists up front (across
-	// threads when available): the BFS below then only does the cheap
-	// name-resolution work. Collecting inline used to serialize ~80% of
-	// markused's time inside the BFS loop. Keep skipped library bodies out of
-	// the eager pass, and collect reached bodies inline when there are no workers.
-	if tc.verbose {
-		eprintln('  [ttime] mu decl scan       ${f64(mu_sw.elapsed().microseconds()) / 1000.0:7.2f} ms')
-		mu_sw.restart()
-	}
-	mut body_index := map[int]int{}
-	mut body_results := []BodyCalls{}
-	if body_ids.len >= min_eager_markused_bodies
-		&& (!tc.skips_library_bodies || a.worker_count() > 0) {
-		mut checked_ids := []int{}
-		mut checked_modules := []string{}
-		mut checked_import_contexts := []int{}
-		if tc.skips_library_bodies {
-			for i, id in body_ids {
-				node := a.node(flat.NodeId(id))
-				file := if source := a.source_files[node.pos.id] { source.name } else { '' }
-				if tc.skips_library_body_in_file(*node, file, body_modules[i]) {
-					continue
-				}
-				checked_ids << id
-				checked_modules << body_modules[i]
-				checked_import_contexts << body_import_contexts[i]
-			}
-		}
-		collect_ids := if tc.skips_library_bodies { checked_ids } else { body_ids }
-		collect_modules := if tc.skips_library_bodies { checked_modules } else { body_modules }
-		collect_import_contexts := if tc.skips_library_bodies {
-			checked_import_contexts
-		} else {
-			body_import_contexts
-		}
-		for i, id in collect_ids {
-			body_index[id] = i
-		}
-		body_results = precollect_body_calls(collector, collect_ids, collect_modules, collect_import_contexts)
-	}
-	if tc.verbose {
-		eprintln('  [ttime] mu precollect      ${f64(mu_sw.elapsed().microseconds()) / 1000.0:7.2f} ms (bodies: ${body_ids.len})')
-		mu_sw.restart()
-	}
 	needs_closure_runtime := if reachable_runtime_helpers {
-		a.nodes.any(it.kind == .import_decl && it.value == 'builtin.closure'
-			&& it.typ_text() != '__v3_builtin_closure_runtime')
+		markused_has_closure_runtime_import(a)
 	} else if use_prepared && prepared.needs_closure_runtime {
 		true
 	} else {
-		markused_program_needs_closure_runtime(a, tc)
+		markused_program_needs_closure_runtime(a, seed_tc)
 	}
 	mut reachable_helper_scan := RuntimeHelpersScan{}
 	mut runtime_helper_seen := []bool{}
@@ -907,7 +1103,7 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 			reachable_helper_scan.deferred_closure_mask = []bool{len: a.nodes.len}
 			for idx in tc.top_level_idx {
 				node := a.nodes[idx]
-				if markused_is_builtin_closure_global(a, tc, node) {
+				if markused_is_builtin_closure_global(a, seed_tc, node) {
 					runtime_helper_subtree(a, flat.NodeId(idx), mut reachable_helper_scan.deferred_closure_mask,
 						mut runtime_helper_stack, mut runtime_helper_nodes)
 					reachable_helper_scan.deferred_closure_nodes << runtime_helper_nodes.nodes[..runtime_helper_nodes.size]
@@ -915,10 +1111,10 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 			}
 		}
 		body_nodes := runtime_helper_body_mask(a, body_ids)
-		reachable_helper_scan.enqueue_nodes(a, tc, []int{}, body_nodes, '', map[string]string{}, mut used, mut queue)
+		reachable_helper_scan.enqueue_nodes(a, seed_tc, []int{}, body_nodes, '', map[string]string{}, mut used, mut queue)
 		runtime_helper_seen = []bool{len: a.nodes.len}
 	} else if !rt_scan_parallel && !trivial_literal_output {
-		enqueue_detected_runtime_helpers(a, tc, mut used, mut queue)
+		enqueue_detected_runtime_helpers(a, seed_tc, mut used, mut queue)
 	}
 	if !trivial_literal_output && needs_closure_runtime {
 		enqueue('closure.closure_init', mut used, mut queue)
@@ -926,21 +1122,21 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 		enqueue('closure.closure_try_destroy', mut used, mut queue)
 	}
 	if !trivial_literal_output {
-		enqueue_function_value_selectors(a, collector, fn_decls, has_entry_main, mut used, mut queue)
+		enqueue_function_value_selectors(a, seed_collector, fn_decls, has_entry_main, mut used, mut queue)
 	}
 	// Methods used as values (`recv.method` passed as a callback) are reachable only
 	// through a wrapper cgen generates later. The checker records them per enclosing
 	// function in `method_values_by_fn`; they are seeded inside the BFS below (only when
 	// that function is reached), so an unreachable function's method value never forces an
 	// otherwise-unused specialization to be transformed/emitted.
-	mut uses_generics := enqueue_initializer_calls(a, collector, fn_decls, fn_decl_lists, mut used, mut
+	mut uses_generics := enqueue_initializer_calls(a, seed_collector, fn_decls, fn_decl_lists, mut used, mut
 		queue, false)
-	uses_generics = enqueue_top_level_calls(a, collector, fn_decls, fn_decl_lists, has_entry_main, mut
+	uses_generics = enqueue_top_level_calls(a, seed_collector, fn_decls, fn_decl_lists, has_entry_main, mut
 		used, mut queue, uses_generics)
 	// Interface method values and other roots can enter the queue as abstract
 	// dispatch keys that have no function declaration of their own. Seed their
 	// concrete implementations before the declaration-driven BFS skips those keys.
-	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut reachable_helper_scan.interface_dispatch_methods)
+	enqueue_used_interface_dispatch_implementers(seed_tc, mut used, mut queue, mut reachable_helper_scan.interface_dispatch)
 	// Interface dispatch reachability: calling an interface method `Foo.m` may
 	// dispatch to any concrete `T.m` for a type `T` that implements `Foo`. Those
 	// concrete methods are only referenced from the generated dispatch switch, so
@@ -967,7 +1163,6 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	// (fixed during the BFS) and the interface-dispatch tail only on
 	// (module, callee), so each needs to run once. enqueue() is idempotent, so
 	// skipping a repeat performs no fewer markings.
-	mut safe_alias_done := map[string]bool{}
 	mut iface_tail_done := map[string]bool{}
 	// Qualified callees whose whole processing above is independent of the
 	// calling module, once it ran for one caller: a declared function marked
@@ -978,10 +1173,94 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 	settle_callees := !collector.detect_generics && !detect_reachable_generics
 	mut processed_module_calls := map[string]&ModuleCalls{}
 	mut call_signature_count := tc.fn_ret_types.len
-	safe_alias_done.reserve(u32(fn_decls.len))
-	iface_tail_done.reserve(u32(fn_decls.len))
+	// A declared callee keeps the three states above, and its per-module mark, in
+	// arrays indexed by its key number instead (see add_fn_decl_info): nearly every
+	// callee is one, and hashing its name for each of them dominated this walk.
+	// The maps hold the names that are not declaration keys.
+	key_count := fn_decls.len
+	key_words := (key_count + 63) >> 6
+	mut key_flags := []u8{len: key_count}
+	// Without generic detection the calls of a body arrive with their key numbers:
+	// a checker dependency through `symbol_keys`, indexed by its symbol id (0 = not
+	// looked up yet), a collected call through BodyCalls.call_keys. A dependency
+	// that is settled, or already resolved for the calling module, is dropped by
+	// number before its name is even read.
+	keyed_calls := settle_callees
+	mut symbol_keys := []i32{len: if keyed_calls { 65_536 } else { 0 }}
+	mut call_keys := []i32{cap: 128}
+	mut call_symbols := []types.SymbolId{cap: 128}
+	mut last_module_name := ''
+	mut last_module_calls := &ModuleCalls(unsafe { nil })
+	// The last dot segment of every interface and alias name. A call can only
+	// dispatch through an interface when its receiver ends in one of them (see
+	// the interface tail of the walk). Trusted while both tables keep their size.
+	mut iface_receiver_segments := map[string]bool{}
+	for iface_id, _ in tc.interface_names {
+		iface_receiver_segments[flat.source_type_name(iface_id).all_after_last('.')] = true
+	}
+	for alias_id, _ in tc.type_aliases.ids {
+		iface_receiver_segments[flat.source_type_name(alias_id).all_after_last('.')] = true
+	}
+	iface_receiver_tables_len := tc.interface_names.len + tc.type_aliases.ids.len
+	seeds_done_us := mu_sw.elapsed().microseconds()
+	// The calls of the constant initializers that reached bodies refer to, by the
+	// node of the initializer, where they were collected ahead of the walk.
+	mut const_ref_calls := map[int][]string{}
+	if precollect_async {
+		// The pool threads are still collecting bodies and this thread has
+		// nothing to seed any more. As long as pieces are waiting it does work the
+		// walk would otherwise do alone: it collects the calls of the constant
+		// initializers, numbers the checker dependencies of the bodies, and then
+		// takes pieces itself.
+		for _, info in const_decls {
+			if !precollect.pool_busy() {
+				break
+			}
+			expr := int(info.expr_id)
+			if expr in const_ref_calls {
+				continue
+			}
+			mut ref_calls := []string{cap: 8}
+			seed_collector.collect_calls(a.node(info.expr_id), info.module, seed_collector.imports(info.import_context),
+				'', u32(0), mut ref_calls)
+			const_ref_calls[expr] = ref_calls
+		}
+		if keyed_calls {
+			for body_pos, body_id in body_ids {
+				if body_pos & 63 == 0 && !precollect.pool_busy() {
+					break
+				}
+				// `tc` is only read here: the dependency graph and the symbol
+				// names are fixed, and a fork has neither.
+				for dependency in tc.direct_dependency_ids(body_id) {
+					symbol := int(dependency)
+					if symbol >= symbol_keys.len {
+						symbol_keys << []i32{len: symbol + 1 - symbol_keys.len + 4096}
+					}
+					if symbol_keys[symbol] == 0 {
+						symbol_keys[symbol] = if info := fn_decls[tc.frozen_symbol_name(dependency)] {
+							info.key_id + 1
+						} else {
+							i32(-1)
+						}
+					}
+				}
+			}
+		}
+		precollect.help()
+	}
+	if !isnil(precollect) {
+		body_results = precollect.finish()
+	}
 	if tc.verbose {
-		eprintln('  [ttime] mu seeds           ${f64(mu_sw.elapsed().microseconds()) / 1000.0:7.2f} ms')
+		precollect_us := if precollect_async {
+			mu_sw.elapsed().microseconds()
+		} else {
+			precollect_started_us
+		}
+		overlapped := if precollect_async { ' (overlapped)' } else { '' }
+		eprintln('  [ttime] mu precollect      ${f64(precollect_us) / 1000.0:7.2f} ms (bodies: ${body_ids.len})')
+		eprintln('  [ttime] mu seeds           ${f64(seeds_done_us - precollect_started_us) / 1000.0:7.2f} ms${overlapped}')
 		mu_sw.restart()
 	}
 	mut qi := 0
@@ -1166,36 +1445,92 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 				}
 			}
 			calls.clear()
+			call_keys.clear()
+			call_symbols.clear()
 			initializer_refs.clear()
-			// Direct source-level call and function-value edges are authoritative:
-			// the checker recorded them with the exact file/import/type context.
-			// The body collector below remains responsible for implicit helpers
-			// introduced by lowering and for unresolved compatibility fallbacks.
-			for dependency in tc.direct_dependency_ids(node_key) {
-				calls << tc.frozen_symbol_name(dependency)
-			}
 			// The checker's dependency edges only cover source-level calls. Implicit
 			// helpers introduced by lowering (array bounds checks, `array__get`,
 			// `v_ni_index`, ...) are discovered solely by the body collector, so it must
 			// run for correctness regardless of generics detection; only the generics
 			// bookkeeping below is gated.
-			if body_i := body_index[node_key] {
-				body := body_results[body_i]
-				calls << body.calls
-				initializer_refs << body.refs
-				if detect_reachable_generics {
-					uses_generics = uses_generics || body.uses_generics
-				}
+			mut body := BodyCalls{}
+			body_slot := if fn_info.body_idx >= 0 && fn_info.body_idx < body_slots.len {
+				body_slots[fn_info.body_idx]
+			} else {
+				i32(-1)
+			}
+			if body_slot >= 0 {
+				body = body_results[body_slot]
 			} else {
 				// Not precollected (no eager pass, or not part of that decl set) —
 				// collect inline.
 				node := a.node(fn_info.node_id)
-				body := collector.collect_body_with_generic_detection(node, fn_info.module, collector.imports(fn_info.import_context), detect_reachable_generics && !uses_generics)
-				calls << body.calls
-				initializer_refs << body.refs
-				if detect_reachable_generics {
-					uses_generics = uses_generics || body.uses_generics
+				body = collector.collect_body_with_generic_detection(node, fn_info.module, collector.imports(fn_info.import_context), detect_reachable_generics && !uses_generics)
+			}
+			initializer_refs << body.refs
+			if detect_reachable_generics {
+				uses_generics = uses_generics || body.uses_generics
+			}
+			for initializer_ref in initializer_refs {
+				enqueue_initializer_ref_calls(a, collector, fn_decls, fn_decl_lists, initializer_ref,
+					const_ref_calls, mut processed_initializer_refs, mut initializer_calls, mut
+					used, mut queue)
+			}
+			// Complete callee resolution depends only on its name and caller
+			// module. A short-name fallback suppressed by a qualified sibling
+			// remains uncached: another body may need its broader candidate set.
+			if call_signature_count != tc.fn_ret_types.len {
+				processed_module_calls.clear()
+				call_signature_count = tc.fn_ret_types.len
+				last_module_calls = unsafe { nil }
+			}
+			// Bodies of one module mostly follow each other; their module names are
+			// then the same string.
+			if isnil(last_module_calls) || last_module_name.len != fn_info.module.len
+				|| last_module_name.str != fn_info.module.str {
+				last_module_calls = processed_module_calls[fn_info.module] or {
+					fresh := &ModuleCalls{
+						key_bits: []u64{len: key_words}
+					}
+					processed_module_calls[fn_info.module] = fresh
+					fresh
 				}
+				last_module_name = fn_info.module
+			}
+			mut module_calls := last_module_calls
+			// Direct source-level call and function-value edges are authoritative:
+			// the checker recorded them with the exact file/import/type context.
+			// The body collector above remains responsible for implicit helpers
+			// introduced by lowering and for unresolved compatibility fallbacks.
+			if keyed_calls {
+				for dependency in tc.direct_dependency_ids(node_key) {
+					symbol_key := if int(dependency) < symbol_keys.len {
+						symbol_keys[int(dependency)]
+					} else {
+						i32(0)
+					}
+					if symbol_key > 0 && (key_flags[symbol_key - 1] & markused_key_settled != 0
+						|| module_calls.has_key(symbol_key - 1)) {
+						// What the loop below would skip first.
+						continue
+					}
+					calls << tc.frozen_symbol_name(dependency)
+					call_keys << symbol_key
+					call_symbols << dependency
+				}
+				calls << body.calls
+				if body.call_keys.len == body.calls.len {
+					call_keys << body.call_keys
+				} else {
+					for _ in 0 .. body.calls.len {
+						call_keys << i32(0)
+					}
+				}
+			} else {
+				for dependency in tc.direct_dependency_ids(node_key) {
+					calls << tc.frozen_symbol_name(dependency)
+				}
+				calls << body.calls
 			}
 			mut unique_call_count := calls.len
 			if detect_reachable_generics {
@@ -1213,38 +1548,60 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 					unique_call_count++
 				}
 			}
-			for initializer_ref in initializer_refs {
-				enqueue_initializer_ref_calls(a, collector, fn_decls, fn_decl_lists, initializer_ref, mut
-					processed_initializer_refs, mut initializer_calls, mut used, mut queue)
-			}
 			total_callees += unique_call_count
-			// Complete callee resolution depends only on its name and caller
-			// module. A short-name fallback suppressed by a qualified sibling
-			// remains uncached: another body may need its broader candidate set.
-			if call_signature_count != tc.fn_ret_types.len {
-				processed_module_calls.clear()
-				call_signature_count = tc.fn_ret_types.len
-			}
-			mut module_calls := processed_module_calls[fn_info.module] or {
-				fresh := &ModuleCalls{}
-				processed_module_calls[fn_info.module] = fresh
-				fresh
-			}
 			for call_idx in 0 .. unique_call_count {
 				callee := calls[call_idx]
-				if settle_callees && settled_callees[callee] {
-					continue
+				// The key number + 1 of a declared callee, or -1.
+				mut callee_key := if keyed_calls { call_keys[call_idx] } else { i32(0) }
+				mut callee_info := FnDeclInfo{}
+				mut has_callee_info := false
+				if callee_key == 0 {
+					if info := fn_decls[callee] {
+						callee_info = info
+						has_callee_info = true
+						callee_key = info.key_id + 1
+					} else {
+						callee_key = -1
+					}
+					if call_idx < call_symbols.len {
+						symbol := int(call_symbols[call_idx])
+						if symbol >= symbol_keys.len {
+							symbol_keys << []i32{len: symbol + 1 - symbol_keys.len + 4096}
+						}
+						symbol_keys[symbol] = callee_key
+					}
 				}
-				if module_calls.names[callee] {
-					continue
+				key_idx := int(callee_key) - 1
+				if key_idx >= 0 {
+					if settle_callees && key_flags[key_idx] & markused_key_settled != 0 {
+						continue
+					}
+					if module_calls.has_key(key_idx) {
+						continue
+					}
+				} else {
+					if settle_callees && settled_callees[callee] {
+						continue
+					}
+					if module_calls.names[callee] {
+						continue
+					}
 				}
 				if !valid_symbol_name(callee) {
-					module_calls.names[callee] = true
+					if key_idx >= 0 {
+						module_calls.add_key(key_idx)
+					} else {
+						module_calls.names[callee] = true
+					}
 					continue
 				}
 				if collector.detect_generics
 					&& collector.is_generic_index_overload_call(callee, fn_info.module) {
-					module_calls.names[callee] = true
+					if key_idx >= 0 {
+						module_calls.add_key(key_idx)
+					} else {
+						module_calls.names[callee] = true
+					}
 					enqueue(callee, mut used, mut queue)
 					lowered := markused_c_name(callee)
 					if lowered != callee {
@@ -1254,7 +1611,11 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 					continue
 				}
 				if markused_generated_c_helper_name(callee) {
-					module_calls.names[callee] = true
+					if key_idx >= 0 {
+						module_calls.add_key(key_idx)
+					} else {
+						module_calls.names[callee] = true
+					}
 					for alias in markused_generated_c_helper_aliases(callee) {
 						enqueue(alias, mut used, mut queue)
 					}
@@ -1263,7 +1624,7 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 				mut found_direct := false
 				// Marked as a declared function, independently of the caller.
 				mut found_declared := false
-				if callee_info := fn_decls[callee] {
+				if key_idx >= 0 {
 					found_direct = true
 					found_declared = true
 					if enqueue(callee, mut used, mut queue) {
@@ -1271,10 +1632,17 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 							eprintln('main: all_fns hit: "${callee}"')
 						}
 					}
-					if !safe_alias_done[callee] {
-						safe_alias_done[callee] = true
-						add_safe_decl_alias(callee, callee_info, fn_info.module, fn_decl_lists, a, mut
-							used, mut queue)
+					if key_flags[key_idx] & markused_key_alias_done == 0 {
+						key_flags[key_idx] |= markused_key_alias_done
+						if !has_callee_info {
+							callee_info = fn_decls[callee] or { FnDeclInfo{} }
+						}
+						// A key that is the own name of its only declaration has no
+						// alias to add (see add_safe_decl_alias).
+						if callee_info.key_multi || !callee_info.key_exact {
+							add_safe_decl_alias(callee, callee_info, fn_info.module, fn_decl_lists, a, mut
+								used, mut queue)
+						}
 					}
 				} else if callee in tc.fn_ret_types {
 					found_direct = true
@@ -1284,6 +1652,9 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 							eprintln('main: resolved hit: "${callee}"')
 						}
 					}
+				} else if reachable_runtime_helpers
+					&& enqueue_generated_enum_str_call(callee, fn_info.module, tc, mut used, mut queue) {
+					found_direct = true
 				} else if markused_is_interface_dispatch_call(callee, fn_info.module, tc) {
 					found_direct = true
 					enqueue(callee, mut used, mut queue)
@@ -1307,25 +1678,52 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 							}
 						}
 					}
+				} else if key_idx >= 0 {
+					module_calls.add_key(key_idx)
 				} else {
 					module_calls.names[callee] = true
 				}
-				if !detect_reachable_generics {
+				if !detect_reachable_generics && key_idx < 0 {
 					module_calls.names[callee] = true
 				}
 				// Qualified call names resolve independently of the caller's module.
 				// Reuse the call itself as the cache key and avoid allocating the
 				// composite module key on the overwhelmingly common exact path.
-				iface_tail_key := if callee.index_u8(`.`) >= 0 {
-					callee
+				callee_last_dot := callee.last_index_u8(`.`)
+				mut iface_tail_pending := false
+				if key_idx >= 0 && callee_last_dot >= 0 {
+					if settle_callees {
+						key_flags[key_idx] |= markused_key_settled
+					}
+					if key_flags[key_idx] & markused_key_iface_tail_done == 0 {
+						key_flags[key_idx] |= markused_key_iface_tail_done
+						iface_tail_pending = true
+					}
 				} else {
-					'${fn_info.module}\x01${callee}'
+					iface_tail_key := if callee_last_dot >= 0 {
+						callee
+					} else {
+						'${fn_info.module}\x01${callee}'
+					}
+					if settle_callees && found_declared && callee_last_dot >= 0 {
+						settled_callees[callee] = true
+					}
+					if !iface_tail_done[iface_tail_key] {
+						iface_tail_done[iface_tail_key] = true
+						iface_tail_pending = true
+					}
 				}
-				if settle_callees && found_declared && iface_tail_key == callee {
-					settled_callees[callee] = true
+				if iface_tail_pending && callee_last_dot >= 0
+					&& iface_receiver_tables_len == tc.interface_names.len + tc.type_aliases.ids.len
+					&& !markused_receiver_segment_in(callee, callee_last_dot, iface_receiver_segments) {
+					// The receiver of a dotted callee is an interface, an alias of
+					// one, or either of those once qualified by the calling module,
+					// only when such a name ends in its last segment. For any other
+					// receiver the tail below finds no interface and no implementer
+					// list, in whatever module the call is.
+					iface_tail_pending = false
 				}
-				if !iface_tail_done[iface_tail_key] {
-					iface_tail_done[iface_tail_key] = true
+				if iface_tail_pending {
 					mut iface_callee := callee
 					if normalized := interface_dispatch_dotted_name(callee, tc) {
 						iface_callee = normalized
@@ -1383,57 +1781,169 @@ fn mark_used_with_test_files(a &flat.FlatAst, tc &types.TypeChecker, test_files 
 		eprintln(suffix_hits.str())
 		eprintln('markused: total used: ${used.len}')
 	}
+	if !isnil(precollect) {
+		// `used` owns its keys; nothing else that outlives this pass names the
+		// collected call lists.
+		precollect.release()
+	}
 	if tc.verbose {
 		eprintln('  [ttime] mu bfs+tail        ${f64(mu_sw.elapsed().microseconds()) / 1000.0:7.2f} ms')
 	}
 	return used, uses_generics
 }
 
-// Each used dispatch method expands a fixed declaration graph during markused.
-// Remember completed methods while still discovering methods reached by later bodies.
-fn enqueue_used_interface_dispatch_implementers(tc &types.TypeChecker, mut used map[string]bool, mut queue []string, mut processed map[string]bool) bool {
-	mut added := false
-	for iface_name in tc.interface_names.keys() {
-		iface_name_id := flat.source_type_id(iface_name)
+// InterfaceDispatchScan remembers the dispatch keys of every abstract interface method,
+// and which methods already had their implementers enqueued. The checker is fixed during
+// markused and `used` only grows, so the keys are built once per scan.
+struct InterfaceDispatchScan {
+mut:
+	processed            map[string]bool
+	groups               []InterfaceDispatchGroup
+	ierror_keys          []string
+	built                bool
+	ierror_keys_enqueued bool
+	// used.len after the last call that found nothing new; an unchanged len means an unchanged set.
+	settled_used_len int = -1
+	// Every dispatch key of every method. A method can only become reached
+	// through one of these names entering `used`.
+	dispatch_keys map[string]bool
+	// used.len and queue.len when the last full scan started, or -1 before it.
+	scanned_used_len  int = -1
+	scanned_queue_len int
+}
+
+struct InterfaceDispatchGroup {
+	name_id   u32
+	is_ierror bool
+mut:
+	methods []InterfaceDispatchMethod
+	pending int
+}
+
+struct InterfaceDispatchMethod {
+	name      string
+	key       string
+	c_key     string
+	short_key string
+mut:
+	done bool
+}
+
+fn (mut scan InterfaceDispatchScan) build(tc &types.TypeChecker) {
+	scan.built = true
+	for iface_name_id in tc.interface_names.keys() {
+		iface_name := flat.source_type_name(iface_name_id)
+		is_ierror := markused_is_ierror_interface_name(iface_name_id)
+		if is_ierror {
+			for method in ['msg', 'code'] {
+				dispatch_key := '${iface_name}.${method}'
+				scan.ierror_keys << dispatch_key
+				scan.ierror_keys << markused_c_name(dispatch_key)
+			}
+		}
 		methods := tc.interface_abstract_method_names(iface_name_id)
 		if methods.len == 0 {
 			continue
 		}
-		mut used_methods := []string{cap: methods.len}
+		short_name := iface_name.all_after_last('.')
+		mut group := InterfaceDispatchGroup{
+			name_id:   iface_name_id
+			is_ierror: is_ierror
+			methods:   []InterfaceDispatchMethod{cap: methods.len}
+			pending:   methods.len
+		}
 		for method in methods {
 			dispatch_key := '${iface_name}.${method}'
-			if processed[dispatch_key] {
+			dispatch_method := InterfaceDispatchMethod{
+				name:      method
+				key:       dispatch_key
+				c_key:     markused_c_name(dispatch_key)
+				short_key: '${short_name}.${method}'
+			}
+			scan.dispatch_keys[dispatch_method.key] = true
+			scan.dispatch_keys[dispatch_method.c_key] = true
+			scan.dispatch_keys[dispatch_method.short_key] = true
+			group.methods << dispatch_method
+		}
+		scan.groups << group
+	}
+}
+
+// Each used dispatch method expands a fixed declaration graph during markused.
+// Remember completed methods while still discovering methods reached by later bodies.
+fn enqueue_used_interface_dispatch_implementers(tc &types.TypeChecker, mut used map[string]bool, mut queue []string, mut scan InterfaceDispatchScan) bool {
+	if !scan.built {
+		scan.build(tc)
+	}
+	start_len := used.len
+	if start_len == scan.settled_used_len {
+		return false
+	}
+	// A scan finds a method only once one of its dispatch keys is in `used`;
+	// keys that were there when the last scan started were all seen by it. When
+	// every name added since was also queued, as `enqueue` does, look for a
+	// dispatch key among those queued names before scanning every method again.
+	if scan.scanned_used_len >= 0
+		&& start_len - scan.scanned_used_len == queue.len - scan.scanned_queue_len {
+		mut reached_dispatch := false
+		for i in scan.scanned_queue_len .. queue.len {
+			if queue[i] in scan.dispatch_keys {
+				reached_dispatch = true
+				break
+			}
+		}
+		if !reached_dispatch {
+			// What a full scan from here would have found: nothing to add.
+			scan.settled_used_len = start_len
+			scan.scanned_used_len = start_len
+			scan.scanned_queue_len = queue.len
+			return false
+		}
+	}
+	scan.scanned_used_len = start_len
+	scan.scanned_queue_len = queue.len
+	mut added := false
+	for mut group in scan.groups {
+		if group.pending == 0 {
+			continue
+		}
+		mut used_methods := []int{}
+		for i, method in group.methods {
+			if method.done || scan.processed[method.key] {
 				continue
 			}
-			dispatch_c_key := markused_c_name(dispatch_key)
-			short_dispatch_key := '${iface_name.all_after_last('.')}.${method}'
-			if dispatch_key in used || dispatch_c_key in used || short_dispatch_key in used {
-				used_methods << method
+			if method.key in used || method.c_key in used || method.short_key in used {
+				used_methods << i
 			}
 		}
 		if used_methods.len == 0 {
 			continue
 		}
-		impls := if markused_is_ierror_interface_name(iface_name_id) {
+		impls := if group.is_ierror {
 			tc.ierror_impl_names()
 		} else {
-			markused_interface_impl_names(iface_name_id, tc)
+			markused_interface_impl_names(group.name_id, tc)
 		}
 		if impls.len == 0 {
 			continue
 		}
-		for method in used_methods {
+		for i in used_methods {
+			method_name := group.methods[i].name
 			for impl in impls {
-				for alias in interface_implementer_method_aliases(impl, method, tc) {
+				for alias in interface_implementer_method_aliases(impl, method_name, tc) {
 					if enqueue(alias, mut used, mut queue) {
 						added = true
 					}
 				}
-				enqueue_implicit_interface_str_helpers_for_impl(iface_name_id, method, impl, tc, mut used, mut queue)
+				enqueue_implicit_interface_str_helpers_for_impl(group.name_id, method_name,
+					impl, tc, mut used, mut queue)
 			}
-			processed['${iface_name}.${method}'] = true
+			scan.processed[group.methods[i].key] = true
+			group.methods[i].done = true
+			group.pending--
 		}
 	}
+	scan.settled_used_len = if used.len == start_len { start_len } else { -1 }
 	return added
 }
 
@@ -1496,36 +2006,33 @@ fn ensure_iface_impls(recv_id u32, cur_module string, tc &types.TypeChecker, mut
 }
 
 fn interface_name_for_receiver(recv_id u32, cur_module string, tc &types.TypeChecker) ?u32 {
-	recv := flat.source_type_name(recv_id)
-	if recv in tc.interface_names {
+	if recv_id in tc.interface_names {
 		return recv_id
 	}
-	if target_id := tc.type_aliases.type_id(recv) {
-		target := flat.source_type_name(target_id)
-		if target in tc.interface_names {
+	if target_id := tc.type_aliases.type_id(recv_id) {
+		if target_id in tc.interface_names {
 			return target_id
 		}
-		qtarget := tc.qualify_name(target)
+		qtarget := tc.qualify_type_name(target_id)
 		if qtarget in tc.interface_names {
-			return flat.source_type_id(qtarget)
+			return qtarget
 		}
 	}
-	if recv.contains('.') {
+	if flat.source_type_shape(recv_id).has(.dotted) {
 		return none
 	}
 	if cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
-		qname := '${cur_module}.${recv}'
+		qname := markused_qualify_source_type(cur_module, recv_id)
 		if qname in tc.interface_names {
-			return flat.source_type_id(qname)
+			return qname
 		}
 		if target_id := tc.type_aliases.type_id(qname) {
-			target := flat.source_type_name(target_id)
-			if target in tc.interface_names {
+			if target_id in tc.interface_names {
 				return target_id
 			}
-			qtarget := tc.qualify_name(target)
+			qtarget := tc.qualify_type_name(target_id)
 			if qtarget in tc.interface_names {
-				return flat.source_type_id(qtarget)
+				return qtarget
 			}
 		}
 	}
@@ -1545,18 +2052,17 @@ fn interface_dispatch_dotted_name(name string, tc &types.TypeChecker) ?string {
 		return none
 	}
 	recv := recv_c.replace('__', '.')
-	if recv in tc.interface_names {
+	recv_id := flat.source_type_existing_id(recv) or { return none }
+	if recv_id in tc.interface_names {
 		return '${recv}.${method}'
 	}
-	if target_source_id := tc.type_aliases.type_id(recv) {
-		target := flat.source_type_name(target_source_id)
-
-		if target in tc.interface_names {
-			return '${target}.${method}'
+	if target_source_id := tc.type_aliases.type_id(recv_id) {
+		if target_source_id in tc.interface_names {
+			return '${flat.source_type_name(target_source_id)}.${method}'
 		}
-		qtarget := tc.qualify_name(target)
-		if qtarget in tc.interface_names {
-			return '${qtarget}.${method}'
+		qtarget_id := tc.qualify_type_name(target_source_id)
+		if qtarget_id in tc.interface_names {
+			return '${flat.source_type_name(qtarget_id)}.${method}'
 		}
 	}
 	return none
@@ -1584,22 +2090,33 @@ fn add_candidate_suffix(mut suffixes map[string]bool, name string) {
 }
 
 fn markused_fn_decl_is_generic_template(node flat.Node, a &flat.FlatAst) bool {
-	if node.generic_params().len > 0 || node.value.contains('[') || node.typ_text().contains('generic') {
+	if node.generic_params().len > 0 || node.value.contains('[')
+		|| flat.source_type_query(node.typ).has(.generic_word) {
 		return true
 	}
 	for i in 0 .. node.children_count {
 		child := a.child_node(&node, i)
-		if child.kind == .param && child.typ_text().contains('generic') {
+		if child.kind == .param && flat.source_type_query(child.typ).has(.generic_word) {
 			return true
 		}
 	}
 	return false
 }
 
-fn add_fn_decl_info(mut fn_decls map[string]FnDeclInfo, mut fn_decl_lists map[string][]FnDeclInfo, name string, info FnDeclInfo) {
-	fn_decls[name] = info
+// add_fn_decl_info registers `info` under the key `name`. Every key gets a dense
+// number in registration order, shared by the records registered under it; the
+// reachability walk keeps its per-name state in arrays indexed by that number.
+// `key_exact` is fn_decl_key_is_exact_for_info for this key and declaration.
+fn add_fn_decl_info(mut fn_decls map[string]FnDeclInfo, mut fn_decl_lists map[string][]FnDeclInfo, name string, info FnDeclInfo, key_exact bool) {
 	mut infos := fn_decl_lists[name] or { []FnDeclInfo{} }
-	infos << info
+	keyed := FnDeclInfo{
+		...info
+		key_id:    if infos.len == 0 { i32(fn_decls.len) } else { infos[0].key_id }
+		key_exact: key_exact
+		key_multi: infos.len > 0
+	}
+	fn_decls[name] = keyed
+	infos << keyed
 	fn_decl_lists[name] = infos
 }
 
@@ -1699,6 +2216,24 @@ fn fn_decl_key_is_exact_for_info(name string, decl_name string, module_name stri
 	}
 	lowered := markused_c_name(qname)
 	return lowered != qname && name == lowered
+}
+
+// markused_receiver_segment_in reports whether `segments` has the last dot
+// segment of the receiver of the dotted name `name`, whose last dot is at
+// `last_dot`: `Type` for `mod.Type.method`.
+@[direct_array_access]
+fn markused_receiver_segment_in(name string, last_dot int, segments map[string]bool) bool {
+	mut start := last_dot
+	for start > 0 && name[start - 1] != `.` {
+		start--
+	}
+	return unsafe { name.substr_unsafe(start, last_dot) } in segments
+}
+
+// markused_fn_decl_key_is_exact is fn_decl_key_is_exact_for_info for a
+// declaration whose qualified name and its C name are already at hand.
+fn markused_fn_decl_key_is_exact(name string, qname string, lowered_qname string) bool {
+	return name == qname || (lowered_qname != qname && name == lowered_qname)
 }
 
 // add_safe_decl_alias enqueues the qualified and C names of the declaration that
@@ -1864,12 +2399,22 @@ fn enqueue_initializer_calls(a &flat.FlatAst, collector CallCollector, fn_decls 
 	return uses_generics
 }
 
-fn enqueue_initializer_ref_calls(a &flat.FlatAst, collector CallCollector, fn_decls map[string]FnDeclInfo, fn_decl_lists map[string][]FnDeclInfo, initializer_ref string, mut processed map[string]bool, mut calls []string, mut used map[string]bool, mut queue []string) {
+// enqueue_initializer_ref_calls marks the functions that the initializer of the
+// constant or global `initializer_ref` calls, once per name. `ready` holds the
+// calls of the initializers that were already collected, by initializer node.
+fn enqueue_initializer_ref_calls(a &flat.FlatAst, collector CallCollector, fn_decls map[string]FnDeclInfo, fn_decl_lists map[string][]FnDeclInfo, initializer_ref string, ready map[int][]string, mut processed map[string]bool, mut calls []string, mut used map[string]bool, mut queue []string) {
 	if initializer_ref in processed {
 		return
 	}
 	info := collector.const_decls[initializer_ref] or { return }
 	processed[initializer_ref] = true
+	if ready_calls := ready[int(info.expr_id)] {
+		for callee in ready_calls {
+			enqueue_initializer_callee(callee, info.module, fn_decls, fn_decl_lists, a, mut used, mut
+				queue)
+		}
+		return
+	}
 	calls.clear()
 	collector.collect_calls(a.node(info.expr_id), info.module, collector.imports(info.import_context), '', u32(0), mut calls)
 	for callee in calls {
@@ -1948,7 +2493,7 @@ fn markused_reachable_modules(a &flat.FlatAst, tc &types.TypeChecker) map[string
 	mut has_user_root := false
 	file_modules := markused_top_level_file_modules(a, tc)
 	for file_idx in tc.top_level_idx {
-		file_node := a.nodes[file_idx]
+		file_node := &a.nodes[file_idx]
 		if file_node.kind != .file {
 			continue
 		}
@@ -1966,7 +2511,7 @@ fn markused_reachable_modules(a &flat.FlatAst, tc &types.TypeChecker) map[string
 		mut imports := module_imports[module_name] or { []string{} }
 		if file_idx >= a.user_code_start || !markused_file_is_test(file_node.value) {
 			for i in 0 .. file_node.children_count {
-				child := a.child_node(&file_node, i)
+				child := a.child_node(file_node, i)
 				if child.kind == .import_decl && child.value.len > 0 {
 					imports << child.value
 				}
@@ -2212,6 +2757,19 @@ struct FnDeclInfo {
 	node_id        flat.NodeId
 	module         string
 	import_context int
+	// positional_params counts the declared params a call passes positionally;
+	// -1 when it was not computed with the declaration.
+	positional_params int = -1
+	// body_idx is the position of the declaration in the scan's body list, or -1
+	// for a record that no declaration scan built.
+	body_idx i32 = -1
+	// The fields below describe the key a declaration scan registered this record
+	// under (see add_fn_decl_info): the dense number of that key among the scan's
+	// keys, whether the key is the declaration's own qualified or C name, and
+	// whether an earlier declaration was registered under the same key.
+	key_id    i32
+	key_exact bool
+	key_multi bool
 }
 
 // StructDeclInfo stores struct decl info metadata used by markused.
@@ -2236,7 +2794,7 @@ pub struct PreparedMarkusedDecls {
 mut:
 	fn_decls                     map[string]FnDeclInfo
 	fn_decl_lists                map[string][]FnDeclInfo
-	struct_decls                 map[string]StructDeclInfo
+	struct_decls                 map[u32]StructDeclInfo
 	const_decls                  map[string]ConstDeclInfo
 	fn_name_suffixes             map[string]bool
 	const_name_suffixes          map[string]bool
@@ -2244,7 +2802,6 @@ mut:
 	import_contexts              []map[string]string
 	marked_roots                 []string
 	cached_header_enum_str_roots []u32
-	c_interface_roots            []string
 	auto_roots                   []string
 	body_ids                     []int
 	body_modules                 []string
@@ -2283,10 +2840,11 @@ pub fn (mut prepared PreparedMarkusedDecls) release() {
 }
 
 fn build_prepared_markused_declarations(a &flat.FlatAst, tc &types.TypeChecker) &PreparedMarkusedDecls {
+	has_cached_headers := tc.file_modules.keys().any(it.ends_with('.vh'))
 	mut result := &PreparedMarkusedDecls{
 		fn_decls:             map[string]FnDeclInfo{}
 		fn_decl_lists:        map[string][]FnDeclInfo{}
-		struct_decls:         map[string]StructDeclInfo{}
+		struct_decls:         map[u32]StructDeclInfo{}
 		const_decls:          map[string]ConstDeclInfo{}
 		fn_name_suffixes:     map[string]bool{}
 		const_name_suffixes:  map[string]bool{}
@@ -2335,19 +2893,20 @@ fn build_prepared_markused_declarations(a &flat.FlatAst, tc &types.TypeChecker) 
 		}
 		decl_module := tc.file_modules[decl_file] or { cur_module }
 		decl_import_context := import_context_by_file[decl_file] or { cur_import_context }
-		if node.kind == .enum_decl && decl_file.ends_with('.vh') {
-			result.cached_header_enum_str_roots << flat.source_type_id(qualify_fn(decl_module, node.value))
+		if node.kind == .enum_decl && has_cached_headers {
+			result.cached_header_enum_str_roots << markused_qualify_source_type(decl_module, node.source_value_id())
 		}
 		if node.kind == .struct_decl {
-			full_name := qualify_fn(decl_module, node.value)
+			name_id := node.source_value_id()
+			full_name := markused_qualify_source_type(decl_module, name_id)
 			info := StructDeclInfo{
 				node_id:        flat.NodeId(node_idx)
 				module:         decl_module
 				import_context: decl_import_context
 			}
 			result.struct_decls[full_name] = info
-			if node.value !in result.struct_decls {
-				result.struct_decls[node.value] = info
+			if name_id !in result.struct_decls {
+				result.struct_decls[name_id] = info
 			}
 			continue
 		}
@@ -2386,33 +2945,38 @@ fn build_prepared_markused_declarations(a &flat.FlatAst, tc &types.TypeChecker) 
 		has_dot := node.value.index_u8(`.`) >= 0
 		can_suffix_match := !markused_fn_decl_is_generic_template(node, a)
 		info := FnDeclInfo{
-			node_id:        flat.NodeId(node_idx)
-			module:         fn_decl_module
-			import_context: fn_decl_import_context
+			node_id:           flat.NodeId(node_idx)
+			module:            fn_decl_module
+			import_context:    fn_decl_import_context
+			positional_params: markused_positional_param_count(a, &node)
+			body_idx:          i32(result.body_ids.len - 1)
 		}
-		add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, node.value, info)
+		qname := qualify_fn(fn_decl_module, node.value)
+		lowered_name := markused_c_name(node.value)
+		lowered_qname := if qname != node.value { markused_c_name(qname) } else { lowered_name }
+		add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, node.value, info,
+			markused_fn_decl_key_is_exact(node.value, qname, lowered_qname))
 		if can_suffix_match {
 			add_candidate_suffix(mut result.fn_name_suffixes, node.value)
 		}
-		lowered_name := markused_c_name(node.value)
 		if lowered_name != node.value {
-			add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, lowered_name, info)
+			add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, lowered_name, info,
+				markused_fn_decl_key_is_exact(lowered_name, qname, lowered_qname))
 			if can_suffix_match {
 				add_candidate_suffix(mut result.fn_name_suffixes, lowered_name)
 			}
 		}
-		qname := qualify_fn(fn_decl_module, node.value)
 		if markused_fn_has_attribute(a, node_idx, 'markused') {
 			result.marked_roots << qname
 		}
 		if qname != node.value {
-			add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, qname, info)
+			add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, qname, info, true)
 			if can_suffix_match {
 				add_candidate_suffix(mut result.fn_name_suffixes, qname)
 			}
-			lowered_qname := markused_c_name(qname)
 			if lowered_qname != qname {
-				add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, lowered_qname, info)
+				add_fn_decl_info(mut result.fn_decls, mut result.fn_decl_lists, lowered_qname, info,
+					true)
 				if can_suffix_match {
 					add_candidate_suffix(mut result.fn_name_suffixes, lowered_qname)
 				}
@@ -2428,16 +2992,6 @@ fn build_prepared_markused_declarations(a &flat.FlatAst, tc &types.TypeChecker) 
 		if qname != node.value && qname.index_u8(`.`) >= 0 && can_suffix_match {
 			add_suffix_candidate(mut result.suffix_map, qname.all_after_last('.'), qname)
 		}
-		if fn_decl_module == 'c' && fn_decl_file.ends_with('/gen/c/interface.v') {
-			result.c_interface_roots << node.value
-			if qname != node.value {
-				result.c_interface_roots << qname
-			}
-			lowered_qname := markused_c_name(qname)
-			if lowered_qname != qname {
-				result.c_interface_roots << lowered_qname
-			}
-		}
 	}
 	reachable_modules := markused_reachable_modules(a, tc)
 	mut auto_used := map[string]bool{}
@@ -2449,7 +3003,7 @@ fn build_prepared_markused_declarations(a &flat.FlatAst, tc &types.TypeChecker) 
 fn markused_syntax_needs_closure_runtime(a &flat.FlatAst) bool {
 	for idx, node in a.nodes {
 		if (node.kind == .import_decl
-			&& (node.value == 'builtin.closure' || node.typ_text() == '__v3_builtin_closure_runtime'))
+			&& (node.value == 'builtin.closure' || node.typ == markused_source_type_closure_runtime))
 			|| node.kind == .fn_literal
 			|| (idx >= a.user_code_start && node.kind == .lambda_expr) {
 			return true
@@ -2470,7 +3024,7 @@ struct CallCollector {
 	default_calls     &StructDefaultCalls = unsafe { nil }
 	fn_decls          map[string]FnDeclInfo
 	fn_suffixes       map[string]bool
-	struct_decls      map[string]StructDeclInfo
+	struct_decls      map[u32]StructDeclInfo
 	const_decls       map[string]ConstDeclInfo
 	const_suffixes    map[string]bool
 	// True only when the declaration scan indexed every constant/global key.
@@ -2480,7 +3034,7 @@ struct CallCollector {
 	// Unqualified selective-import symbol -> all known alias targets. This is
 	// global because generic detection only needs to know whether any target
 	// requires monomorphization.
-	selective_alias_targets map[string][]u32
+	selective_alias_targets map[u32][]u32
 	// Gate set for collect_interface_boxed_generic_methods: every fn_param_types
 	// key with at least one interface-typed parameter, plus its post-'.' and
 	// post-'__' short spellings (see markused_interface_param_gate). Lets the
@@ -2489,7 +3043,7 @@ struct CallCollector {
 	iface_param_gate map[string]bool
 	// Includes scoped local declarations, which are intentionally absent from
 	// the checker's top-level generic declaration maps.
-	generic_type_bases map[string]bool
+	generic_type_bases map[u32]bool
 	generic_calls      &GenericCalls = unsafe { nil }
 	// Shared read-only metadata for every script stringification in this pass.
 	auto_str_skipped_fields map[u32]&MarkusedSkippedFields
@@ -2503,6 +3057,11 @@ struct CallCollector {
 	has_local_ident_visibility       bool
 	detect_generics                  bool
 	body_checker_edges_authoritative bool
+	// The last dot segment of every type alias name, for the collector that
+	// markused builds over a checked program (see markused_alias_name_suffixes).
+	alias_suffixes       map[string]bool
+	alias_suffix_count   int
+	alias_suffixes_built bool
 }
 
 fn (c &CallCollector) imports(context int) map[string]string {
@@ -2545,16 +3104,17 @@ fn markused_interface_param_gate(tc &types.TypeChecker) map[string]bool {
 	return gate
 }
 
-fn markused_selective_alias_targets(tc &types.TypeChecker) map[string][]u32 {
-	mut result := map[string][]u32{}
-	for key, candidates in tc.file_selective_imports {
-		name := key.all_after_last('\n')
-		for candidate in candidates {
-			target := tc.type_aliases.type_id(candidate) or { continue }
-			mut targets := result[name]
-			if target !in targets {
-				targets << target
-				result[name] = targets
+fn markused_selective_alias_targets(tc &types.TypeChecker) map[u32][]u32 {
+	mut result := map[u32][]u32{}
+	for _, info in tc.selective_import_files {
+		for name_id, candidates in info.selective_imports {
+			for candidate_id in candidates {
+				target := tc.type_aliases.type_id(candidate_id) or { continue }
+				mut targets := result[name_id]
+				if target !in targets {
+					targets << target
+					result[name_id] = targets
+				}
 			}
 		}
 	}
@@ -2633,7 +3193,7 @@ fn enqueue_export_roots(a &flat.FlatAst, tc &types.TypeChecker, mut used map[str
 fn enqueue_veb_handler_roots(a &flat.FlatAst, tc &types.TypeChecker, mut used map[string]bool, mut queue []string) {
 	// Most programs, including compiler self-hosts, do not import veb. Avoid
 	// parsing every function return type when its Result type is absent.
-	if !markused_type_name_known_in_module(tc, 'veb', 'Result') {
+	if !markused_type_name_known_in_module(tc, 'veb', flat.source_type_id('Result')) {
 		return
 	}
 	mut cur_module := ''
@@ -2659,15 +3219,15 @@ fn enqueue_veb_handler_roots(a &flat.FlatAst, tc &types.TypeChecker, mut used ma
 fn markused_fn_needs_implicit_veb_ctx(a &flat.FlatAst, tc &types.TypeChecker, cur_module string, node flat.Node) bool {
 	return markused_fn_returns_veb_result(tc, node) && markused_fn_has_receiver_param(a, node)
 		&& !markused_fn_receiver_type_is_context(a, node)
-		&& markused_type_name_known_in_module(tc, cur_module, 'Context')
+		&& markused_type_name_known_in_module(tc, cur_module, flat.source_type_id('Context'))
 }
 
 fn markused_fn_returns_veb_result(tc &types.TypeChecker, node flat.Node) bool {
-	if node.typ == flat.source_type_id('veb.Result') {
+	if node.typ == markused_source_type_veb_result {
 		return true
 	}
 	ret := tc.parse_type(node.typ)
-	return ret.source_type_id() == flat.source_type_id('veb.Result')
+	return ret.source_type_id() == markused_source_type_veb_result
 }
 
 fn markused_fn_has_receiver_param(a &flat.FlatAst, node flat.Node) bool {
@@ -2678,8 +3238,8 @@ fn markused_fn_has_receiver_param(a &flat.FlatAst, node flat.Node) bool {
 	if first.kind != .param || first.typ == 0 {
 		return false
 	}
-	receiver := node.value.all_before_last('.').all_after_last('.')
-	param_type := first.typ_text().trim_left('&').all_after_last('.')
+	receiver := flat.source_type_syntax(flat.source_type_syntax(node.source_value_id()).qualifier()).unqualified()
+	param_type := flat.source_type_syntax(flat.source_type_syntax(first.typ).pointer_raw_base()).unqualified()
 	return receiver == param_type
 }
 
@@ -2688,13 +3248,13 @@ fn markused_fn_receiver_type_is_context(a &flat.FlatAst, node flat.Node) bool {
 		return false
 	}
 	first := a.child_node(&node, 0)
-	return first.typ_text().trim_left('&').all_after_last('.') == 'Context'
+	return flat.source_type_syntax(flat.source_type_syntax(first.typ).pointer_raw_base()).unqualified() == flat.source_type_id('Context')
 }
 
-fn markused_type_name_known_in_module(tc &types.TypeChecker, module_name string, typ string) bool {
-	qtyp := qualify_fn(module_name, typ)
-	return tc.type_aliases.contains(qtyp) || qtyp in tc.structs || qtyp in tc.interface_names
-		|| qtyp in tc.enum_names || tc.sum_types.contains(qtyp)
+fn markused_type_name_known_in_module(tc &types.TypeChecker, module_name string, typ u32) bool {
+	qtyp_id := markused_qualify_source_type(module_name, typ)
+	return tc.type_aliases.contains(qtyp_id) || qtyp_id in tc.structs || qtyp_id in tc.interface_names
+		|| qtyp_id in tc.enum_names || tc.sum_types.contains(qtyp_id)
 }
 
 fn enqueue_test_file_roots(a &flat.FlatAst, test_files map[string]bool, mut used map[string]bool, mut queue []string) {
@@ -2844,8 +3404,12 @@ fn enqueue_main_module_roots(fn_decls map[string]FnDeclInfo, mut used map[string
 
 // is_auto_root_fn reports whether is auto root fn applies in markused.
 fn is_auto_root_fn(name string) bool {
-	short_name := name.all_after_last('.')
-	return short_name in ['init', 'builtin_init', 'cleanup']
+	// Compare the text after the last `.` in place: every declaration name is
+	// tested, and only a few end in one of these.
+	short_len := name.len - name.last_index_u8(`.`) - 1
+	return (short_len == 4 && name.ends_with('init'))
+		|| (short_len == 12 && name.ends_with('builtin_init'))
+		|| (short_len == 7 && name.ends_with('cleanup'))
 }
 
 fn markused_fn_has_attribute(a &flat.FlatAst, node_idx int, name string) bool {
@@ -2918,9 +3482,8 @@ mut:
 
 	channel_stringify_cache    map[string]&MarkusedTypeResults
 	ierror_equality_cache      map[u32]int
-	interface_dispatch_methods map[string]bool
+	interface_dispatch         InterfaceDispatchScan
 	map_type_cache             map[u32]int
-	unknown_map_type_cache     map[string]int
 	auto_str_skipped_fields    map[u32]&MarkusedSkippedFields
 	stringification_seen       map[string]&StringifiedTypes
 	stringification_node_count int
@@ -3046,10 +3609,11 @@ fn (mut scan RuntimeHelpersScan) enqueue_nodes(a &flat.FlatAst, tc &types.TypeCh
 		if scan.select_closure_runtime {
 			scan.direct_call_callees = []bool{len: a.nodes.len}
 			scan.assignment_targets = []bool{len: a.nodes.len}
-			for call in a.nodes {
+			for call_idx in 0 .. a.nodes.len {
+				call := unsafe { &a.nodes[call_idx] }
 				if call.kind in [.assign, .selector_assign, .index_assign]
 					&& call.children_count > 0 {
-					mut target := a.child(&call, 0)
+					mut target := a.child(call, 0)
 					for a.node(target).kind == .paren && a.node(target).children_count > 0 {
 						target = a.child(a.node(target), 0)
 					}
@@ -3058,7 +3622,7 @@ fn (mut scan RuntimeHelpersScan) enqueue_nodes(a &flat.FlatAst, tc &types.TypeCh
 					}
 				}
 				if call.kind == .call && call.children_count > 0 {
-					callee := a.child(&call, 0)
+					callee := a.child(call, 0)
 					if int(callee) >= 0 && int(callee) < a.nodes.len {
 						scan.direct_call_callees[int(callee)] = true
 					}
@@ -3188,7 +3752,7 @@ fn (mut scan RuntimeHelpersScan) enqueue_nodes(a &flat.FlatAst, tc &types.TypeCh
 			}
 		}
 		if node.typ != 0 {
-			if !scan.needs_channel_helpers && markused_type_text_is_channel(node.typ_text()) {
+			if !scan.needs_channel_helpers && markused_type_text_is_channel(node.typ) {
 				scan.needs_channel_helpers = true
 			}
 			if !scan.needs_shared_runtime && markused_type_text_needs_shared_runtime(node.typ) {
@@ -3285,7 +3849,7 @@ fn (mut scan RuntimeHelpersScan) enqueue_nodes(a &flat.FlatAst, tc &types.TypeCh
 				scan.needs_channel_select_helpers = true
 			}
 			.struct_init {
-				if node.value.starts_with('chan ') {
+				if flat.source_type_shape(node.source_value_id()).has(.channel_type) {
 					scan.needs_channel_helpers = true
 				}
 			}
@@ -3471,7 +4035,7 @@ fn (mut scan RuntimeHelpersScan) enqueue_nodes(a &flat.FlatAst, tc &types.TypeCh
 		enqueue('f32__eq_epsilon', mut used, mut queue)
 	}
 	if scan.needs_ierror_equality_dispatch {
-		enqueue_ierror_equality_dispatch_helpers(tc, mut used, mut queue, mut scan.interface_dispatch_methods)
+		enqueue_ierror_equality_dispatch_helpers(tc, mut used, mut queue, mut scan.interface_dispatch)
 	}
 	if scan.needs_shared_runtime && !scan.enqueued_groups.has(.shared) {
 		scan.enqueued_groups.set(.shared)
@@ -3550,18 +4114,18 @@ fn markused_is_builtin_closure_global(a &flat.FlatAst, tc &types.TypeChecker, no
 		&& os.dir(file.name).replace('\\', '/').ends_with('vlib/builtin/closure')
 }
 
-fn enqueue_ierror_equality_dispatch_helpers(tc &types.TypeChecker, mut used map[string]bool, mut queue []string, mut processed_dispatches map[string]bool) {
-	for iface_name in tc.interface_names.keys() {
-		if !markused_is_ierror_interface_name(flat.source_type_id(iface_name)) {
-			continue
-		}
-		for method in ['msg', 'code'] {
-			dispatch_key := '${iface_name}.${method}'
-			enqueue(dispatch_key, mut used, mut queue)
-			enqueue(markused_c_name(dispatch_key), mut used, mut queue)
+fn enqueue_ierror_equality_dispatch_helpers(tc &types.TypeChecker, mut used map[string]bool, mut queue []string, mut scan InterfaceDispatchScan) {
+	if !scan.built {
+		scan.build(tc)
+	}
+	// `used` only grows, so the IError dispatch keys stay enqueued once added.
+	if !scan.ierror_keys_enqueued {
+		scan.ierror_keys_enqueued = true
+		for key in scan.ierror_keys {
+			enqueue(key, mut used, mut queue)
 		}
 	}
-	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut processed_dispatches)
+	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut scan)
 }
 
 fn markused_type_equality_uses_ierror(typ types.Type, tc &types.TypeChecker, mut cache map[u32]int) bool {
@@ -3667,16 +4231,9 @@ fn (mut scan RuntimeHelpersScan) type_needs_map_runtime(typ types.Type, tc &type
 		else {}
 	}
 	if typ is types.Unknown {
-		if cached := scan.unknown_map_type_cache[typ.reason] {
-			return cached == 1
-		}
-		// Unknown reasons are provenance bytes, distinct from source spelling IDs.
-		scan.unknown_map_type_cache[typ.reason] = 2
 		// Markused precedes monomorphization. A reached generic value may
 		// become a map even when its placeholder has no concrete type yet.
-		needed := typ.reason.starts_with('generic placeholder ')
-		scan.unknown_map_type_cache[typ.reason] = if needed { 1 } else { -1 }
-		return needed
+		return typ.generic
 	}
 	key := typ.source_type_id()
 	if cached := scan.map_type_cache[key] {
@@ -3742,27 +4299,7 @@ fn (mut scan RuntimeHelpersScan) type_needs_map_runtime(typ types.Type, tc &type
 }
 
 fn markused_type_text_needs_shared_runtime(type_id u32) bool {
-	typ := flat.source_type_name(type_id)
-	// Most annotations cannot contain the shared modifier. Avoid allocating a
-	// trimmed copy until its required spelling is present.
-	if !typ.contains('shared ') {
-		return false
-	}
-	// The modifier can follow a container prefix, as in `[]shared T` or
-	// `map[string]shared T`, whose elements are shared wrappers too.
-	mut start := 0
-	for {
-		idx := typ.index_after('shared ', start) or { return false }
-		if idx == 0 || !markused_is_name_byte(typ[idx - 1]) {
-			return true
-		}
-		start = idx + 'shared '.len
-	}
-	return false
-}
-
-fn markused_is_name_byte(c u8) bool {
-	return c.is_letter() || c.is_digit() || c == `_` || c == `.`
+	return flat.source_type_query(type_id).has(.shared_modifier)
 }
 
 fn markused_infix_needs_f32_eq_epsilon(a &flat.FlatAst, tc &types.TypeChecker, node flat.Node) bool {
@@ -3842,7 +4379,7 @@ fn markused_type_stringifies_channel_uncached(typ types.Type, cur_module string,
 			if markused_type_has_custom_str(typ.source_type_id(), cur_module, tc) {
 				return false
 			}
-			if typ.name().contains('chan ') {
+			if flat.source_type_syntax(typ.source_type_id()).channel_fragment() {
 				return true
 			}
 			for field in markused_struct_fields(typ.source_type_id(), tc) {
@@ -3922,24 +4459,23 @@ fn enqueue_debugger_custom_str_methods(tc &types.TypeChecker, mut used map[strin
 }
 
 fn markused_struct_fields(name_id u32, tc &types.TypeChecker) []types.StructField {
-	name := flat.source_type_name(name_id)
 	mut candidates := [name_id]
-	base_name := flat.source_type_id(types.generic_base_name(name))
+	base_name := types.generic_base_type_id(name_id)
 	if base_name != name_id {
 		candidates << base_name
 	}
-	qualified := flat.source_type_id(tc.qualify_name(name))
+	qualified := tc.qualify_type_name(name_id)
 	if qualified !in candidates {
 		candidates << qualified
 	}
-	if name.contains('.') {
-		short_name := flat.source_type_id(name.all_after_last('.'))
+	if flat.source_type_shape(name_id).has(.dotted) {
+		short_name := flat.source_type_syntax(name_id).unqualified()
 		if short_name !in candidates {
 			candidates << short_name
 		}
 	}
 	for candidate in candidates {
-		if fields := tc.structs[flat.source_type_name(candidate)] {
+		if fields := tc.structs[candidate] {
 			return fields
 		}
 	}
@@ -3947,43 +4483,27 @@ fn markused_struct_fields(name_id u32, tc &types.TypeChecker) []types.StructFiel
 }
 
 fn markused_sum_variants(name_id u32, tc &types.TypeChecker) []u32 {
-	name := flat.source_type_name(name_id)
 	mut candidates := [name_id]
-	qualified := flat.source_type_id(tc.qualify_name(name))
+	qualified := tc.qualify_type_name(name_id)
 	if qualified !in candidates {
 		candidates << qualified
 	}
-	if name.contains('.') {
-		short_name := flat.source_type_id(name.all_after_last('.'))
+	if flat.source_type_shape(name_id).has(.dotted) {
+		short_name := flat.source_type_syntax(name_id).unqualified()
 		if short_name !in candidates {
 			candidates << short_name
 		}
 	}
 	for candidate in candidates {
-		if variants := tc.sum_types.type_ids(flat.source_type_name(candidate)) {
+		if variants := tc.sum_types.type_ids(candidate) {
 			return variants.clone()
 		}
 	}
 	return []u32{}
 }
 
-fn markused_type_text_is_channel(raw string) bool {
-	if !raw.contains('chan') {
-		return false
-	}
-	mut clean := raw.trim_space()
-	for {
-		if clean.starts_with('&') {
-			clean = clean[1..].trim_space()
-			continue
-		}
-		if clean.starts_with('mut ') {
-			clean = clean[4..].trim_space()
-			continue
-		}
-		break
-	}
-	return clean.starts_with('chan ') || clean == 'chan'
+fn markused_type_text_is_channel(type_id u32) bool {
+	return flat.source_type_query(type_id).has(.channel)
 }
 
 fn markused_call_lowers_to_join_path_single(a &flat.FlatAst, fn_node flat.Node, imports map[string]string, resolved_call string) bool {
@@ -4008,7 +4528,7 @@ fn markused_call_lowers_to_join_path_single(a &flat.FlatAst, fn_node flat.Node, 
 }
 
 fn markused_type_name_lowers_to_map_str(type_name_id u32, tc &types.TypeChecker) bool {
-	if flat.source_type_name(markused_clean_map_type(type_name_id)).starts_with('map[') {
+	if flat.source_type_shape(markused_clean_map_type(type_name_id)).has(.map_type) {
 		return true
 	}
 	return markused_type_lowers_to_map_str(tc.parse_type(type_name_id))
@@ -4027,13 +4547,15 @@ fn markused_type_lowers_to_map_str(typ0 types.Type) bool {
 		}
 		break
 	}
-	return typ is types.Map || flat.source_type_name(markused_clean_map_type(typ.source_type_id())).starts_with('map[')
+	return typ is types.Map || flat.source_type_shape(markused_clean_map_type(typ.source_type_id())).has(.map_type)
 }
 
 fn markused_auto_str_skipped_fields(a &flat.FlatAst) map[u32]&MarkusedSkippedFields {
 	mut skipped := map[u32]&MarkusedSkippedFields{}
 	mut module_name := 'main'
-	for node in a.nodes {
+	for node_idx in 0 .. a.nodes.len {
+		// Read the node in place: most nodes are neither modules nor structs.
+		node := unsafe { &a.nodes[node_idx] }
 		if node.kind == .module_decl {
 			module_name = if node.value.len > 0 { node.value } else { 'main' }
 			continue
@@ -4047,7 +4569,7 @@ fn markused_auto_str_skipped_fields(a &flat.FlatAst) map[u32]&MarkusedSkippedFie
 			'${module_name}.${node.value}'
 		}
 		for i in 0 .. node.children_count {
-			field := a.child_node(&node, i)
+			field := a.child_node(node, i)
 			if field.kind != .field_decl {
 				continue
 			}
@@ -4060,13 +4582,37 @@ fn markused_auto_str_skipped_fields(a &flat.FlatAst) map[u32]&MarkusedSkippedFie
 				if parts.len == 2 && parts[0].trim_space() == 'str'
 					&& parts[1].trim_space().trim('\'"') == 'skip' {
 					markused_add_skipped_field(mut skipped, flat.source_type_id(qualified), field.value)
-					markused_add_skipped_field(mut skipped, flat.source_type_id(node.value), field.value)
+					markused_add_skipped_field(mut skipped, node.source_value_id(), field.value)
 					break
 				}
 			}
 		}
 	}
 	return skipped
+}
+
+// markused_has_node_kind reports whether the AST has a node of `kind`, reading
+// the nodes in place instead of copying each one as `a.nodes.any()` does.
+fn markused_has_node_kind(a &flat.FlatAst, kind flat.NodeKind) bool {
+	for node_idx in 0 .. a.nodes.len {
+		if unsafe { a.nodes[node_idx].kind } == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// markused_has_closure_runtime_import reports whether a file imports the closure
+// runtime other than through the import that every program gets.
+fn markused_has_closure_runtime_import(a &flat.FlatAst) bool {
+	for node_idx in 0 .. a.nodes.len {
+		node := unsafe { &a.nodes[node_idx] }
+		if node.kind == .import_decl && node.value == 'builtin.closure'
+			&& node.typ != markused_source_type_closure_runtime {
+			return true
+		}
+	}
+	return false
 }
 
 fn markused_add_skipped_field(mut skipped map[u32]&MarkusedSkippedFields, owner u32, field string) {
@@ -4079,15 +4625,17 @@ fn markused_add_skipped_field(mut skipped map[u32]&MarkusedSkippedFields, owner 
 }
 
 fn markused_auto_str_field_is_skipped(type_name_id u32, field_name string, skipped map[u32]&MarkusedSkippedFields) bool {
-	type_name := flat.source_type_name(type_name_id)
-	base, _, is_generic := markused_generic_app_parts(type_name)
-	lookup := if is_generic { flat.source_type_id(base) } else { type_name_id }
+	base, _, is_generic := markused_generic_app_parts(type_name_id)
+	lookup := if is_generic { base } else { type_name_id }
 	if entry := skipped[lookup] {
 		if entry.fields[field_name] {
 			return true
 		}
 	}
-	short := flat.source_type_id(flat.source_type_name(lookup).all_after_last('.'))
+	if !flat.source_type_shape(lookup).has(.dotted) {
+		return false
+	}
+	short := flat.source_type_syntax(lookup).unqualified()
 	if short != lookup {
 		if entry := skipped[short] {
 			return entry.fields[field_name]
@@ -4206,7 +4754,7 @@ fn enqueue_stringified_type_dependencies(typ types.Type, cur_module string, tc &
 		types.Map {
 			// The generated map formatter has runtime branches for every scalar
 			// kind, so even an integer map needs its float conversion callee.
-			enqueue_implicit_map_str_helpers(mut used, mut queue)
+			enqueue_implicit_map_str_helpers(tc, mut used, mut queue)
 			enqueue_stringified_type_dependencies(typ.key_type, cur_module, tc, skipped_fields,
 				mut used, mut queue, mut seen)
 			enqueue_stringified_type_dependencies(typ.value_type, cur_module, tc, skipped_fields,
@@ -4226,7 +4774,7 @@ fn enqueue_interface_str_methods(iface_name_id u32, tc &types.TypeChecker, mut u
 		if lowered != method {
 			enqueue(lowered, mut used, mut queue)
 		}
-		short := '${impl_name.all_after_last('.')}.str'
+		short := '${flat.source_type_name(flat.source_type_syntax(impl).unqualified())}.str'
 		if short != method {
 			enqueue(short, mut used, mut queue)
 		}
@@ -4272,7 +4820,7 @@ fn enqueue_implicit_interface_str_helpers_inner(typ types.Type, tc &types.TypeCh
 			// Before monomorphization an implicit interface implementer can still
 			// expose its declaration's generic field type. Keep both float widths
 			// until the concrete field selected by the boxer is available.
-			if !tc.nofloat && typ.reason.starts_with('generic placeholder ') {
+			if !tc.nofloat && typ.generic {
 				enqueue_stringified_primitive_helpers(flat.source_type_f32, mut used, mut queue)
 				enqueue_stringified_primitive_helpers(flat.source_type_f64, mut used, mut queue)
 			}
@@ -4299,9 +4847,12 @@ fn enqueue_implicit_interface_str_helpers_inner(typ types.Type, tc &types.TypeCh
 			enqueue_implicit_interface_str_helpers_inner(typ.elem_type, tc, mut used, mut queue, mut seen)
 		}
 		types.Map {
-			for helper in ['i64.str', 'i64__str', 'u64.str', 'u64__str', 'f64.str', 'f64__str',
-				'rune.str', 'rune__str'] {
+			for helper in ['i64.str', 'i64__str', 'u64.str', 'u64__str', 'rune.str', 'rune__str'] {
 				enqueue(helper, mut used, mut queue)
+			}
+			if !tc.nofloat {
+				enqueue('f64.str', mut used, mut queue)
+				enqueue('f64__str', mut used, mut queue)
 			}
 			enqueue_implicit_interface_str_helpers_inner(typ.key_type, tc, mut used, mut queue, mut seen)
 			enqueue_implicit_interface_str_helpers_inner(typ.value_type, tc, mut used, mut queue, mut seen)
@@ -4349,7 +4900,6 @@ fn enqueue_implicit_interface_str_dispatch_helpers(iface_name_id u32, tc &types.
 
 fn enqueue_implicit_str_type_helpers(typ types.Type, tc &types.TypeChecker, mut used map[string]bool, mut queue []string, mut seen map[u32]bool) {
 	key_id := typ.source_type_id()
-	key := flat.source_type_name(key_id)
 	if key_id != 0 {
 		if seen[key_id] {
 			return
@@ -4371,7 +4921,7 @@ fn enqueue_implicit_str_type_helpers(typ types.Type, tc &types.TypeChecker, mut 
 			enqueue_enum_str_method(key_id, '', tc, mut used, mut queue)
 		}
 		types.Struct {
-			for field in tc.structs[key] or { []types.StructField{} } {
+			for field in tc.structs[key_id] or { []types.StructField{} } {
 				enqueue_implicit_str_type_helpers(field.typ, tc, mut used, mut queue, mut seen)
 			}
 		}
@@ -4394,7 +4944,7 @@ fn enqueue_implicit_str_type_helpers(typ types.Type, tc &types.TypeChecker, mut 
 			enqueue_implicit_str_type_helpers(typ.base_type, tc, mut used, mut queue, mut seen)
 		}
 		types.Map {
-			enqueue_implicit_map_str_helpers(mut used, mut queue)
+			enqueue_implicit_map_str_helpers(tc, mut used, mut queue)
 			enqueue_implicit_str_type_helpers(typ.key_type, tc, mut used, mut queue, mut seen)
 			enqueue_implicit_str_type_helpers(typ.value_type, tc, mut used, mut queue, mut seen)
 		}
@@ -4402,10 +4952,13 @@ fn enqueue_implicit_str_type_helpers(typ types.Type, tc &types.TypeChecker, mut 
 	}
 }
 
-fn enqueue_implicit_map_str_helpers(mut used map[string]bool, mut queue []string) {
+fn enqueue_implicit_map_str_helpers(tc &types.TypeChecker, mut used map[string]bool, mut queue []string) {
 	enqueue('string__plus', mut used, mut queue)
-	for primitive in ['i64', 'u64', 'f64', 'rune'] {
+	for primitive in ['i64', 'u64', 'rune'] {
 		enqueue_stringified_primitive_helpers(flat.source_type_id(primitive), mut used, mut queue)
+	}
+	if !tc.nofloat {
+		enqueue_stringified_primitive_helpers(flat.source_type_f64, mut used, mut queue)
 	}
 }
 
@@ -4426,7 +4979,7 @@ fn enqueue_stringified_primitive_helpers(type_name_id u32, mut used map[string]b
 		enqueue('i64.str', mut used, mut queue)
 		enqueue(markused_c_name('i64.str'), mut used, mut queue)
 		enqueue('strconv__format_int', mut used, mut queue)
-	} else if type_name_id == flat.source_type_u8 || type_name_id == flat.source_type_u16 || type_name_id == flat.source_type_u32 || type_name_id == flat.source_type_usize {
+	} else if type_name_id == flat.source_type_u8 || type_name_id == flat.source_type_u16 || type_name_id == flat.source_type_u32 || type_name_id == flat.source_type_uint {
 		enqueue('u64.str', mut used, mut queue)
 		enqueue(markused_c_name('u64.str'), mut used, mut queue)
 		enqueue('strconv__format_uint', mut used, mut queue)
@@ -4462,6 +5015,22 @@ fn enqueue_stringified_primitive_helpers(type_name_id u32, mut used map[string]b
 		enqueue('strconv__f64_to_str_l', mut used, mut queue)
 	} else {
 	}
+}
+
+// Generated enum str calls have no source declaration. Resolve them before the
+// same-name fallback can retain every unrelated str method.
+fn enqueue_generated_enum_str_call(callee string, cur_module string, tc &types.TypeChecker, mut used map[string]bool, mut queue []string) bool {
+	if !callee.ends_with('.str') {
+		return false
+	}
+	receiver := flat.source_type_id(callee[..callee.len - 4])
+	for candidate in stringification_type_candidates(receiver, cur_module) {
+		if candidate in tc.enum_names {
+			enqueue_enum_str_method(candidate, cur_module, tc, mut used, mut queue)
+			return true
+		}
+	}
+	return false
 }
 
 // enqueue_enum_str_method supports enqueue enum str method handling for markused.
@@ -4538,109 +5107,52 @@ fn stringification_type_candidates(type_name_id u32, cur_module string) []u32 {
 	if type_name_id == 0 {
 		return []u32{}
 	}
-	type_name := flat.source_type_name(type_name_id)
 	mut candidates := []u32{cap: 2}
 	candidates << type_name_id
-	if !type_name.contains('.') && cur_module.len > 0 && cur_module != 'main'
+	if !flat.source_type_shape(type_name_id).has(.dotted) && cur_module.len > 0 && cur_module != 'main'
 		&& cur_module != 'builtin' {
-		candidates << flat.source_type_id('${cur_module}.${type_name}')
+		candidates << markused_qualify_source_type(cur_module, type_name_id)
 	}
 	return candidates
 }
 
 fn generic_stringification_type_candidates(type_name_id u32, cur_module string, tc &types.TypeChecker) []u32 {
-	base, args, ok := markused_generic_app_parts(flat.source_type_name(type_name_id))
+	base, args, ok := markused_generic_app_parts(type_name_id)
 	if !ok || args.len == 0 {
 		return []u32{}
 	}
 	mut candidates := []u32{}
-	for base_candidate in stringification_type_candidates(flat.source_type_id(base), cur_module) {
+	for base_candidate in stringification_type_candidates(base, cur_module) {
 		params := generic_stringification_params(base_candidate, tc) or { continue }
 		if params.len != args.len {
 			continue
 		}
-		candidates << flat.source_type_id('${flat.source_type_name(base_candidate)}[${params.join(', ')}]')
+		mut parts := [base_candidate]
+		parts << params
+		candidates << flat.source_type_composition(.generic, parts)
 	}
 	return candidates
 }
 
-fn generic_stringification_params(base_candidate_id u32, tc &types.TypeChecker) ?[]string {
-	base_candidate := flat.source_type_name(base_candidate_id)
-	if params := tc.struct_generic_params[base_candidate] {
+fn generic_stringification_params(base_candidate_id u32, tc &types.TypeChecker) ?[]u32 {
+	if params := tc.struct_generic_params[base_candidate_id] {
 		return params
 	}
-	if params := tc.sum_generic_params[base_candidate] {
+	if params := tc.sum_generic_params[base_candidate_id] {
 		return params
 	}
 	return none
 }
 
-fn markused_generic_app_parts(typ string) (string, []string, bool) {
-	if typ.index_u8(`[`) < 0 {
-		return '', []string{}, false
+fn markused_generic_app_parts(typ_id u32) (u32, []u32, bool) {
+	clean := markused_trimmed_source_type(typ_id)
+	shape := flat.source_type_shape(clean)
+	if shape.has(.function_compact) || shape.has(.function_spaced) || !shape.has(.bracketed) || shape.has(.leading_bracket) {
+		return u32(0), []u32{}, false
 	}
-	clean := typ.trim_space()
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		return '', []string{}, false
-	}
-	bracket := clean.index_u8(`[`)
-	if bracket <= 0 {
-		return '', []string{}, false
-	}
-	bracket_end := markused_generic_matching_bracket(clean, bracket)
-	if bracket_end <= bracket || bracket_end >= clean.len {
-		return '', []string{}, false
-	}
-	return clean[..bracket], markused_split_generic_args(clean[bracket + 1..bracket_end]), true
-}
-
-fn markused_generic_matching_bracket(s string, start int) int {
-	mut depth := 0
-	for i in start .. s.len {
-		if s[i] == `[` {
-			depth++
-		} else if s[i] == `]` {
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return s.len
-}
-
-fn markused_split_generic_args(s string) []string {
-	mut args := []string{}
-	mut start := 0
-	mut bracket_depth := 0
-	mut paren_depth := 0
-	for i in 0 .. s.len {
-		match s[i] {
-			`[` {
-				bracket_depth++
-			}
-			`]` {
-				bracket_depth--
-			}
-			`(` {
-				paren_depth++
-			}
-			`)` {
-				paren_depth--
-			}
-			`,` {
-				if bracket_depth == 0 && paren_depth == 0 {
-					args << s[start..i].trim_space()
-					start = i + 1
-				}
-			}
-			else {}
-		}
-	}
-	if start <= s.len {
-		args << s[start..].trim_space()
-	}
-	return args
+	syntax := flat.source_type_syntax(clean)
+	if !syntax.bracket_closed() { return u32(0), []u32{}, false }
+	return syntax.generic_base(), syntax.bracket_generic_parts(), true
 }
 
 @[direct_array_access]
@@ -4679,96 +5191,52 @@ fn (c &CallCollector) node_uses_generics(node &flat.Node, cur_module string, imp
 	if node.kind == .string_literal && node.children_count == 1
 		&& node.value in ['__v3_comptime_zero', '__v3_comptime_new'] {
 		target := c.a.child_node(node, 0)
-		return c.type_text_uses_generics(flat.source_type_id(target.value), cur_module, imports)
+		return c.type_text_uses_generics(target.source_value_id(), cur_module, imports)
 			|| c.type_text_uses_generics(target.typ, cur_module, imports)
 	}
 	if node.kind !in [.struct_init, .array_init, .map_init, .cast_expr, .as_expr, .sizeof_expr,
 		.offsetof_expr, .typeof_expr, .is_expr] {
 		return false
 	}
-	if c.type_text_uses_generics(flat.source_type_id(node.value), cur_module, imports) {
+	if c.type_text_uses_generics(node.source_value_id(), cur_module, imports) {
 		return true
 	}
 	params := node.generic_params()
-	return !node.value.contains('[') && params.len > 0
-		&& c.type_text_uses_generics(flat.source_type_id('${node.value}[${params.join(', ')}]'), cur_module, imports)
+	return !flat.source_type_shape(node.source_value_id()).has(.bracketed) && params.len > 0
+		&& c.type_text_uses_generics(flat.source_type_id('${node.value_text()}[${params.join(', ')}]'), cur_module, imports)
 }
 
 fn (c &CallCollector) type_text_uses_generics(typ_id u32, cur_module string, imports map[string]string) bool {
-	typ := flat.source_type_name(typ_id)
-	if typ.len == 0 {
+	if typ_id == 0 {
 		return false
 	}
-	return c.type_text_uses_generics_depth(typ.trim_space(), cur_module, imports, 0)
+	return c.type_text_uses_generics_depth(markused_trimmed_source_type(typ_id), cur_module, imports, 0)
 }
 
-fn (c &CallCollector) type_text_uses_generics_depth(typ string, cur_module string, imports map[string]string, depth int) bool {
+fn (c &CallCollector) type_text_uses_generics_depth(typ_id u32, cur_module string, imports map[string]string, depth int) bool {
 	// A valid alias chain cannot visit more declarations than these tables contain.
-	if typ.len == 0 || depth > c.tc.type_aliases.ids.len + c.selective_alias_targets.len {
+	if typ_id == 0 || depth > c.tc.type_aliases.ids.len + c.selective_alias_targets.len {
 		return false
 	}
-	for i, ch in typ {
-		if ch != `[` || i == 0 {
-			continue
-		}
-		mut start := i
-		for start > 0 && markused_generic_name_byte(typ[start - 1]) {
-			start--
-		}
-		if start < i && c.generic_type_base_is_known(flat.source_type_id(typ[start..i]), cur_module, imports) {
-			return true
-		}
+	syntax := flat.source_type_syntax(typ_id)
+	for head in syntax.markused_application_heads() {
+		if c.generic_type_base_is_known(head, cur_module, imports) { return true }
 	}
-	mut may_name_alias := false
-	for ch in typ {
-		if ch >= `A` && ch <= `Z` {
-			may_name_alias = true
-			break
-		}
+	if !syntax.contains_capital() { return false }
+	clean := markused_trimmed_source_type(markused_unwrapped_source_type(typ_id))
+	if target := c.generic_alias_target(clean, cur_module, imports) {
+		return c.type_text_uses_generics_depth(markused_trimmed_source_type(target), cur_module, imports, depth + 1)
 	}
-	if !may_name_alias {
-		return false
-	}
-	clean := typ.trim_left('&?!').trim_space()
-	if target_source_id := c.generic_alias_target(flat.source_type_id(clean), cur_module, imports) {
-		target := flat.source_type_name(target_source_id)
-
-		return c.type_text_uses_generics_depth(target.trim_space(), cur_module, imports, depth + 1)
-	}
-	if c.selective_alias_uses_generics(flat.source_type_id(clean), cur_module, imports, depth + 1) {
-		return true
-	}
+	if c.selective_alias_uses_generics(clean, cur_module, imports, depth + 1) { return true }
 	// Wrapped aliases are not whole type strings, so inspect each named component.
-	mut start := 0
-	for start < clean.len {
-		for start < clean.len && !markused_type_name_start_byte(clean[start]) {
-			start++
-		}
-		if start >= clean.len {
-			break
-		}
-		mut end := start + 1
-		mut candidate_may_name_alias := clean[start] >= `A` && clean[start] <= `Z`
-		for end < clean.len && markused_generic_name_byte(clean[end]) {
-			if clean[end] >= `A` && clean[end] <= `Z` {
-				candidate_may_name_alias = true
-			}
-			end++
-		}
-		if candidate_may_name_alias {
-			candidate := clean[start..end]
-			if target_source_id := c.generic_alias_target(flat.source_type_id(candidate), cur_module, imports) {
-				target := flat.source_type_name(target_source_id)
-
-				alias_target := target.trim_space()
-				if c.type_text_uses_generics_depth(alias_target, cur_module, imports, depth + 1) {
-					return true
-				}
-			} else if c.selective_alias_uses_generics(flat.source_type_id(candidate), cur_module, imports, depth + 1) {
+	for candidate in flat.source_type_syntax(clean).markused_generic_components() {
+		if target := c.generic_alias_target(candidate, cur_module, imports) {
+			if c.type_text_uses_generics_depth(markused_trimmed_source_type(target), cur_module, imports, depth + 1) {
 				return true
 			}
+		} else if c.selective_alias_uses_generics(candidate, cur_module, imports, depth + 1) {
+			return true
 		}
-		start = end
 	}
 	return false
 }
@@ -4776,12 +5244,12 @@ fn (c &CallCollector) type_text_uses_generics_depth(typ string, cur_module strin
 fn (c &CallCollector) struct_fields_use_generics(name_id u32, cur_module string, imports map[string]string, depth int) bool {
 	info := c.struct_decl_info_with_imports(name_id, cur_module, imports) or { return false }
 	decl := c.a.node(info.node_id)
-	qualified_name := qualify_fn(info.module, decl.value)
+	qualified_name := markused_qualify_source_type(info.module, decl.source_value_id())
 	fields := c.tc.structs[qualified_name] or { return false }
 	field_module := if info.module.len > 0 { info.module } else { cur_module }
 	field_imports := c.imports(info.import_context)
 	for field in fields {
-		if c.type_text_uses_generics_depth(field.typ.name(), field_module, field_imports, depth) {
+		if c.type_text_uses_generics_depth(field.typ.source_type_id(), field_module, field_imports, depth) {
 			return true
 		}
 	}
@@ -4789,8 +5257,8 @@ fn (c &CallCollector) struct_fields_use_generics(name_id u32, cur_module string,
 }
 
 fn (c &CallCollector) emitted_type_declarations_use_generics() bool {
-	for name, fields in c.tc.structs {
-		if name in c.tc.struct_generic_params {
+	for name_source_id, fields in c.tc.structs {
+		if name_source_id in c.tc.struct_generic_params {
 			continue
 		}
 		for field in fields {
@@ -4799,8 +5267,8 @@ fn (c &CallCollector) emitted_type_declarations_use_generics() bool {
 			}
 		}
 	}
-	for name, variants_id in c.tc.sum_types.ids {
-		if name in c.tc.sum_generic_params {
+	for name_source_id, variants_id in c.tc.sum_types.ids {
+		if name_source_id in c.tc.sum_generic_params {
 			continue
 		}
 		for variant in variants_id {
@@ -4906,91 +5374,58 @@ fn (c &CallCollector) parsed_type_uses_concrete_generics(typ types.Type, depth i
 }
 
 fn (c &CallCollector) named_type_uses_concrete_generics(name_id u32) bool {
-	name := flat.source_type_name(name_id)
-	base_name := types.generic_base_name(name)
-	return base_name != name
-		&& (base_name in c.tc.struct_generic_params || base_name in c.tc.sum_generic_params)
+	base_name_id := types.generic_base_type_id(name_id)
+	if base_name_id == name_id { return false }
+	return base_name_id in c.tc.struct_generic_params || base_name_id in c.tc.sum_generic_params
 }
 
 fn (c &CallCollector) struct_decl_info_with_imports(name_id u32, cur_module string, imports map[string]string) ?StructDeclInfo {
-	name := flat.source_type_name(name_id)
-	if info := c.struct_decl_info(name_id, cur_module) {
-		return info
-	}
-	if !name.contains('.') {
-		return none
-	}
-	alias := name.all_before('.')
-	if module_name := imports[alias] {
-		resolved_name := module_name + name[alias.len..]
-		return c.struct_decl_info(flat.source_type_id(resolved_name), module_name)
+	if info := c.struct_decl_info(name_id, cur_module) { return info }
+	if !flat.source_type_shape(name_id).has(.dotted) { return none }
+	syntax := flat.source_type_syntax(name_id)
+	if module_name := imports[flat.source_type_name(syntax.first_dot_prefix())] {
+		resolved := flat.source_type_composition_two(.qualified, flat.source_type_id(module_name), syntax.first_dot_suffix())
+		return c.struct_decl_info(resolved, module_name)
 	}
 	return none
 }
 
-fn markused_type_name_start_byte(ch u8) bool {
-	return (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_`
-}
-
-fn markused_generic_name_byte(ch u8) bool {
-	return (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`)
-		|| (ch >= `0` && ch <= `9`) || ch in [`_`, `.`, `@`]
-}
-
 fn (c &CallCollector) generic_type_base_is_known(base_id u32, cur_module string, imports map[string]string) bool {
-	base := flat.source_type_name(base_id)
-	if base in c.generic_type_bases || base in c.tc.struct_generic_params
-		|| base in c.tc.sum_generic_params {
+	if base_id in c.generic_type_bases || base_id in c.tc.struct_generic_params || base_id in c.tc.sum_generic_params {
 		return true
 	}
-	if !base.contains('.') {
-		qbase := qualify_fn(cur_module, base)
-		return qbase in c.tc.struct_generic_params || qbase in c.tc.sum_generic_params
+	if !flat.source_type_shape(base_id).has(.dotted) {
+		qualified := markused_qualify_source_type(cur_module, base_id)
+		return qualified in c.tc.struct_generic_params || qualified in c.tc.sum_generic_params
 	}
-	alias := base.all_before('.')
-	if module_name := imports[alias] {
-		resolved := module_name + base[alias.len..]
+	syntax := flat.source_type_syntax(base_id)
+	if module_name := imports[flat.source_type_name(syntax.first_dot_prefix())] {
+		resolved := flat.source_type_composition_two(.qualified, flat.source_type_id(module_name), syntax.first_dot_suffix())
 		return resolved in c.tc.struct_generic_params || resolved in c.tc.sum_generic_params
 	}
 	return false
 }
 
 fn (c &CallCollector) generic_alias_target(name_id u32, cur_module string, imports map[string]string) ?u32 {
-	name := flat.source_type_name(name_id)
-	if target_source_id := c.tc.type_aliases.type_id(name) {
-		target_source_id_8 := target_source_id
-
-		return target_source_id_8
+	if target := c.tc.type_aliases.type_id(name_id) { return target }
+	if !flat.source_type_shape(name_id).has(.dotted) {
+		return c.tc.type_aliases.type_id(markused_qualify_source_type(cur_module, name_id))
 	}
-	if !name.contains('.') {
-		qname := qualify_fn(cur_module, name)
-		if target_source_id := c.tc.type_aliases.type_id(qname) {
-			target_source_id_9 := target_source_id
-
-			return target_source_id_9
-		}
-		return none
-	}
-	alias := name.all_before('.')
-	if module_name := imports[alias] {
-		resolved := module_name + name[alias.len..]
-		if target_source_id := c.tc.type_aliases.type_id(resolved) {
-			target_source_id_10 := target_source_id
-
-			return target_source_id_10
-		}
+	syntax := flat.source_type_syntax(name_id)
+	if module_name := imports[flat.source_type_name(syntax.first_dot_prefix())] {
+		resolved := flat.source_type_composition_two(.qualified, flat.source_type_id(module_name), syntax.first_dot_suffix())
+		return c.tc.type_aliases.type_id(resolved)
 	}
 	return none
 }
 
 fn (c &CallCollector) selective_alias_uses_generics(name_id u32, cur_module string, imports map[string]string, depth int) bool {
-	name := flat.source_type_name(name_id)
-	if c.selective_alias_targets.len == 0 || name.contains('.') {
+	if c.selective_alias_targets.len == 0 || flat.source_type_shape(name_id).has(.dotted) {
 		return false
 	}
-	targets := c.selective_alias_targets[name] or { return false }
+	targets := c.selective_alias_targets[name_id] or { return false }
 	for target in targets {
-		if c.type_text_uses_generics_depth(flat.source_type_name(target).trim_space(), cur_module, imports, depth) {
+		if c.type_text_uses_generics_depth(markused_trimmed_source_type(target), cur_module, imports, depth) {
 			return true
 		}
 	}
@@ -5011,9 +5446,11 @@ fn (c &CallCollector) generic_fn_value_name(node &flat.Node, base &flat.Node, cu
 			return if c.is_known_fn_name(qname) { qname } else { base.value }
 		}
 		source := c.a.source_files[node.pos.id] or { return none }
-		for candidate in c.tc.file_selective_imports['${source.name}\n${base.value}'] or {
+		for candidate_id in c.tc.file_selective_import_ids_by_name(source.name, base.value) or {
 			return none
 		} {
+			// Generic functions are keyed by declaration names.
+			candidate := flat.source_type_name(candidate_id)
 			if candidate in c.tc.fn_generic_params {
 				return candidate
 			}
@@ -5051,9 +5488,9 @@ fn (c &CallCollector) generic_receiver_method_name_is_known(name string) bool {
 	if name !in c.tc.fn_ret_types && !c.tc.fn_ret_type_texts.contains(name) {
 		return false
 	}
-	receiver := name.all_before_last('.')
+	receiver := flat.source_type_syntax(flat.source_type_id(name)).qualifier()
 	_, args, is_generic := markused_generic_app_parts(receiver)
-	return is_generic && receiver.ends_with(']') && args.len > 0
+	return is_generic && flat.source_type_query(receiver).has(.bracket_suffix) && args.len > 0
 }
 
 // enqueue_function_value_selectors supports enqueue function value selectors handling for markused.
@@ -5103,23 +5540,62 @@ fn enqueue_function_value_selectors(a &flat.FlatAst, collector CallCollector, fn
 }
 
 fn enqueue_function_value_selectors_with_entry_main(a &flat.FlatAst, collector CallCollector, fn_decls map[string]FnDeclInfo, mut used map[string]bool, mut queue []string) {
-	for file_idx, file_node in a.nodes {
-		if file_node.kind != .file {
+	// The parser's index lists the file nodes it made, the only ones with
+	// children. It replaces the scan of every node up to the last of them when
+	// it names them in the order that scan finds them; later stages append theirs.
+	mut scan_start := 0
+	if markused_file_index_is_ascending(a) {
+		for file_idx in a.file_node_ids {
+			enqueue_function_value_selectors_in_file(a, collector, fn_decls, int(file_idx), mut
+				used, mut queue)
+		}
+		scan_start = int(a.file_node_ids.last()) + 1
+	}
+	for file_idx in scan_start .. a.nodes.len {
+		enqueue_function_value_selectors_in_file(a, collector, fn_decls, file_idx, mut used, mut
+			queue)
+	}
+}
+
+// enqueue_function_value_selectors_in_file roots the function values that the
+// declarations of the file node `file_idx` name outside function bodies. Any
+// other node is ignored.
+@[direct_array_access]
+fn enqueue_function_value_selectors_in_file(a &flat.FlatAst, collector CallCollector, fn_decls map[string]FnDeclInfo, file_idx int, mut used map[string]bool, mut queue []string) {
+	// Only file nodes matter; read the others in place instead of copying them.
+	file_node := unsafe { &a.nodes[file_idx] }
+	if file_node.kind != .file {
+		return
+	}
+	for i in 0 .. file_node.children_count {
+		child_id := a.child(file_node, i)
+		child := a.node(child_id)
+		if child.kind == .fn_decl {
 			continue
 		}
-		for i in 0 .. file_node.children_count {
-			child_id := a.child(&file_node, i)
-			child := a.node(child_id)
-			if child.kind == .fn_decl {
-				continue
-			}
-			if file_idx >= a.user_code_start && int(child_id) >= a.user_code_start
-				&& markused_is_top_level_stmt(child) {
-				continue
-			}
-			enqueue_function_value_selectors_in_node(a, collector, fn_decls, child_id, mut used, mut queue)
+		if file_idx >= a.user_code_start && int(child_id) >= a.user_code_start
+			&& markused_is_top_level_stmt(child) {
+			continue
 		}
+		enqueue_function_value_selectors_in_node(a, collector, fn_decls, child_id, mut used, mut queue)
 	}
+}
+
+// markused_file_index_is_ascending reports whether a.file_node_ids is complete
+// and lists valid node indexes in strictly increasing order.
+@[direct_array_access]
+fn markused_file_index_is_ascending(a &flat.FlatAst) bool {
+	if a.file_node_ids.len == 0 || a.file_index_incomplete {
+		return false
+	}
+	mut previous := -1
+	for id in a.file_node_ids {
+		if int(id) <= previous || int(id) >= a.nodes.len {
+			return false
+		}
+		previous = int(id)
+	}
+	return true
 }
 
 fn enqueue_function_value_selectors_in_node(a &flat.FlatAst, collector CallCollector, fn_decls map[string]FnDeclInfo, id flat.NodeId, mut used map[string]bool, mut queue []string) {
@@ -5337,27 +5813,28 @@ fn type_needs_zero_map(typ types.Type) bool {
 // markused_membership_container_type
 // supports helper handling in markused.
 fn markused_membership_container_type(tc &types.TypeChecker, typ types.Type) u32 {
-	mut clean := typ.name().trim_space()
+	mut clean_id := markused_trimmed_source_type(typ.source_type_id())
 	for {
-		if clean.starts_with('shared ') {
-			clean = clean[7..].trim_space()
+		shape := flat.source_type_shape(clean_id)
+		if shape.has(.shared_type) {
+			clean_id = markused_trimmed_source_type(flat.source_type_syntax(clean_id).raw_base())
 			continue
 		}
-		if clean.starts_with('&') {
-			clean = clean[1..].trim_space()
+		if shape.has(.pointer) {
+			clean_id = markused_trimmed_source_type(flat.source_type_syntax(clean_id).raw_base())
 			continue
 		}
-		if tc.type_aliases.contains(clean) {
-			alias := flat.source_type_name(tc.type_aliases.value_id(clean)).trim_space()
-			if alias == clean {
+		if alias_id := tc.type_aliases.type_id(clean_id) {
+			alias := markused_trimmed_source_type(alias_id)
+			if alias == clean_id {
 				break
 			}
-			clean = alias
+			clean_id = alias
 			continue
 		}
 		break
 	}
-	return flat.source_type_id(clean)
+	return clean_id
 }
 
 // qualify_fn supports qualify fn handling for markused.
@@ -5368,11 +5845,129 @@ fn qualify_fn(mod string, name string) string {
 	return '${mod}.${name}'
 }
 
+// markused_qualify_source_type preserves IDs when qualify_fn leaves a source spelling unchanged.
+fn markused_qualify_source_type(mod string, name_id u32) u32 {
+	if mod.len == 0 || mod == 'main' || mod == 'builtin' {
+		return name_id
+	}
+	return flat.source_type_composition_two(.qualified, flat.source_type_id(mod), name_id)
+}
+
+// markused_name_shape_last_dot classifies a spelling the way the source type
+// syntax parser does before it reads a name: it returns the index of the last dot
+// of a dotted name whose segments all start with a letter or an underscore, -1 for
+// an identifier without a dot, -3 for one that starts with a digit, and -2 for any
+// other spelling, which only the general parser can split.
+@[direct_array_access]
+fn markused_name_shape_last_dot(raw string) int {
+	if raw.len == 0 {
+		return -2
+	}
+	mut segment_start := true
+	mut digit_start := false
+	mut last_dot := -1
+	for i in 0 .. raw.len {
+		ch := raw[i]
+		if (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_` {
+			segment_start = false
+		} else if ch >= `0` && ch <= `9` {
+			if segment_start {
+				digit_start = true
+			}
+			segment_start = false
+		} else if ch == `.` {
+			if segment_start {
+				return -2
+			}
+			last_dot = i
+			segment_start = true
+		} else {
+			return -2
+		}
+	}
+	if last_dot < 0 {
+		return if digit_start { -3 } else { -1 }
+	}
+	if segment_start || digit_start {
+		return -2
+	}
+	return last_dot
+}
+
+// markused_alias_name_suffixes returns the text after the last dot of every type
+// alias name. A spelling names an alias, bare or qualified by a module, only when
+// it ends in one of them.
+fn markused_alias_name_suffixes(tc &types.TypeChecker) map[string]bool {
+	mut suffixes := map[string]bool{}
+	for alias_id, _ in tc.type_aliases.ids {
+		suffixes[flat.source_type_name(alias_id).all_after_last('.')] = true
+	}
+	return suffixes
+}
+
+// alias_suffix_filter_ready reports whether alias_suffixes covers the checker's
+// alias table as it is now.
+@[inline]
+fn (c &CallCollector) alias_suffix_filter_ready() bool {
+	return c.alias_suffixes_built && c.alias_suffix_count == c.tc.type_aliases.ids.len
+}
+
+// spelling_ends_like_alias reports whether the spelling `id`, or any spelling
+// that ends in it after a dot, can be an alias name.
+fn (c &CallCollector) spelling_ends_like_alias(id u32) bool {
+	text := flat.source_type_name(id)
+	dot := text.last_index_u8(`.`)
+	if dot < 0 {
+		return text in c.alias_suffixes
+	}
+	return unsafe { text.substr_unsafe(dot + 1, text.len) } in c.alias_suffixes
+}
+
+// callee_may_name_alias reports whether one of the spellings that
+// alias_type_from_callee probes for a call's callee can be an alias name. Each of
+// them is the callee's name, bare or behind its base, an imported module or the
+// current module; they all end in the last segment of that name.
+fn (c &CallCollector) callee_may_name_alias(callee &flat.Node, imports map[string]string) bool {
+	name := callee.value
+	last_dot := markused_name_shape_last_dot(name)
+	if last_dot == -2 {
+		return true
+	}
+	if callee.kind == .selector {
+		// `base.name` and `module.name` are split by the name parser only when
+		// the base and the module are names themselves.
+		if last_dot == -3 || callee.children_count == 0 {
+			return true
+		}
+		base := c.a.child_node(callee, 0)
+		if base.kind != .ident || markused_name_shape_last_dot(base.value) in [-2, -3] {
+			return true
+		}
+		if imported := imports[base.value] {
+			if markused_name_shape_last_dot(imported) in [-2, -3] {
+				return true
+			}
+		}
+	}
+	if last_dot < 0 {
+		return name in c.alias_suffixes
+	}
+	return unsafe { name.substr_unsafe(last_dot + 1, name.len) } in c.alias_suffixes
+}
+
 // receiver_info supports receiver info handling for markused.
 fn receiver_info(a &flat.FlatAst, node &flat.Node) (string, u32) {
 	mut receiver_struct := u32(0)
 	if node.value.contains('.') {
-		receiver_struct = flat.source_type_id(node.value.all_before_last('.'))
+		// The qualifier of a dotted name is the spelling before its last dot.
+		// Interning it directly keeps every `Type.method` name, and the syntax
+		// record of each, out of the process-wide spelling table.
+		last_dot := markused_name_shape_last_dot(node.value)
+		receiver_struct = if last_dot > 0 {
+			flat.source_type_id(unsafe { node.value.substr_unsafe(0, last_dot) })
+		} else {
+			flat.source_type_syntax(node.source_value_id()).qualifier()
+		}
 	}
 	for pi in 0 .. node.children_count {
 		pc := a.child_node(node, pi)
@@ -5380,10 +5975,13 @@ fn receiver_info(a &flat.FlatAst, node &flat.Node) (string, u32) {
 			if receiver_struct != 0 {
 				return pc.value, receiver_struct
 			}
-			clean_type := pc.typ_text().trim_left('&')
-			if pc.value.len > 0 && clean_type.len > 0 && clean_type[0] >= `A`
-				&& clean_type[0] <= `Z` {
-				return pc.value, flat.source_type_id(clean_type)
+			clean_type := flat.source_type_syntax(pc.typ).pointer_raw_base()
+			if pc.value.len > 0 && flat.source_type_syntax(clean_type).first_capital() {
+				return pc.value, if flat.source_type_shape(pc.typ).has(.pointer) {
+					clean_type
+				} else {
+					pc.typ
+				}
 			}
 		}
 	}
@@ -5441,7 +6039,7 @@ fn (c &CallCollector) call_may_target_interface_params(call &flat.Node, resolved
 	}
 	callee := c.a.child_node(call, 0)
 	if callee.kind in [.ident, .selector] {
-		return c.may_target_interface_params(callee.value)
+		return c.may_target_interface_params(callee.value_text())
 	}
 	return false
 }
@@ -5453,15 +6051,15 @@ fn (c &CallCollector) call_signature_candidates(call &flat.Node, resolved_call s
 		return names
 	}
 	callee := c.a.child_node(call, 0)
-	if callee.kind == .ident && callee.value.len > 0 && callee.value !in local_values {
-		markused_add_call_signature_candidate(callee.value, cur_module, mut names)
+	if callee.kind == .ident && callee.value_text().len > 0 && callee.value_text() !in local_values {
+		markused_add_call_signature_candidate(callee.value_text(), cur_module, mut names)
 		return names
 	}
-	if callee.kind == .selector && callee.value.len > 0 && callee.children_count > 0 {
+	if callee.kind == .selector && callee.value_text().len > 0 && callee.children_count > 0 {
 		base := c.a.child_node(callee, 0)
-		if base.kind == .ident && base.value.len > 0 {
-			if imported := imports[base.value] {
-				markused_add_call_signature_candidate('${imported}.${callee.value}', cur_module, mut names)
+		if base.kind == .ident && base.value_text().len > 0 {
+			if imported := imports[base.value_text()] {
+				markused_add_call_signature_candidate('${imported}.${callee.value_text()}', cur_module, mut names)
 			}
 		}
 	}
@@ -5510,7 +6108,7 @@ fn (c &CallCollector) call_receiver_param_offset(callee &flat.Node, imports map[
 fn (c &CallCollector) add_interface_boxed_methods(iface_name_id u32, actual_name_id u32, mut calls []string) {
 	iface_name := flat.source_type_name(iface_name_id)
 	actual_name := flat.source_type_name(actual_name_id)
-	if iface_name.len == 0 || actual_name_id == 0 {
+	if iface_name_id == 0 || actual_name_id == 0 {
 		return
 	}
 	if !c.tc.named_type_implements_interface(actual_name_id, iface_name_id) {
@@ -5563,10 +6161,28 @@ fn (c &CallCollector) collect_interface_boxed_return_methods(node &flat.Node, mu
 	}
 }
 
+// ModuleCalls is the set of callee names already resolved for one calling module:
+// a declared name by its key number (see add_fn_decl_info), any other by its text.
 struct ModuleCalls {
 mut:
-	names map[string]bool
+	names    map[string]bool
+	key_bits []u64
 }
+
+@[direct_array_access; inline]
+fn (calls &ModuleCalls) has_key(key_idx int) bool {
+	return calls.key_bits[key_idx >> 6] & (u64(1) << u32(key_idx & 63)) != 0
+}
+
+@[direct_array_access; inline]
+fn (mut calls ModuleCalls) add_key(key_idx int) {
+	calls.key_bits[key_idx >> 6] |= u64(1) << u32(key_idx & 63)
+}
+
+// Per-key state of the reachability walk (see mark_used_with_test_files).
+const markused_key_settled = u8(1)
+const markused_key_alias_done = u8(2)
+const markused_key_iface_tail_done = u8(4)
 
 // The declaration scan already indexes the raw, qualified and C spellings
 // accepted by library-body convergence. Probe reached names instead of
@@ -5595,7 +6211,10 @@ fn unchecked_used_library_nodes(a &flat.FlatAst, tc &types.TypeChecker, declarat
 // fn_decl body (see precollect_body_calls).
 struct BodyCalls {
 mut:
-	calls         []string
+	calls []string
+	// call_keys[i] is the key number + 1 of calls[i] when it names a declaration
+	// (see add_fn_decl_info) and -1 when it does not. Empty when not computed.
+	call_keys     []i32
 	refs          []string
 	uses_generics bool
 }
@@ -5629,7 +6248,7 @@ fn (c &CallCollector) collect_body_with_generic_detection(node &flat.Node, cur_m
 			inferred_visible_idents = markused_visible_local_idents(c.a, node, visibility_names)
 		}
 	} else {
-		_, local_types, local_ident_types, inferred_visible_idents = c.local_value_info_for_names(node, cur_module, imports, local_values, has_inference_binders)
+		_, local_types, local_ident_types, inferred_visible_idents = c.local_value_info_for_names(node, cur_module, imports, local_values, visibility_names, has_inference_binders)
 	}
 	if receiver_name.len > 0 && receiver_struct != 0 {
 		local_types.set_id(receiver_name, receiver_struct)
@@ -5643,7 +6262,7 @@ fn (c &CallCollector) collect_body_with_generic_detection(node &flat.Node, cur_m
 		calls:         []string{cap: 32}
 		refs:          []string{cap: 8}
 		uses_generics: detect_generics && (c.generic_fn_name_is_known(node.value, cur_module)
-			|| c.type_text_uses_generics(flat.source_type_id(node.value), cur_module, imports)
+			|| c.type_text_uses_generics(node.source_value_id(), cur_module, imports)
 			|| c.node_uses_generics(node, cur_module, imports))
 	}
 	scoped := CallCollector{
@@ -5656,6 +6275,14 @@ fn (c &CallCollector) collect_body_with_generic_detection(node &flat.Node, cur_m
 	}
 	result.uses_generics = scoped.collect_calls_with_locals_and_generics(node, cur_module, imports, receiver_name, receiver_struct, local_values, local_types, visible_local_idents, c.body_checker_edges_authoritative, detect_generics, result.uses_generics, mut result.calls, mut result.refs, true)
 	c.collect_interface_boxed_return_methods(node, mut result.calls)
+	if !c.detect_generics {
+		// The walk without generic detection keeps its per-name state by key
+		// number. Resolve the names here, where bodies are collected in parallel.
+		result.call_keys = []i32{cap: result.calls.len}
+		for call in result.calls {
+			result.call_keys << if info := c.fn_decls[call] { info.key_id + 1 } else { i32(-1) }
+		}
+	}
 	return result
 }
 
@@ -5695,6 +6322,9 @@ fn (c &CallCollector) fork_with_tc(wtc &types.TypeChecker) CallCollector {
 		auto_str_skipped_fields:          c.auto_str_skipped_fields
 		detect_generics:                  c.detect_generics
 		body_checker_edges_authoritative: c.body_checker_edges_authoritative
+		alias_suffixes:                   c.alias_suffixes
+		alias_suffix_count:               c.alias_suffix_count
+		alias_suffixes_built:             c.alias_suffixes_built
 	}
 }
 
@@ -5778,26 +6408,26 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 			uses_generics = true
 		}
 		if detect_generics && !uses_generics && child.kind == .struct_init
-			&& c.generic_type_base_is_known(flat.source_type_id(child.value), cur_module, imports)
+			&& c.generic_type_base_is_known(child.source_value_id(), cur_module, imports)
 			&& c.parsed_type_uses_concrete_generics(c.tc.resolve_type(child_id), 0) {
 			uses_generics = true
 		}
 		match child.kind {
 			.ident {
-				name_is_local := markused_ident_is_visible_local(child_id, child.value, local_values, visible_local_idents)
+				name_is_local := markused_ident_is_visible_local(child_id, child.value_text(), local_values, visible_local_idents)
 				if collect_initializer_ref && !name_is_local {
-					c.add_initializer_ref_candidates(child.value, cur_module, imports, mut initializer_refs)
+					c.add_initializer_ref_candidates(child.value_text(), cur_module, imports, mut initializer_refs)
 				}
 				if !source_edges_authoritative {
-					c.collect_fn_value_ident(child_id, child.value, cur_module, imports, name_is_local, mut calls)
+					c.collect_fn_value_ident(child_id, child.value_text(), cur_module, imports, name_is_local, mut calls)
 				}
 			}
 			.selector {
 				if collect_initializer_ref && !c.selector_base_is_local(child, local_values)
 					&& child.children_count > 0 {
 					base := c.a.child_node(child, 0)
-					if base.kind == .ident && base.value.len > 0 && child.value.len > 0 {
-						c.add_initializer_ref_candidates('${base.value}.${child.value}', cur_module, imports, mut initializer_refs)
+					if base.kind == .ident && base.value_text().len > 0 && child.value_text().len > 0 {
+						c.add_initializer_ref_candidates('${base.value_text()}.${child.value_text()}', cur_module, imports, mut initializer_refs)
 					}
 				}
 				if !source_edges_authoritative {
@@ -5820,7 +6450,7 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 					if int(callee_id) >= 0 {
 						mut callee := &c.a.nodes[int(callee_id)]
 						if detect_generics && !uses_generics && callee.kind == .index
-							&& callee.children_count > 0 && callee.value != 'range' {
+							&& callee.children_count > 0 && callee.value_text() != 'range' {
 							base_name := c.qualified_expr_name(c.a.child(callee, 0))
 							if c.generic_type_base_is_known(flat.source_type_id(base_name), cur_module, imports) {
 								uses_generics = true
@@ -5848,36 +6478,36 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 								base := &c.a.nodes[int(base_id)]
 								if base.kind == .selector {
 									callee = base
-								} else if base.kind == .ident && base.value.len > 0
-									&& base.value !in local_values && (c.is_known_fn_name(base.value)
-									|| c.is_known_fn_name(qualify_fn(cur_module, base.value))) {
+								} else if base.kind == .ident && base.value_text().len > 0
+									&& base.value_text() !in local_values && (c.is_known_fn_name(base.value_text())
+									|| c.is_known_fn_name(qualify_fn(cur_module, base.value_text()))) {
 									callee = base
 								}
 							}
 						}
-						if callee.kind == .ident && callee.value.len > 0 {
+						if callee.kind == .ident && callee.value_text().len > 0 {
 							if resolved_call.len > 0 {
 								calls << resolved_call
 							}
-							if callee.value in ['print', 'println', 'eprint', 'eprintln']
+							if callee.value_text() in ['print', 'println', 'eprint', 'eprintln']
 								&& child.children_count >= 2 {
 								arg_id := c.a.child(child, 1)
 								if c.expr_lowers_to_map_str(arg_id, local_values, local_types) {
 									calls << 'string__plus'
 								}
 							}
-							if callee.value !in local_values {
-								qcallee := qualify_fn(cur_module, callee.value)
-								if qcallee != callee.value && c.is_known_fn_name(qcallee) {
+							if callee.value_text() !in local_values {
+								qcallee := qualify_fn(cur_module, callee.value_text())
+								if qcallee != callee.value_text() && c.is_known_fn_name(qcallee) {
 									calls << qcallee
 								} else {
-									calls << callee.value
-									if qcallee != callee.value {
+									calls << callee.value_text()
+									if qcallee != callee.value_text() {
 										calls << qcallee
 									}
 								}
 							}
-						} else if callee.kind == .selector && callee.value.len > 0 {
+						} else if callee.kind == .selector && callee.value_text().len > 0 {
 							mut has_exact_selector_call := false
 							if callee.children_count > 0 {
 								base_id := c.a.child(callee, 0)
@@ -5888,29 +6518,29 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 									}
 									base := &c.a.nodes[int(base_id)]
 									base_is_local_value := base.kind == .ident
-										&& base.value in local_values
-									if callee.value == 'str'
+										&& base.value_text() in local_values
+									if callee.value_text() == 'str'
 										&& c.expr_lowers_to_map_str(base_id, local_values, local_types) {
 										calls << 'string__plus'
 									}
 									if base_is_local_value {
-										has_exact_selector_call = c.collect_typed_receiver_method(base_id, callee.value, cur_module, imports, local_values, local_types, mut calls)
-										if declared_type_source_id := local_types.type_id(base.value) {
-											c.collect_sum_variant_receiver_methods_for_type_name(declared_type_source_id, callee.value, cur_module, mut calls)
+										has_exact_selector_call = c.collect_typed_receiver_method(base_id, callee.value_text(), cur_module, imports, local_values, local_types, mut calls)
+										if declared_type_source_id := local_types.type_id(base.value_text()) {
+											c.collect_sum_variant_receiver_methods_for_type_name(declared_type_source_id, callee.value_text(), cur_module, mut calls)
 										}
 									}
 									if !has_exact_selector_call && !base_is_local_value {
 										has_exact_selector_call = c.collect_checker_selected_call(resolved_call, mut calls)
 									}
 									if !has_exact_selector_call {
-										has_exact_selector_call = c.collect_sum_variant_receiver_methods(base_id, callee.value, cur_module, mut calls)
+										has_exact_selector_call = c.collect_sum_variant_receiver_methods(base_id, callee.value_text(), cur_module, mut calls)
 									}
 									if !has_exact_selector_call && !base_is_local_value {
-										has_exact_selector_call = c.collect_typed_receiver_method(base_id, callee.value, cur_module, imports, local_values, local_types, mut calls)
+										has_exact_selector_call = c.collect_typed_receiver_method(base_id, callee.value_text(), cur_module, imports, local_values, local_types, mut calls)
 									}
 									if !has_exact_selector_call && base.kind == .ident
-										&& base.value in imports && base.value !in local_values {
-										calls << imports[base.value] + '.' + callee.value
+										&& base.value_text() in imports && base.value_text() !in local_values {
+										calls << imports[base.value_text()] + '.' + callee.value_text()
 										has_exact_selector_call = true
 									}
 									if !has_exact_selector_call && resolved_call.len > 0 {
@@ -5918,46 +6548,50 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 										has_exact_selector_call = true
 									}
 									if !has_exact_selector_call && base.kind == .ident
-										&& base.value in local_values && !(receiver_name.len > 0
-										&& base.value == receiver_name) {
+										&& base.value_text() in local_values && !(receiver_name.len > 0
+										&& base.value_text() == receiver_name) {
+										has_exact_selector_call = true
+									}
+									if !has_exact_selector_call
+										&& c.selector_is_function_field(callee, cur_module, imports, local_values, local_types) {
 										has_exact_selector_call = true
 									}
 									if !has_exact_selector_call {
-										if base.kind == .ident && base.value.len > 0 {
-											if receiver_name.len > 0 && base.value == receiver_name {
-												calls << flat.source_type_name(receiver_struct) + '.' + callee.value
-												qrecv := qualify_fn(cur_module, flat.source_type_name(receiver_struct) + '.' + callee.value)
-												if qrecv != flat.source_type_name(receiver_struct) + '.' + callee.value {
+										if base.kind == .ident && base.value_text().len > 0 {
+											if receiver_name.len > 0 && base.value_text() == receiver_name {
+												calls << flat.source_type_name(receiver_struct) + '.' + callee.value_text()
+												qrecv := qualify_fn(cur_module, flat.source_type_name(receiver_struct) + '.' + callee.value_text())
+												if qrecv != flat.source_type_name(receiver_struct) + '.' + callee.value_text() {
 													calls << qrecv
 												}
 											}
-											mod_name := if base.value in imports {
-												imports[base.value]
+											mod_name := if base.value_text() in imports {
+												imports[base.value_text()]
 											} else {
-												base.value
+												base.value_text()
 											}
-											calls << mod_name + '.' + callee.value
-											calls << qualify_fn(cur_module, base.value + '.' + callee.value)
-											if base.value.len > 0 && base.value[0] >= `A`
-												&& base.value[0] <= `Z` {
-												named_type := c.tc.parse_type(flat.source_type_id(base.value))
+											calls << mod_name + '.' + callee.value_text()
+											calls << qualify_fn(cur_module, base.value_text() + '.' + callee.value_text())
+											if base.value_text().len > 0 && base.value_text()[0] >= `A`
+												&& base.value_text()[0] <= `Z` {
+												named_type := c.tc.parse_type(base.source_value_id())
 												named_type_name_source_id := resolve_type_name(named_type)
 												named_type_name := flat.source_type_name(named_type_name_source_id)
 												if named_type_name_source_id != 0 {
-													calls << named_type_name + '.' + callee.value
+													calls << named_type_name + '.' + callee.value_text()
 												}
 											}
 										} else if base.kind == .selector && base.children_count > 0 {
 											inner_id := c.a.child(base, 0)
 											if int(inner_id) >= 0 {
 												inner := &c.a.nodes[int(inner_id)]
-												if inner.kind == .ident && inner.value.len > 0 {
-													mod_name := if inner.value in imports {
-														imports[inner.value]
+												if inner.kind == .ident && inner.value_text().len > 0 {
+													mod_name := if inner.value_text() in imports {
+														imports[inner.value_text()]
 													} else {
-														inner.value
+														inner.value_text()
 													}
-													calls << mod_name + '.' + base.value + '.' + callee.value
+													calls << mod_name + '.' + base.value_text() + '.' + callee.value_text()
 												}
 											}
 										}
@@ -5965,7 +6599,7 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 								}
 							}
 							if !has_exact_selector_call {
-								calls << callee.value
+								calls << callee.value_text()
 							}
 						} else if resolved_call.len > 0 {
 							calls << resolved_call
@@ -6023,7 +6657,7 @@ fn (c &CallCollector) collect_calls_with_locals_and_generics(node &flat.Node, cu
 						// `h.first[int]`: the method the check resolved it to (see
 						// types.TypeChecker.check_generic_method_value).
 						if name := c.tc.resolved_call_name(child_id) {
-							if (c.tc.fn_generic_params[name] or { []string{} }).len > 0 {
+							if (c.tc.fn_generic_params[name] or { []u32{} }).len > 0 {
 								calls << name
 								uses_generics = true
 							}
@@ -6237,13 +6871,13 @@ fn (c &CallCollector) collect_initializer_refs(node &flat.Node, cur_module strin
 fn (c &CallCollector) collect_initializer_expr_refs(node &flat.Node, cur_module string, imports map[string]string, mut refs []string) {
 	match node.kind {
 		.ident {
-			c.add_initializer_ref_candidates(node.value, cur_module, imports, mut refs)
+			c.add_initializer_ref_candidates(node.value_text(), cur_module, imports, mut refs)
 		}
 		.selector {
 			if node.children_count > 0 {
 				base := c.a.child_node(node, 0)
-				if base.kind == .ident && base.value.len > 0 && node.value.len > 0 {
-					c.add_initializer_ref_candidates('${base.value}.${node.value}', cur_module, imports, mut refs)
+				if base.kind == .ident && base.value_text().len > 0 && node.value_text().len > 0 {
+					c.add_initializer_ref_candidates('${base.value_text()}.${node.value_text()}', cur_module, imports, mut refs)
 				}
 			}
 		}
@@ -6268,15 +6902,15 @@ fn (c &CallCollector) collect_initializer_refs_with_locals(node &flat.Node, cur_
 		child := &c.a.nodes[int(child_id)]
 		match child.kind {
 			.ident {
-				if !markused_ident_is_visible_local(child_id, child.value, local_values, visible_local_idents) {
-					c.add_initializer_ref_candidates(child.value, cur_module, imports, mut refs)
+				if !markused_ident_is_visible_local(child_id, child.value_text(), local_values, visible_local_idents) {
+					c.add_initializer_ref_candidates(child.value_text(), cur_module, imports, mut refs)
 				}
 			}
 			.selector {
 				if !c.selector_base_is_local(child, local_values) && child.children_count > 0 {
 					base := c.a.child_node(child, 0)
-					if base.kind == .ident && base.value.len > 0 && child.value.len > 0 {
-						c.add_initializer_ref_candidates('${base.value}.${child.value}', cur_module, imports, mut refs)
+					if base.kind == .ident && base.value_text().len > 0 && child.value_text().len > 0 {
+						c.add_initializer_ref_candidates('${base.value_text()}.${child.value_text()}', cur_module, imports, mut refs)
 					}
 				}
 			}
@@ -6350,8 +6984,9 @@ fn (c &CallCollector) checked_local_bindings(root &flat.Node, cur_module string,
 	}
 	mut result := CheckedLocalBindings{
 		type_names:  c.new_local_types()
-		ident_names: names.clone()
+		ident_names: names
 	}
+	mut ident_names_owned := false
 	mut bindings := map[string]bool{}
 	mut param_index := 0
 	for i in 0 .. root.children_count {
@@ -6416,7 +7051,13 @@ fn (c &CallCollector) checked_local_bindings(root &flat.Node, cur_module string,
 				}
 				bindings[binding.value] = true
 				loop_names[binding.value] = true
-				result.ident_names[binding.value] = true
+				if !result.ident_names[binding.value] {
+					if !ident_names_owned {
+						result.ident_names = result.ident_names.clone()
+						ident_names_owned = true
+					}
+					result.ident_names[binding.value] = true
+				}
 			}
 		}
 		if node.kind == .call {
@@ -6572,16 +7213,16 @@ fn markused_direct_sum_type(typ types.Type) bool {
 @[direct_array_access]
 fn (c &CallCollector) local_value_info_with_visibility(node &flat.Node, cur_module string, imports map[string]string) (map[string]bool, flat.TypeTextBindings, flat.NodeTypeTextBindings, map[int]bool) {
 	names, has_inference_binders := c.local_value_names(node)
-	return c.local_value_info_for_names(node, cur_module, imports, names, has_inference_binders)
+	visibility_names := c.local_value_visibility_names(names, cur_module, imports)
+	return c.local_value_info_for_names(node, cur_module, imports, names, visibility_names, has_inference_binders)
 }
 
 @[direct_array_access]
-fn (c &CallCollector) local_value_info_for_names(node &flat.Node, cur_module string, imports map[string]string, names map[string]bool, has_inference_binders bool) (map[string]bool, flat.TypeTextBindings, flat.NodeTypeTextBindings, map[int]bool) {
+fn (c &CallCollector) local_value_info_for_names(node &flat.Node, cur_module string, imports map[string]string, names map[string]bool, visibility_names map[string]bool, has_inference_binders bool) (map[string]bool, flat.TypeTextBindings, flat.NodeTypeTextBindings, map[int]bool) {
 	mut type_names := c.new_local_types()
 	mut ident_types := c.new_ident_types()
 	// Scope visibility only distinguishes local names that can also name a
-	// function or constant. Other bodies do not need a second binding walk.
-	visibility_names := c.local_value_visibility_names(names, cur_module, imports)
+	// function or constant. The caller already identified those names.
 	visible_local_idents := if visibility_names.len > 0 {
 		markused_visible_local_idents(c.a, node, visibility_names)
 	} else {
@@ -6592,18 +7233,7 @@ fn (c &CallCollector) local_value_info_for_names(node &flat.Node, cur_module str
 	if names.len == 0 && !has_inference_binders {
 		return names, type_names, ident_types, visible_local_idents
 	}
-	param_types := c.local_fn_param_type_names(node, cur_module)
-	for i in 0 .. node.children_count {
-		child_id := c.a.child(node, i)
-		if int(child_id) >= 0 {
-			param := c.a.node(child_id)
-			if param.kind == .param && param.value.len > 0 && param.typ != 0 {
-				type_names.set_id(param.value, param_types.type_id(param.value) or {
-					markused_resolve_imported_source_type(param.typ, imports)
-				})
-			}
-		}
-	}
+	c.set_local_fn_param_types(node, cur_module, imports, mut type_names)
 	// Infer calls using the locals visible at each identifier, not declarations
 	// collected later in the body or in a different block. The call walk reuses
 	// this same visibility map when local names collide with declarations.
@@ -6704,11 +7334,37 @@ struct LocalTypeChange {
 	present bool
 }
 
+struct LocalNameChange {
+	name    string
+	present bool
+}
+
+struct LocalNameState {
+mut:
+	names   map[string]bool
+	owned   bool
+	changes []LocalNameChange
+}
+
+fn (mut state LocalNameState) restore(mark int) {
+	for state.changes.len > mark {
+		change := state.changes.pop()
+		if change.present {
+			state.names[change.name] = false
+		} else {
+			state.names.delete(change.name)
+		}
+	}
+}
+
 // markused_resolve_imported_source_type keeps a source spelling numeric across import resolution.
 fn markused_resolve_imported_source_type(typ_id u32, imports map[string]string) u32 {
-	name := flat.source_type_name(typ_id)
-	resolved := markused_resolve_imported_name(name, imports)
-	return if resolved == name { typ_id } else { flat.source_type_id(resolved) }
+	if !flat.source_type_shape(typ_id).has(.dotted) { return typ_id }
+	syntax := flat.source_type_syntax(typ_id)
+	if module_name := imports[flat.source_type_name(syntax.qualifier())] {
+		return flat.source_type_composition_two(.qualified, flat.source_type_id(module_name), syntax.unqualified())
+	}
+	return typ_id
 }
 
 fn markused_set_local_type(name string, typ_id u32, mut type_names flat.TypeTextBindings, mut changes []LocalTypeChange) {
@@ -6734,12 +7390,13 @@ fn markused_restore_local_types(mark int, mut type_names flat.TypeTextBindings, 
 
 fn (c &CallCollector) infer_local_type_bindings(node &flat.Node, cur_module string, imports map[string]string, names map[string]bool, mut type_names flat.TypeTextBindings, mut ident_types flat.NodeTypeTextBindings, root bool) {
 	mut changes := []LocalTypeChange{}
-	c.infer_local_type_bindings_scoped(node, cur_module, imports, names, mut type_names,
+	mut name_state := LocalNameState{ names: names }
+	c.infer_local_type_bindings_scoped(node, cur_module, imports, mut name_state, mut type_names,
 		mut ident_types, root, mut changes)
 }
 
 @[direct_array_access]
-fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_module string, imports map[string]string, names map[string]bool, mut type_names flat.TypeTextBindings, mut ident_types flat.NodeTypeTextBindings, root bool, mut changes []LocalTypeChange) {
+fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_module string, imports map[string]string, mut name_state LocalNameState, mut type_names flat.TypeTextBindings, mut ident_types flat.NodeTypeTextBindings, root bool, mut changes []LocalTypeChange) {
 	for i in 0 .. node.children_count {
 		id := c.a.child(node, i)
 		if int(id) < 0 {
@@ -6750,8 +7407,26 @@ fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_modu
 			continue
 		}
 		if child.kind == .for_in_stmt {
-			mut nested_names := names.clone()
 			mark := changes.len
+			name_mark := name_state.changes.len
+			// Share the outer name set until a loop actually adds a name. Once
+			// copied, one private map serves every nested loop in this inference.
+			if child.children_count >= 3 {
+				for binding_index in 0 .. 2 {
+					binding := c.a.child_node(child, binding_index)
+					if binding.kind != .ident || binding.value in ['', '_'] || name_state.names[binding.value] {
+						continue
+					}
+					if !name_state.owned {
+						name_state.names = name_state.names.clone()
+						name_state.owned = true
+					}
+					name_state.changes << LocalNameChange{
+						name:    binding.value
+						present: binding.value in name_state.names
+					}
+				}
+			}
 			// Registration changes only the key and value bindings. Journal them,
 			// then restore every loop-local change when this scope finishes.
 			for binding_index in 0 .. 2 {
@@ -6763,31 +7438,32 @@ fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_modu
 					changes << LocalTypeChange{ name: binding.value }
 				}
 			}
-			c.register_top_level_for_in_vars(child, cur_module, imports, mut nested_names,
+			c.register_top_level_for_in_vars(child, cur_module, imports, mut name_state.names,
 				mut type_names)
-			c.infer_local_type_bindings_scoped(child, cur_module, imports, nested_names,
+			c.infer_local_type_bindings_scoped(child, cur_module, imports, mut name_state,
 				mut type_names, mut ident_types, false, mut changes)
 			markused_restore_local_types(mark, mut type_names, mut changes)
+			name_state.restore(name_mark)
 			continue
 		}
 		if child.kind == .lambda_expr {
 			mut nested_types := type_names.clone()
 			c.seed_lambda_param_types(id, child, node, cur_module, imports, type_names,
 				mut nested_types)
-			c.infer_local_type_bindings(child, cur_module, imports, names, mut nested_types,
+			c.infer_local_type_bindings(child, cur_module, imports, name_state.names, mut nested_types,
 				mut ident_types, false)
 			continue
 		}
 		if child.kind in [.block, .if_expr, .match_stmt, .match_branch, .select_stmt, .select_branch,
 			.for_stmt, .fn_literal, .comptime_if, .comptime_for, .defer_stmt, .lock_expr] {
 			if root && child.kind == .block {
-				c.infer_local_type_bindings_scoped(child, cur_module, imports, names, mut type_names,
+				c.infer_local_type_bindings_scoped(child, cur_module, imports, mut name_state, mut type_names,
 					mut ident_types, false, mut changes)
 			} else {
 				// Keep only changed bindings, rather than cloning all outer locals
 				// for every branch and nested block.
 				mark := changes.len
-				c.infer_local_type_bindings_scoped(child, cur_module, imports, names, mut type_names,
+				c.infer_local_type_bindings_scoped(child, cur_module, imports, mut name_state, mut type_names,
 					mut ident_types, false, mut changes)
 				markused_restore_local_types(mark, mut type_names, mut changes)
 			}
@@ -6809,7 +7485,7 @@ fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_modu
 					rhs := c.a.node(rhs_id)
 					if rhs.children_count > 0 {
 						mark := changes.len
-						c.infer_local_type_bindings_scoped(rhs, cur_module, imports, names,
+						c.infer_local_type_bindings_scoped(rhs, cur_module, imports, mut name_state,
 							mut type_names, mut ident_types, false, mut changes)
 						markused_restore_local_types(mark, mut type_names, mut changes)
 					}
@@ -6826,11 +7502,9 @@ fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_modu
 			mut parts := []u32{}
 			if rhs_count == 1 && lhs_count > 1 {
 				rhs_id := c.a.child(child, 1)
-				tuple := flat.source_type_name(c.top_level_decl_rhs_type_name(rhs_id, cur_module, imports, names,
-					pre_types))
-				if tuple.starts_with('(') && tuple.ends_with(')') {
-					parts = flat.TypeTextList.from_names(markused_split_generic_args(tuple[1..tuple.len - 1])).ids
-				}
+				tuple := c.top_level_decl_rhs_type_name(rhs_id, cur_module, imports, name_state.names, pre_types)
+				tuple_syntax := flat.source_type_syntax(tuple)
+				if tuple_syntax.tuple_like() { parts = tuple_syntax.tuple_components() }
 			}
 			for j in 0 .. lhs_count {
 				lhs_idx := if j < rhs_count { j * 2 } else { rhs_count + j }
@@ -6852,7 +7526,7 @@ fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_modu
 				type_name := if lhs_count == 1 && child.typ != 0 {
 					c.local_decl_type_name(child.typ, rhs_id, cur_module, imports, pre_types)
 				} else {
-					c.top_level_decl_rhs_type_name(rhs_id, cur_module, imports, names, pre_types)
+					c.top_level_decl_rhs_type_name(rhs_id, cur_module, imports, name_state.names, pre_types)
 				}
 				if type_name != 0 {
 					markused_set_local_type(lhs.value, type_name, mut type_names, mut changes)
@@ -6866,7 +7540,7 @@ fn (c &CallCollector) infer_local_type_bindings_scoped(node &flat.Node, cur_modu
 			}
 		}
 		if child.children_count > 0 {
-			c.infer_local_type_bindings_scoped(child, cur_module, imports, names, mut type_names,
+			c.infer_local_type_bindings_scoped(child, cur_module, imports, mut name_state, mut type_names,
 				mut ident_types, false, mut changes)
 		}
 	}
@@ -6914,30 +7588,131 @@ fn (c &CallCollector) seed_lambda_param_types(id flat.NodeId, lambda &flat.Node,
 	}
 }
 
+const markused_max_inline_fn_params = 16
+
+// set_local_fn_param_types binds each named, typed parameter of a fn declaration.
+// A checked signature with one entry per named parameter supplies the types
+// (the last of duplicate names wins); otherwise the source spelling is resolved
+// through the file's imports.
 @[direct_array_access]
-fn (c &CallCollector) local_fn_param_type_names(node &flat.Node, cur_module string) flat.TypeTextBindings {
-	mut result := c.new_local_types()
-	mut param_names := []string{}
+fn (c &CallCollector) set_local_fn_param_types(node &flat.Node, cur_module string, imports map[string]string, mut type_names flat.TypeTextBindings) {
+	mut named := [markused_max_inline_fn_params]flat.NodeId{}
+	mut named_count := 0
 	for i in 0 .. node.children_count {
-		child := c.a.child_node(node, i)
+		child_id := c.a.child(node, i)
+		child := c.a.node(child_id)
 		if child.kind == .param && child.value.len > 0 {
-			param_names << child.value
+			if named_count < markused_max_inline_fn_params {
+				named[named_count] = child_id
+			}
+			named_count++
 		}
 	}
-	if param_names.len == 0 {
-		return result
+	if named_count == 0 {
+		return
 	}
-	for candidate in markused_fn_signature_name_candidates(node.value, cur_module) {
-		params := c.tc.fn_param_types[candidate] or { continue }
-		if params.len != param_names.len {
+	if named_count > markused_max_inline_fn_params {
+		c.set_many_local_fn_param_types(node, cur_module, imports, named_count, mut type_names)
+		return
+	}
+	params := c.local_fn_signature_param_types(node.value, cur_module, named_count) or {
+		for k in 0 .. named_count {
+			param := c.a.node(named[k])
+			if param.typ != 0 {
+				type_names.set_id(param.value, markused_resolve_imported_source_type(param.typ,
+					imports))
+			}
+		}
+		return
+	}
+	// Intern every signature type in order before binding, as a full name table would.
+	mut ids := [markused_max_inline_fn_params]u32{}
+	for k in 0 .. named_count {
+		ids[k] = params[k].source_type_id()
+	}
+	for k in 0 .. named_count {
+		param := c.a.node(named[k])
+		if param.typ == 0 {
 			continue
 		}
-		for i, name in param_names {
-			result.set_id(name, params[i].source_type_id())
+		mut last := k
+		for j := named_count - 1; j > k; j-- {
+			if c.a.node(named[j]).value == param.value {
+				last = j
+				break
+			}
 		}
-		return result
+		type_names.set_id(param.value, ids[last])
 	}
-	return result
+}
+
+// set_many_local_fn_param_types is set_local_fn_param_types for declarations
+// with more parameters than fit its inline buffers.
+@[direct_array_access]
+fn (c &CallCollector) set_many_local_fn_param_types(node &flat.Node, cur_module string, imports map[string]string, named_count int, mut type_names flat.TypeTextBindings) {
+	mut param_types := c.new_local_types()
+	if params := c.local_fn_signature_param_types(node.value, cur_module, named_count) {
+		mut k := 0
+		for i in 0 .. node.children_count {
+			child := c.a.child_node(node, i)
+			if child.kind == .param && child.value.len > 0 {
+				param_types.set_id(child.value, params[k].source_type_id())
+				k++
+			}
+		}
+	}
+	for i in 0 .. node.children_count {
+		param := c.a.child_node(node, i)
+		if param.kind == .param && param.value.len > 0 && param.typ != 0 {
+			type_names.set_id(param.value, param_types.type_id(param.value) or {
+				markused_resolve_imported_source_type(param.typ, imports)
+			})
+		}
+	}
+}
+
+// local_fn_signature_param_types returns the checked parameter types of fn
+// `name` when they have `param_count` entries. It probes the spellings of
+// markused_fn_signature_name_candidates in the same order, deriving a C name
+// only after the spellings before it missed.
+fn (c &CallCollector) local_fn_signature_param_types(name string, cur_module string, param_count int) ?[]types.Type {
+	module_first := cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin'
+	first := if module_first { '${cur_module}.${name}' } else { name }
+	if params := c.fn_param_types_with_count(first, param_count) {
+		return params
+	}
+	first_c := markused_c_name(first)
+	if first_c != first {
+		if params := c.fn_param_types_with_count(first_c, param_count) {
+			return params
+		}
+	}
+	if !module_first {
+		// The qualified spelling equals `name` outside modules.
+		return none
+	}
+	if params := c.fn_param_types_with_count(name, param_count) {
+		return params
+	}
+	name_c := markused_c_name(name)
+	if name_c != name && name_c != first && name_c != first_c {
+		if params := c.fn_param_types_with_count(name_c, param_count) {
+			return params
+		}
+	}
+	return none
+}
+
+@[inline]
+fn (c &CallCollector) fn_param_types_with_count(key string, param_count int) ?[]types.Type {
+	if key.len == 0 {
+		return none
+	}
+	params := c.tc.fn_param_types[key] or { return none }
+	if params.len != param_count {
+		return none
+	}
+	return params
 }
 
 fn (c &CallCollector) local_decl_type_name(declared_id u32, rhs_id flat.NodeId, cur_module string, imports map[string]string, local_types flat.TypeTextBindings) u32 {
@@ -6965,24 +7740,18 @@ fn (c &CallCollector) local_decl_type_name(declared_id u32, rhs_id flat.NodeId, 
 // modules with one checker view, so parsing that source spelling through the
 // worker's last module would attach an unrelated module to the alias.
 fn (c &CallCollector) contextual_alias_type_name(type_text_id u32, cur_module string, imports map[string]string) ?u32 {
-	type_text := flat.source_type_name(type_text_id)
-	clean := type_text.trim_space()
-	for prefix in ['mut ', 'shared ', 'atomic ', '...', '[]', '&', '?', '!'] {
-		if clean.starts_with(prefix) {
-			inner := flat.source_type_name(c.contextual_alias_type_name(flat.source_type_id(clean[prefix.len..]), cur_module, imports) or {
-				return none
-			})
-			return flat.source_type_id(prefix + inner)
+	clean := markused_trimmed_source_type(type_text_id)
+	shape := flat.source_type_shape(clean)
+	for i, wrapper in [flat.SourceTypeShape.mutable_type, .shared_type, .atomic_type, .variadic,
+		.array_type, .pointer, .option_type, .result_type] {
+		if shape.has(wrapper) {
+			inner := c.contextual_alias_type_name(flat.source_type_syntax(clean).raw_base(), cur_module, imports) or { return none }
+			kind := [flat.SourceTypeComposition.mutable_parameter, .shared_type, .atomic_type,
+				.variadic_parameter, .array, .pointer, .option, .result][i]
+			return flat.source_type_composition_one(kind, inner)
 		}
 	}
-	clean_id := flat.source_type_id(clean)
-	resolved := markused_resolve_imported_source_type(clean_id, imports)
-	for candidate in markused_alias_type_candidates(resolved, clean_id, cur_module) {
-		if c.tc.type_aliases.contains(flat.source_type_name(candidate)) {
-			return candidate
-		}
-	}
-	return none
+	return c.alias_type_name_from_id(clean, cur_module, imports)
 }
 
 fn markused_fn_signature_name_candidates(name string, cur_module string) []string {
@@ -7047,7 +7816,10 @@ fn markused_visible_local_idents(a &flat.FlatAst, root &flat.Node, local_values 
 }
 
 fn markused_ident_is_visible_local(id flat.NodeId, name string, local_values map[string]bool, visible_local_idents map[int]bool) bool {
-	return name.len > 0 && name in local_values && int(id) in visible_local_idents
+	// The integer node-id probe is cheaper than hashing the name and rejects
+	// most identifiers, so it runs first; the result is the same conjunction.
+	return name.len > 0 && visible_local_idents.len > 0 && int(id) in visible_local_idents
+		&& name in local_values
 }
 
 fn markused_push_visible_local(name string, mut locals map[string]int, mut local_stack []string) {
@@ -7156,8 +7928,8 @@ fn markused_mark_visible_local_ident(a &flat.FlatAst, id flat.NodeId, local_valu
 
 fn (c &CallCollector) top_level_decl_rhs_type_name(rhs_id flat.NodeId, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings) u32 {
 	rhs := c.a.node(rhs_id)
-	if rhs.kind == .struct_init && rhs.value.len > 0 {
-		resolved := markused_resolve_imported_source_type(flat.source_type_id(rhs.value), imports)
+	if rhs.kind == .struct_init && rhs.source_value_id() != 0 {
+		resolved := markused_resolve_imported_source_type(rhs.source_value_id(), imports)
 		struct_type := c.struct_lookup_name(resolved, cur_module)
 		if struct_type != 0 {
 			return struct_type
@@ -7168,8 +7940,8 @@ fn (c &CallCollector) top_level_decl_rhs_type_name(rhs_id flat.NodeId, cur_modul
 		// An alias-to-struct literal (`Alias{...}` where `type Alias = Base`) is not
 		// itself a struct key; keep the alias name so a later method call on the var
 		// resolves `Alias.method` (methods are registered on the alias).
-		if c.tc.type_aliases.contains(flat.source_type_name(resolved))
-			|| flat.source_type_name(markused_resolve_imported_source_type(flat.source_type_id(rhs.value), imports)) in c.tc.type_aliases.ids {
+		if c.tc.type_aliases.contains(resolved)
+			|| markused_resolve_imported_source_type(rhs.source_value_id(), imports) in c.tc.type_aliases.ids {
 			return resolved
 		}
 		return struct_type
@@ -7266,8 +8038,7 @@ fn (c &CallCollector) collect_top_level_assign_calls(node &flat.Node, cur_module
 			if lhs.kind == .ident && lhs.value.len > 0 {
 				local_values[lhs.value] = true
 				type_name_source_id_4 := c.top_level_decl_rhs_type_name(rhs_id, cur_module, imports, pre_values, pre_types)
-				type_name := flat.source_type_name(type_name_source_id_4)
-				if type_name.len > 0 {
+				if type_name_source_id_4 != 0 {
 					local_types.set_id(lhs.value, type_name_source_id_4)
 				}
 			}
@@ -7303,8 +8074,7 @@ fn (c &CallCollector) collect_top_level_global_decl_calls(node &flat.Node, cur_m
 		if field.children_count > 0 {
 			expr_id := c.a.child(field, 0)
 			type_name_source_id_5 := c.top_level_decl_rhs_type_name(expr_id, cur_module, imports, pre_values, pre_types)
-			type_name := flat.source_type_name(type_name_source_id_5)
-			if type_name.len > 0 {
+			if type_name_source_id_5 != 0 {
 				local_types.set_id(field.value, type_name_source_id_5)
 			}
 		}
@@ -7321,8 +8091,8 @@ fn (c &CallCollector) collect_top_level_expr_calls(id flat.NodeId, cur_module st
 		child := c.a.node(child_id)
 		match child.kind {
 			.ident {
-				if child.value !in local_values {
-					c.collect_fn_value_ident(child_id, child.value, cur_module, imports, false, mut calls)
+				if child.value_text() !in local_values {
+					c.collect_fn_value_ident(child_id, child.value_text(), cur_module, imports, false, mut calls)
 				}
 			}
 			.selector {
@@ -7339,7 +8109,7 @@ fn (c &CallCollector) collect_top_level_expr_calls(id flat.NodeId, cur_module st
 					// method-value wrapper; a plain field access resolves to no method and
 					// is left untouched.
 					base_id := c.a.child(child, 0)
-					c.collect_top_level_typed_receiver_method(base_id, child.value, cur_module, imports, local_values, local_types, mut calls)
+					c.collect_top_level_typed_receiver_method(base_id, child.value_text(), cur_module, imports, local_values, local_types, mut calls)
 				}
 			}
 			.call {
@@ -7449,7 +8219,7 @@ fn (c &CallCollector) selector_base_is_local(node &flat.Node, local_values map[s
 		return false
 	}
 	base := c.a.node(base_id)
-	return base.kind == .ident && base.value in local_values
+	return base.kind == .ident && base.value_text() in local_values
 }
 
 fn (c &CallCollector) expr_lowers_to_map_str(id flat.NodeId, local_values map[string]bool, local_types flat.TypeTextBindings) bool {
@@ -7483,8 +8253,7 @@ fn (c &CallCollector) top_level_expr_lowers_to_map_str(id flat.NodeId, cur_modul
 // imports and local bindings, before the checker has cached their expression types.
 fn (c &CallCollector) collect_top_level_stringification_calls(id flat.NodeId, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings, mut calls []string) {
 	type_name_source_id_6 := c.top_level_expr_type_name(id, cur_module, imports, local_values, local_types, false)
-	type_name := flat.source_type_name(type_name_source_id_6)
-	if type_name.len == 0 {
+	if type_name_source_id_6 == 0 {
 		return
 	}
 	typ := c.tc.parse_canonical_type(type_name_source_id_6)
@@ -7511,11 +8280,11 @@ fn (c &CallCollector) collect_top_level_call(call_id flat.NodeId, call &flat.Nod
 		return
 	}
 	callee := c.a.node(callee_id)
-	if callee.kind == .ident && callee.value.len > 0 {
+	if callee.kind == .ident && callee.value_text().len > 0 {
 		if resolved_call.len > 0 {
 			calls << resolved_call
 		}
-		if callee.value in ['print', 'println', 'eprint', 'eprintln'] && call.children_count >= 2 {
+		if callee.value_text() in ['print', 'println', 'eprint', 'eprintln'] && call.children_count >= 2 {
 			arg_id := c.a.child(call, 1)
 			c.collect_top_level_stringification_calls(arg_id, cur_module, imports, local_values,
 				local_types, mut calls)
@@ -7523,15 +8292,15 @@ fn (c &CallCollector) collect_top_level_call(call_id flat.NodeId, call &flat.Nod
 				calls << 'string__plus'
 			}
 		}
-		if callee.value !in local_values {
-			calls << callee.value
-			qcallee := qualify_fn(cur_module, callee.value)
-			if qcallee != callee.value {
+		if callee.value_text() !in local_values {
+			calls << callee.value_text()
+			qcallee := qualify_fn(cur_module, callee.value_text())
+			if qcallee != callee.value_text() {
 				calls << qcallee
 			}
 		}
-	} else if callee.kind == .selector && callee.value.len > 0 {
-		c.collect_top_level_selector_call(callee, callee.value, resolved_call, cur_module, imports, local_values, local_types, mut calls)
+	} else if callee.kind == .selector && callee.value_text().len > 0 {
+		c.collect_top_level_selector_call(callee, callee.value_text(), resolved_call, cur_module, imports, local_values, local_types, mut calls)
 	} else if resolved_call.len > 0 {
 		calls << resolved_call
 	}
@@ -7596,13 +8365,13 @@ fn (c &CallCollector) generic_call_possible(call &flat.Node, resolved_call strin
 		callee = c.a.child_node(callee, 0)
 	}
 	if callee.kind == .ident {
-		return callee.value !in local_values && (callee.value.all_after_last('.') in gate.names
-			|| callee.value.contains('_T_'))
+		return callee.value_text() !in local_values && (callee.value_text().all_after_last('.') in gate.names
+			|| callee.value_text().contains('_T_'))
 	}
 	if callee.kind == .selector && callee.children_count > 0 {
 		base := c.a.child_node(callee, 0)
-		return base.kind == .ident && base.value !in local_values
-			&& (callee.value.all_after_last('.') in gate.names || callee.value.contains('_T_'))
+		return base.kind == .ident && base.value_text() !in local_values
+			&& (callee.value_text().all_after_last('.') in gate.names || callee.value_text().contains('_T_'))
 	}
 	return false
 }
@@ -7619,7 +8388,7 @@ fn (c &CallCollector) collect_generic_alias_operator_usage(call &flat.Node, reso
 
 		inferred := c.infer_alias_generic_args(call, candidate, param_texts_source_ids.clone(), generic_params,
 			cur_module, imports, local_values, local_types)
-		if inferred.ids.len == 0 {
+		if inferred.len == 0 {
 			continue
 		}
 		specialized_locals := c.generic_alias_local_type_names(fn_node, info.module, imports, inferred)
@@ -7634,17 +8403,17 @@ fn (c &CallCollector) generic_alias_operator_call_candidates(call &flat.Node, re
 	if callee.kind == .index && callee.children_count > 0 && callee.value != 'range' {
 		callee = c.a.child_node(callee, 0)
 	}
-	if callee.kind == .ident && callee.value.len > 0 && callee.value !in local_values {
-		c.add_generic_alias_candidate(callee.value, mut names)
-		c.add_generic_alias_candidate(qualify_fn(cur_module, callee.value), mut names)
-	} else if callee.kind == .selector && callee.value.len > 0 && callee.children_count > 0 {
+	if callee.kind == .ident && callee.value_text().len > 0 && callee.value_text() !in local_values {
+		c.add_generic_alias_candidate(callee.value_text(), mut names)
+		c.add_generic_alias_candidate(qualify_fn(cur_module, callee.value_text()), mut names)
+	} else if callee.kind == .selector && callee.value_text().len > 0 && callee.children_count > 0 {
 		base := c.a.child_node(callee, 0)
-		if base.kind == .ident && base.value.len > 0 && base.value !in local_values {
-			if imported := imports[base.value] {
-				c.add_generic_alias_candidate('${imported}.${callee.value}', mut names)
+		if base.kind == .ident && base.value_text().len > 0 && base.value_text() !in local_values {
+			if imported := imports[base.value_text()] {
+				c.add_generic_alias_candidate('${imported}.${callee.value_text()}', mut names)
 			}
-			c.add_generic_alias_candidate('${base.value}.${callee.value}', mut names)
-			c.add_generic_alias_candidate(qualify_fn(cur_module, '${base.value}.${callee.value}'), mut names)
+			c.add_generic_alias_candidate('${base.value_text()}.${callee.value_text()}', mut names)
+			c.add_generic_alias_candidate(qualify_fn(cur_module, '${base.value_text()}.${callee.value_text()}'), mut names)
 		}
 	}
 	return names
@@ -7679,11 +8448,11 @@ fn (c &CallCollector) generic_candidate_is_generic(name string) bool {
 	return false
 }
 
-fn (c &CallCollector) generic_fn_param_names(name string, fn_node &flat.Node) []string {
+fn (c &CallCollector) generic_fn_param_names(name string, fn_node &flat.Node) []u32 {
 	if params := c.tc.fn_generic_params[name] {
 		return params
 	}
-	return fn_node.generic_params().clone()
+	return types.generic_param_ids(fn_node.generic_params())
 }
 
 fn (c &CallCollector) generic_fn_param_type_texts(name string, fn_node &flat.Node) []u32 {
@@ -7700,8 +8469,8 @@ fn (c &CallCollector) generic_fn_param_type_texts(name string, fn_node &flat.Nod
 	return result
 }
 
-fn (c &CallCollector) infer_alias_generic_args(call &flat.Node, fn_name string, param_texts_ids []u32, generic_params []string, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings) flat.TypeTextBindings {
-	mut inferred := c.new_local_types()
+fn (c &CallCollector) infer_alias_generic_args(call &flat.Node, fn_name string, param_texts_ids []u32, generic_params []u32, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings) map[u32]u32 {
+	mut inferred := map[u32]u32{}
 	if call.children_count == 0 || param_texts_ids.len == 0 || generic_params.len == 0 {
 		return inferred
 	}
@@ -7736,32 +8505,31 @@ fn (c &CallCollector) infer_alias_generic_args(call &flat.Node, fn_name string, 
 	return inferred
 }
 
-fn (c &CallCollector) infer_alias_generic_argument(fn_name string, pattern_id u32, arg_id flat.NodeId, generic_params []string, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings, mut inferred flat.TypeTextBindings) {
-	pattern := flat.source_type_name(pattern_id)
+fn (c &CallCollector) infer_alias_generic_argument(fn_name string, pattern_id u32, arg_id flat.NodeId, generic_params []u32, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings, mut inferred map[u32]u32) {
 	arg := c.a.node(arg_id)
-	if pattern.starts_with('...') && arg.kind == .prefix && arg.value == '...'
+	if flat.source_type_shape(pattern_id).has(.variadic) && arg.kind == .prefix && arg.value == '...'
 		&& arg.children_count > 0 {
-		c.infer_alias_generic_argument(fn_name, flat.source_type_id('[]' + pattern[3..]), c.a.child(arg, 0),
+		c.infer_alias_generic_argument(fn_name, flat.source_type_composition_one(.array, flat.source_type_syntax(pattern_id).raw_base()), c.a.child(arg, 0),
 			generic_params, cur_module, imports, local_values, local_types, mut inferred)
 		return
 	}
 	if actual := c.alias_aware_expr_type(arg_id, cur_module, imports, local_values, local_types) {
 		markused_infer_alias_generic_type(pattern_id, actual, generic_params, mut inferred)
 	}
-	if inferred.ids.len < generic_params.len {
+	if inferred.len < generic_params.len {
 		actual_text_source_id := c.top_level_expr_type_name(arg_id, cur_module, imports, local_values,
 			local_types, false)
 		if actual_text_source_id != 0 && actual_text_source_id != flat.source_type_unknown {
 			markused_infer_generic_type_text(pattern_id, actual_text_source_id, generic_params, mut inferred)
 		}
 	}
-	if inferred.ids.len < generic_params.len {
+	if inferred.len < generic_params.len {
 		if actual := c.alias_aware_expr_type(arg_id, cur_module, imports, local_values, local_types) {
 			for generic, concrete in c.tc.infer_generic_reachability_type_args(fn_name,
 				pattern_id, actual, generic_params) {
-				if !inferred.contains(generic) && concrete != flat.source_type_unknown
+				if generic !in inferred && concrete != flat.source_type_unknown
 					&& concrete != flat.source_type_generic {
-					inferred.set_id(generic, concrete)
+					inferred[generic] = concrete
 				}
 			}
 		}
@@ -7769,8 +8537,7 @@ fn (c &CallCollector) infer_alias_generic_argument(fn_name string, pattern_id u3
 }
 
 fn (c &CallCollector) generic_factory_short_struct_field_type_text(fn_name string, param_text_id u32, field_name string, cur_module string) u32 {
-	param_text := flat.source_type_name(param_text_id)
-	base, args, is_generic := markused_generic_app_parts(param_text)
+	base, args, is_generic := markused_generic_app_parts(param_text_id)
 	if !is_generic || field_name.len == 0 {
 		return u32(0)
 	}
@@ -7782,10 +8549,10 @@ fn (c &CallCollector) generic_factory_short_struct_field_type_text(fn_name strin
 			decl_imports = c.imports(decl.import_context)
 		}
 	}
-	resolved_base := markused_resolve_imported_source_type(flat.source_type_id(base), decl_imports)
+	resolved_base := markused_resolve_imported_source_type(base, decl_imports)
 	mut candidates := []u32{}
-	if !flat.source_type_name(resolved_base).contains('.') && decl_module !in ['', 'main', 'builtin'] {
-		candidates << flat.source_type_id('${decl_module}.${flat.source_type_name(resolved_base)}')
+	if !flat.source_type_shape(resolved_base).has(.dotted) && decl_module !in ['', 'main', 'builtin'] {
+		candidates << flat.source_type_composition_two(.qualified, flat.source_type_id(decl_module), resolved_base)
 	}
 	candidates << resolved_base
 	for candidate in candidates {
@@ -7811,10 +8578,10 @@ fn (c &CallCollector) generic_factory_short_struct_field_type_text(fn_name strin
 		if field_type == 0 {
 			continue
 		}
-		params := c.tc.struct_generic_params[flat.source_type_name(candidate)] or {
-			c.tc.struct_generic_params[base] or { []string{} }
+		params := c.tc.struct_generic_params[candidate] or {
+			c.tc.struct_generic_params[base] or { []u32{} }
 		}
-		return types.subst_generic_text(field_type, flat.TypeTextList.from_names(args).ids, params)
+		return types.subst_generic_text(field_type, args, params)
 	}
 	return u32(0)
 }
@@ -7879,11 +8646,11 @@ fn (c &CallCollector) syntax_alias_expr_type(id flat.NodeId, cur_module string, 
 			}
 		}
 		.cast_expr {
-			if node.value.len > 0 {
-				if contextual_alias_source_id := c.contextual_alias_type_name(flat.source_type_id(node.value), cur_module, imports) {
+			if node.source_value_id() != 0 {
+				if contextual_alias_source_id := c.contextual_alias_type_name(node.source_value_id(), cur_module, imports) {
 					return c.tc.parse_canonical_type(contextual_alias_source_id)
 				}
-				if alias_type := c.alias_type_from_name(flat.source_type_id(node.value), cur_module, imports) {
+				if alias_type := c.alias_type_from_name(node.source_value_id(), cur_module, imports) {
 					return alias_type
 				}
 			}
@@ -7895,51 +8662,65 @@ fn (c &CallCollector) syntax_alias_expr_type(id flat.NodeId, cur_module string, 
 }
 
 fn (c &CallCollector) alias_type_from_callee(callee &flat.Node, cur_module string, imports map[string]string) ?types.Type {
-	if callee.kind == .ident && callee.value.len > 0 {
-		return c.alias_type_from_name_text(callee.value, cur_module, imports)
+	if c.tc.type_aliases.ids.len == 0 { return none }
+	// Nearly every callee is a function, not an alias used as a conversion. Rule
+	// those out by their text: probing the candidates below interns each of them.
+	if callee.kind in [.ident, .selector] && c.alias_suffix_filter_ready()
+		&& !c.callee_may_name_alias(callee, imports) {
+		return none
 	}
-	if callee.kind == .selector && callee.value.len > 0 && callee.children_count > 0 {
+	if callee.kind == .ident && callee.source_value_id() != 0 {
+		return c.alias_type_from_name(callee.source_value_id(), cur_module, imports)
+	}
+	if callee.kind == .selector && callee.source_value_id() != 0 && callee.children_count > 0 {
 		base := c.a.child_node(callee, 0)
-		if base.kind == .ident && base.value.len > 0 {
-			if imported := imports[base.value] {
-				if alias_type := c.alias_type_from_name_text('${imported}.${callee.value}', cur_module, imports) {
+		if base.kind == .ident && base.source_value_id() != 0 {
+			if imported := imports[base.value_text()] {
+				candidate := flat.source_type_composition_two(.qualified, flat.source_type_id(imported), callee.source_value_id())
+				if alias_type := c.alias_type_from_name(candidate, cur_module, imports) {
 					return alias_type
 				}
 			}
-			return c.alias_type_from_name_text('${base.value}.${callee.value}', cur_module, imports)
+			candidate := flat.source_type_composition_two(.qualified, base.source_value_id(), callee.source_value_id())
+			return c.alias_type_from_name(candidate, cur_module, imports)
 		}
 	}
 	return none
 }
 
 fn (c &CallCollector) alias_type_from_name(name_id u32, cur_module string, imports map[string]string) ?types.Type {
-	return c.alias_type_from_name_text(flat.source_type_name(name_id), cur_module, imports)
+	alias_id := c.alias_type_name_from_id(name_id, cur_module, imports) or { return none }
+	return c.tc.parse_canonical_type(alias_id)
 }
 
-// alias_type_from_name_text checks the spellings of markused_alias_type_candidates,
-// in the same order, for a type alias. Only a spelling that names one gets a
-// source type ID: most names here are callees, and interning all of their
-// candidate spellings filled the process-wide type text table.
-fn (c &CallCollector) alias_type_from_name_text(name string, cur_module string, imports map[string]string) ?types.Type {
-	if c.tc.type_aliases.ids.len == 0 {
-		return none
+// alias_type_name_from_id checks candidate spelling identities in their original order.
+fn (c &CallCollector) alias_type_name_from_id(name u32, cur_module string, imports map[string]string) ?u32 {
+	if c.tc.type_aliases.ids.len == 0 { return none }
+	resolved := markused_resolve_imported_source_type(name, imports)
+	if resolved != 0 && c.tc.type_aliases.contains(resolved) {
+		return resolved
 	}
-	resolved := markused_resolve_imported_name(name, imports)
-	if resolved.len > 0 && c.tc.type_aliases.contains(resolved) {
-		return c.tc.parse_canonical_type(flat.source_type_id(resolved))
-	}
-	if name != resolved && name.len > 0 && c.tc.type_aliases.contains(name) {
-		return c.tc.parse_canonical_type(flat.source_type_id(name))
+	if name != resolved && name != 0 && c.tc.type_aliases.contains(name) {
+		return name
 	}
 	if cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
-		qualified := '${cur_module}.${resolved}'
-		if c.tc.type_aliases.contains(qualified) {
-			return c.tc.parse_canonical_type(flat.source_type_id(qualified))
+		// `module.spelling` ends in the last segment of the spelling. Compose it,
+		// which interns it, only when an alias name ends that way.
+		filter := c.alias_suffix_filter_ready()
+		resolved_possible := !filter || c.spelling_ends_like_alias(resolved)
+		name_possible := name != resolved && (!filter || c.spelling_ends_like_alias(name))
+		if !resolved_possible && !name_possible {
+			return none
 		}
-		if name != resolved {
-			qualified_name := '${cur_module}.${name}'
+		module_id := flat.source_type_id(cur_module)
+		if resolved_possible {
+			qualified := flat.source_type_composition_two(.qualified, module_id, resolved)
+			if c.tc.type_aliases.contains(qualified) { return qualified }
+		}
+		if name_possible {
+			qualified_name := flat.source_type_composition_two(.qualified, module_id, name)
 			if c.tc.type_aliases.contains(qualified_name) {
-				return c.tc.parse_canonical_type(flat.source_type_id(qualified_name))
+				return qualified_name
 			}
 		}
 	}
@@ -7951,8 +8732,8 @@ fn markused_alias_type_candidates(resolved u32, name u32, cur_module string) []u
 	candidates << resolved
 	candidates << name
 	if cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
-		candidates << flat.source_type_id('${cur_module}.${flat.source_type_name(resolved)}')
-		candidates << flat.source_type_id('${cur_module}.${flat.source_type_name(name)}')
+		candidates << flat.source_type_composition_two(.qualified, flat.source_type_id(cur_module), resolved)
+		candidates << flat.source_type_composition_two(.qualified, flat.source_type_id(cur_module), name)
 	}
 	mut deduped := []u32{cap: candidates.len}
 	for candidate in candidates {
@@ -7974,159 +8755,142 @@ fn markused_generic_call_arg_value(a &flat.FlatAst, id flat.NodeId) flat.NodeId 
 	return id
 }
 
-fn markused_infer_alias_generic_type(param_id u32, actual types.Type, generic_params []string, mut inferred flat.TypeTextBindings) {
-	markused_infer_alias_generic_type_bytes(flat.source_type_name(param_id), actual, generic_params, mut inferred)
+fn markused_infer_alias_generic_type(param_id u32, actual types.Type, generic_params []u32, mut inferred map[u32]u32) {
+	markused_infer_alias_generic_type_inner(param_id, actual, generic_params, mut inferred)
 }
 
-fn markused_infer_alias_generic_type_bytes(param_text string, actual types.Type, generic_params []string, mut inferred flat.TypeTextBindings) {
-	clean := param_text.trim_space()
-	if clean.len == 0 {
+fn markused_infer_alias_generic_type_inner(param_id u32, actual types.Type, generic_params []u32, mut inferred map[u32]u32) {
+	clean := markused_trimmed_source_type(param_id)
+	if clean == 0 { return }
+	shape := flat.source_type_shape(clean)
+	if shape.has(.mutable_type) || shape.has(.shared_type) || shape.has(.variadic) {
+		markused_infer_alias_generic_type_inner(flat.source_type_syntax(clean).raw_base(), actual, generic_params, mut inferred)
 		return
 	}
-	if clean.starts_with('mut ') {
-		markused_infer_alias_generic_type_bytes(clean[4..], actual, generic_params, mut inferred)
-		return
-	}
-	if clean.starts_with('shared ') {
-		markused_infer_alias_generic_type_bytes(clean[7..], actual, generic_params, mut inferred)
-		return
-	}
-	if clean.starts_with('&') {
+	if shape.has(.pointer) {
+		child := flat.source_type_syntax(clean).raw_base()
 		if actual is types.Pointer {
-			markused_infer_alias_generic_type_bytes(clean[1..], actual.base_type, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(child, actual.base_type, generic_params, mut inferred)
 		} else {
-			markused_infer_alias_generic_type_bytes(clean[1..], actual, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(child, actual, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('[]') {
+	if shape.has(.array_type) {
 		actual_clean := types.unalias_type(types.unwrap_pointer(types.unalias_type(actual)))
 		if actual_clean is types.Array {
-			markused_infer_alias_generic_type_bytes(clean[2..], actual_clean.elem_type, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(flat.source_type_syntax(clean).raw_base(), actual_clean.elem_type, generic_params, mut inferred)
 		} else if actual_clean is types.ArrayFixed {
-			markused_infer_alias_generic_type_bytes(clean[2..], actual_clean.elem_type, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(flat.source_type_syntax(clean).raw_base(), actual_clean.elem_type, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('[') {
-		bracket_end := markused_matching_bracket(clean, 0)
+	if shape.has(.leading_bracket) {
+		syntax := flat.source_type_syntax(clean)
 		actual_clean := types.unalias_type(types.unwrap_pointer(types.unalias_type(actual)))
-		if bracket_end < clean.len && actual_clean is types.ArrayFixed {
-			markused_infer_alias_generic_type_bytes(clean[bracket_end + 1..], actual_clean.elem_type,
-				generic_params, mut inferred)
+		if syntax.bracket_closed() && actual_clean is types.ArrayFixed {
+			markused_infer_alias_generic_type_inner(syntax.bracket_suffix(), actual_clean.elem_type, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('chan ') {
+	if shape.has(.channel_type) {
 		actual_clean := types.unalias_type(types.unwrap_pointer(types.unalias_type(actual)))
 		if actual_clean is types.Channel {
-			markused_infer_alias_generic_type_bytes(clean[5..], actual_clean.elem_type, generic_params,
-				mut inferred)
+			markused_infer_alias_generic_type_inner(flat.source_type_syntax(clean).raw_base(), actual_clean.elem_type, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('...') {
-		markused_infer_alias_generic_type_bytes(clean[3..], actual, generic_params, mut inferred)
-		return
-	}
-	if clean.starts_with('?') {
+	if shape.has(.option_type) {
+		child := flat.source_type_syntax(clean).raw_base()
 		if actual is types.OptionType {
-			markused_infer_alias_generic_type_bytes(clean[1..], actual.base_type, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(child, actual.base_type, generic_params, mut inferred)
 		} else {
-			markused_infer_alias_generic_type_bytes(clean[1..], actual, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(child, actual, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('!') {
+	if shape.has(.result_type) {
 		if actual is types.ResultType {
-			markused_infer_alias_generic_type_bytes(clean[1..], actual.base_type, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(flat.source_type_syntax(clean).raw_base(), actual.base_type, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('map[') {
-		bracket_end := markused_matching_bracket(clean, 3)
+	if shape.has(.map_type) {
+		syntax := flat.source_type_syntax(clean)
 		actual_clean := types.unalias_type(types.unwrap_pointer(types.unalias_type(actual)))
-		if bracket_end < clean.len && actual_clean is types.Map {
-			markused_infer_alias_generic_type_bytes(clean[4..bracket_end], actual_clean.key_type, generic_params, mut inferred)
-			markused_infer_alias_generic_type_bytes(clean[bracket_end + 1..], actual_clean.value_type, generic_params, mut inferred)
+		if syntax.bracket_closed() && actual_clean is types.Map {
+			markused_infer_alias_generic_type_inner(syntax.bracket_raw_inner(), actual_clean.key_type, generic_params, mut inferred)
+			markused_infer_alias_generic_type_inner(syntax.bracket_suffix(), actual_clean.value_type, generic_params, mut inferred)
 		}
 		return
 	}
-	if clean in generic_params && !inferred.contains(clean) && !markused_type_has_unknown(actual) {
-		type_name_source_id_8 := resolve_type_name(actual)
-		type_name := flat.source_type_name(type_name_source_id_8)
-		if type_name.len > 0 {
-			inferred.set_id(clean, type_name_source_id_8)
+	if clean in generic_params && !markused_type_has_unknown(actual) {
+		if clean !in inferred {
+			type_name := resolve_type_name(actual)
+			if type_name != 0 { inferred[clean] = type_name }
 		}
 	}
 }
 
-fn markused_infer_generic_type_text(pattern_id u32, actual_id u32, generic_params []string, mut inferred flat.TypeTextBindings) {
-	markused_infer_generic_type_text_bytes(flat.source_type_name(pattern_id), flat.source_type_name(actual_id), generic_params, mut inferred)
+fn markused_infer_generic_type_text(pattern_id u32, actual_id u32, generic_params []u32, mut inferred map[u32]u32) {
+	markused_infer_generic_type_inner(pattern_id, actual_id, generic_params, mut inferred)
 }
 
-fn markused_infer_generic_type_text_bytes(pattern string, actual string, generic_params []string, mut inferred flat.TypeTextBindings) {
-	clean := pattern.trim_space()
-	value := actual.trim_space()
-	if clean.len == 0 || value.len == 0 {
-		return
-	}
+fn markused_infer_generic_type_inner(pattern_id u32, actual_id u32, generic_params []u32, mut inferred map[u32]u32) {
+	clean := markused_trimmed_source_type(pattern_id)
+	value := markused_trimmed_source_type(actual_id)
+	if clean == 0 || value == 0 { return }
 	if clean in generic_params {
-		if !inferred.contains(clean) {
-			inferred.set(clean, value)
-		}
+		if clean !in inferred { inferred[clean] = value }
 		return
 	}
-	for prefix in ['mut ', 'shared ', 'atomic ', '...', '[]', 'chan ', 'thread ', '?', '!', '&'] {
-		if clean.starts_with(prefix) {
-			if value.starts_with(prefix) {
-				markused_infer_generic_type_text_bytes(clean[prefix.len..], value[prefix.len..],
-					generic_params, mut inferred)
-			} else if prefix in ['?', '...', 'mut ', 'shared ', 'atomic '] {
-				markused_infer_generic_type_text_bytes(clean[prefix.len..], value, generic_params,
-					mut inferred)
-			} else if prefix == '[]' && value.starts_with('[') {
-				end := markused_generic_matching_bracket(value, 0)
-				if end < value.len {
-					markused_infer_generic_type_text_bytes(clean[2..], value[end + 1..],
-						generic_params, mut inferred)
+	shape := flat.source_type_shape(clean)
+	value_shape := flat.source_type_shape(value)
+	for wrapper in [flat.SourceTypeShape.mutable_type, .shared_type, .atomic_type, .variadic,
+		.array_type, .channel_type, .thread_type, .option_type, .result_type, .pointer] {
+		if shape.has(wrapper) {
+			child := flat.source_type_syntax(clean).raw_base()
+			if value_shape.has(wrapper) {
+				markused_infer_generic_type_inner(child, flat.source_type_syntax(value).raw_base(), generic_params, mut inferred)
+			} else if wrapper in [.option_type, .variadic, .mutable_type, .shared_type, .atomic_type] {
+				markused_infer_generic_type_inner(child, value, generic_params, mut inferred)
+			} else if wrapper == .array_type && value_shape.has(.leading_bracket) {
+				syntax := flat.source_type_syntax(value)
+				if syntax.bracket_closed() {
+					markused_infer_generic_type_inner(child, syntax.bracket_suffix(), generic_params, mut inferred)
 				}
 			}
 			return
 		}
 	}
-	if clean.starts_with('map[') && value.starts_with('map[') {
-		pattern_end := markused_generic_matching_bracket(clean, 3)
-		actual_end := markused_generic_matching_bracket(value, 3)
-		if pattern_end < clean.len && actual_end < value.len {
-			markused_infer_generic_type_text_bytes(clean[4..pattern_end], value[4..actual_end],
-				generic_params, mut inferred)
-			markused_infer_generic_type_text_bytes(clean[pattern_end + 1..], value[actual_end + 1..],
-				generic_params, mut inferred)
+	if shape.has(.map_type) && value_shape.has(.map_type) {
+		pattern := flat.source_type_syntax(clean)
+		actual := flat.source_type_syntax(value)
+		if pattern.bracket_closed() && actual.bracket_closed() {
+			markused_infer_generic_type_inner(pattern.bracket_raw_inner(), actual.bracket_raw_inner(), generic_params, mut inferred)
+			markused_infer_generic_type_inner(pattern.bracket_suffix(), actual.bracket_suffix(), generic_params, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('[') && value.starts_with('[') {
-		pattern_end := markused_generic_matching_bracket(clean, 0)
-		actual_end := markused_generic_matching_bracket(value, 0)
-		if pattern_end < clean.len && actual_end < value.len
-			&& clean[1..pattern_end] == value[1..actual_end] {
-			markused_infer_generic_type_text_bytes(clean[pattern_end + 1..], value[actual_end + 1..],
-				generic_params, mut inferred)
+	if shape.has(.leading_bracket) && value_shape.has(.leading_bracket) {
+		pattern := flat.source_type_syntax(clean)
+		actual := flat.source_type_syntax(value)
+		if pattern.bracket_closed() && actual.bracket_closed() && pattern.bracket_raw_inner() == actual.bracket_raw_inner() {
+			markused_infer_generic_type_inner(pattern.bracket_suffix(), actual.bracket_suffix(), generic_params, mut inferred)
 		}
 		return
 	}
 	pattern_base, pattern_args, pattern_generic := markused_generic_app_parts(clean)
 	actual_base, actual_args, actual_generic := markused_generic_app_parts(value)
 	if pattern_generic && actual_generic && pattern_args.len == actual_args.len
-		&& pattern_base.all_after_last('.') == actual_base.all_after_last('.') {
+		&& flat.source_type_syntax(pattern_base).unqualified() == flat.source_type_syntax(actual_base).unqualified() {
 		for i, part in pattern_args {
-			markused_infer_generic_type_text_bytes(part, actual_args[i], generic_params, mut inferred)
+			markused_infer_generic_type_inner(part, actual_args[i], generic_params, mut inferred)
 		}
 	}
 }
 
-fn (c &CallCollector) generic_alias_local_type_names(fn_node &flat.Node, cur_module string, imports map[string]string, inferred flat.TypeTextBindings) flat.TypeTextBindings {
+fn (c &CallCollector) generic_alias_local_type_names(fn_node &flat.Node, cur_module string, imports map[string]string, inferred map[u32]u32) flat.TypeTextBindings {
 	mut result := c.new_local_types()
 	mut stack := []flat.NodeId{cap: int(fn_node.children_count)}
 	for i in 0 .. fn_node.children_count {
@@ -8175,43 +8939,24 @@ fn (c &CallCollector) generic_alias_local_type_names(fn_node &flat.Node, cur_mod
 	return result
 }
 
-fn markused_substitute_alias_generics(type_id u32, inferred flat.TypeTextBindings) u32 {
-	type_text := flat.source_type_name(type_id)
-	result := markused_substitute_alias_generics_bytes(type_text, inferred)
-	return if result == type_text { type_id } else { flat.source_type_id(result) }
-}
-
-fn markused_substitute_alias_generics_bytes(type_text string, inferred flat.TypeTextBindings) string {
-	clean := type_text.trim_space()
-	if replacement_source_id := inferred.type_id(clean) {
-		replacement := flat.source_type_name(replacement_source_id)
-
-		return replacement
+fn markused_substitute_alias_generics(type_id u32, inferred map[u32]u32) u32 {
+	clean := markused_trimmed_source_type(type_id)
+	if inferred.len > 0 {
+		if replacement := inferred[clean] { return replacement }
 	}
-	if clean.starts_with('&') {
-		return '&' + markused_substitute_alias_generics_bytes(clean[1..], inferred)
+	shape := flat.source_type_shape(clean)
+	for i, wrapper in [flat.SourceTypeShape.pointer, .mutable_type, .array_type, .variadic,
+		.option_type, .result_type] {
+		if shape.has(wrapper) {
+			kind := [flat.SourceTypeComposition.pointer, .mutable_parameter, .array,
+				.variadic_parameter, .option, .result][i]
+			return flat.source_type_composition_one(kind, markused_substitute_alias_generics(flat.source_type_syntax(clean).raw_base(), inferred))
+		}
 	}
-	if clean.starts_with('mut ') {
-		return 'mut ' + markused_substitute_alias_generics_bytes(clean[4..], inferred)
-	}
-	if clean.starts_with('[]') {
-		return '[]' + markused_substitute_alias_generics_bytes(clean[2..], inferred)
-	}
-	if clean.starts_with('...') {
-		return '...' + markused_substitute_alias_generics_bytes(clean[3..], inferred)
-	}
-	if clean.starts_with('?') {
-		return '?' + markused_substitute_alias_generics_bytes(clean[1..], inferred)
-	}
-	if clean.starts_with('!') {
-		return '!' + markused_substitute_alias_generics_bytes(clean[1..], inferred)
-	}
-	if clean.starts_with('map[') {
-		bracket_end := markused_matching_bracket(clean, 3)
-		if bracket_end < clean.len {
-			key := markused_substitute_alias_generics_bytes(clean[4..bracket_end], inferred)
-			value := markused_substitute_alias_generics_bytes(clean[bracket_end + 1..], inferred)
-			return 'map[${key}]${value}'
+	if shape.has(.map_type) {
+		syntax := flat.source_type_syntax(clean)
+		if syntax.bracket_closed() {
+			return flat.source_type_composition_two(.map, markused_substitute_alias_generics(syntax.bracket_raw_inner(), inferred), markused_substitute_alias_generics(syntax.bracket_suffix(), inferred))
 		}
 	}
 	return clean
@@ -8258,14 +9003,14 @@ fn (c &CallCollector) collect_top_level_selector_call(callee &flat.Node, method 
 		base_id := c.a.child(callee, 0)
 		if int(base_id) >= 0 {
 			base := c.a.node(base_id)
-			base_is_local_value := base.kind == .ident && base.value in local_values
+			base_is_local_value := base.kind == .ident && base.value_text() in local_values
 			if method == 'str'
 				&& c.top_level_expr_lowers_to_map_str(base_id, cur_module, imports, local_values, local_types) {
 				calls << 'string__plus'
 			}
 			if base_is_local_value {
 				has_exact_selector_call = c.collect_top_level_typed_receiver_method(base_id, method, cur_module, imports, local_values, local_types, mut calls)
-				if declared_type_source_id := local_types.type_id(base.value) {
+				if declared_type_source_id := local_types.type_id(base.value_text()) {
 					c.collect_sum_variant_receiver_methods_for_type_name(declared_type_source_id, method, cur_module, mut calls)
 				}
 			}
@@ -8278,9 +9023,9 @@ fn (c &CallCollector) collect_top_level_selector_call(callee &flat.Node, method 
 			if !has_exact_selector_call {
 				has_exact_selector_call = c.collect_sum_variant_receiver_methods(base_id, method, cur_module, mut calls)
 			}
-			if !has_exact_selector_call && base.kind == .ident && base.value in imports
-				&& base.value !in local_values {
-				calls << imports[base.value] + '.' + method
+			if !has_exact_selector_call && base.kind == .ident && base.value_text() in imports
+				&& base.value_text() !in local_values {
+				calls << imports[base.value_text()] + '.' + method
 				has_exact_selector_call = true
 			}
 			if !has_exact_selector_call && resolved_call.len > 0 {
@@ -8325,18 +9070,18 @@ fn markused_is_runtime_collection_helper_name(name string) bool {
 }
 
 fn (c &CallCollector) collect_top_level_selector_fallback(base &flat.Node, method string, cur_module string, imports map[string]string, local_values map[string]bool, mut calls []string) {
-	if base.kind == .ident && base.value.len > 0 {
-		if base.value in local_values {
+	if base.kind == .ident && base.value_text().len > 0 {
+		if base.value_text() in local_values {
 			return
 		}
-		if base.value in imports {
+		if base.value_text() in imports {
 			return
 		}
-		mod_name := base.value
+		mod_name := base.value_text()
 		calls << mod_name + '.' + method
-		calls << qualify_fn(cur_module, base.value + '.' + method)
-		if base.value.len > 0 && base.value[0] >= `A` && base.value[0] <= `Z` {
-			named_type := c.tc.parse_type(flat.source_type_id(base.value))
+		calls << qualify_fn(cur_module, base.value_text() + '.' + method)
+		if base.value_text().len > 0 && base.value_text()[0] >= `A` && base.value_text()[0] <= `Z` {
+			named_type := c.tc.parse_type(base.source_value_id())
 			named_type_name_source_id_2 := resolve_type_name(named_type)
 			named_type_name := flat.source_type_name(named_type_name_source_id_2)
 			if named_type_name_source_id_2 != 0 {
@@ -8347,13 +9092,13 @@ fn (c &CallCollector) collect_top_level_selector_fallback(base &flat.Node, metho
 		inner_id := c.a.child(base, 0)
 		if int(inner_id) >= 0 {
 			inner := c.a.node(inner_id)
-			if inner.kind == .ident && inner.value.len > 0 {
-				mod_name := if inner.value in imports {
-					imports[inner.value]
+			if inner.kind == .ident && inner.value_text().len > 0 {
+				mod_name := if inner.value_text() in imports {
+					imports[inner.value_text()]
 				} else {
-					inner.value
+					inner.value_text()
 				}
-				calls << mod_name + '.' + base.value + '.' + method
+				calls << mod_name + '.' + base.value_text() + '.' + method
 			}
 		}
 	}
@@ -8381,8 +9126,7 @@ fn (c &CallCollector) collect_lowered_join_path_single(call &flat.Node, resolved
 
 fn (c &CallCollector) collect_top_level_typed_receiver_method(base_id flat.NodeId, method string, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings, mut calls []string) bool {
 	type_name_source_id_9 := c.top_level_receiver_type_name(base_id, cur_module, imports, local_values, local_types)
-	type_name := flat.source_type_name(type_name_source_id_9)
-	if type_name.len == 0 {
+	if type_name_source_id_9 == 0 {
 		return false
 	}
 	if method_name := c.typed_receiver_method_name(type_name_source_id_9, method, cur_module) {
@@ -8551,12 +9295,16 @@ fn (c &CallCollector) register_top_level_for_in_vars(node &flat.Node, cur_module
 							&& key_binding.value.len > 0 && key_binding.value != '_' {
 							key_type_source_id := c.top_level_for_in_key_type_name(container_id, cur_module,
 								imports, local_values, local_types)
-							local_values[key_binding.value] = true
+							if !local_values[key_binding.value] {
+								local_values[key_binding.value] = true
+							}
 							if key_type_source_id != 0 {
 								local_types.set_id(key_binding.value, key_type_source_id)
 							}
 						}
-						local_values[cached_value_name] = true
+						if !local_values[cached_value_name] {
+							local_values[cached_value_name] = true
+						}
 						local_types.set_id(cached_value_name, name_source_id)
 						return
 					}
@@ -8573,7 +9321,7 @@ fn (c &CallCollector) register_top_level_for_in_vars(node &flat.Node, cur_module
 	if has_second {
 		value_var = c.a.node(val_id).value
 		if key_node.kind == .ident && key_node.value.len > 0 && key_node.value != '_' {
-			local_values[key_node.value] = true
+			if !local_values[key_node.value] { local_values[key_node.value] = true }
 			key_type_source_id_2 := c.top_level_for_in_key_type_name(container_id, cur_module, imports,
 				container_values, container_types)
 			if key_type_source_id_2 != 0 {
@@ -8586,7 +9334,7 @@ fn (c &CallCollector) register_top_level_for_in_vars(node &flat.Node, cur_module
 	if value_var.len == 0 || value_var == '_' {
 		return
 	}
-	local_values[value_var] = true
+	if !local_values[value_var] { local_values[value_var] = true }
 	value_id := if has_second { val_id } else { key_id }
 	if cached := c.tc.expr_type(value_id) {
 		if !markused_type_has_unknown(cached) {
@@ -8630,19 +9378,16 @@ fn (c &CallCollector) register_top_level_for_in_vars(node &flat.Node, cur_module
 	}
 	container_type_source_id := c.top_level_expr_type_name(iterable_id, cur_module, imports,
 		container_values, container_types, false)
-	container_type := flat.source_type_name(container_type_source_id)
 	if elem_source_id := c.top_level_for_in_elem_type_name(iterable_id, cur_module, imports,
 		container_values, container_types) {
-		elem := flat.source_type_name(elem_source_id)
-
 		if elem_source_id != 0 {
 			mut value_type := elem_source_id
 			collection := types.unalias_type(types.unwrap_pointer(c.tc.parse_canonical_type(container_type_source_id)))
-			if (node.op == .amp || container_is_ref || container_type.starts_with('&'))
+			if (node.op == .amp || container_is_ref || flat.source_type_shape(container_type_source_id).has(.pointer))
 				&& (collection is types.Array || collection is types.ArrayFixed || collection is types.Map) {
 				clean_elem := types.unalias_type(c.tc.parse_canonical_type(elem_source_id))
 				if clean_elem !is types.Pointer && clean_elem !is types.OptionType {
-					value_type = flat.source_type_id('&${elem}')
+					value_type = flat.source_type_composition_one(.pointer, elem_source_id)
 				}
 			}
 			local_types.set_id(value_var, value_type)
@@ -8655,10 +9400,9 @@ fn (c &CallCollector) register_top_level_for_in_vars(node &flat.Node, cur_module
 	if info := c.tc.iterator_for_in_next_call_info_text(container_type_source_id) {
 		return_text_source_id := c.generic_factory_return_type_text(info.name, cur_module, false)
 
-		specialized := flat.source_type_name(c.tc.specialize_generic_factory_return(return_text_source_id, info.name,
-			container_type_source_id, []u32{}))
-		if specialized.starts_with('?') {
-			local_types.set_id(value_var, flat.source_type_id(specialized[1..]))
+		specialized := c.tc.specialize_generic_factory_return(return_text_source_id, info.name, container_type_source_id, []u32{})
+		if flat.source_type_shape(specialized).has(.option_type) {
+			local_types.set_id(value_var, flat.source_type_syntax(specialized).raw_base())
 			return
 		}
 		if info.return_type is types.OptionType {
@@ -8684,15 +9428,13 @@ fn (c &CallCollector) range_endpoint_is_literal(id flat.NodeId, cur_module strin
 }
 
 fn (c &CallCollector) top_level_for_in_key_type_name(container_id flat.NodeId, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings) u32 {
-	type_name := flat.source_type_name(c.top_level_expr_type_name(container_id, cur_module, imports, local_values,
-		local_types, true)).trim_left('&?!')
-	if type_name.starts_with('map[') {
-		end := markused_generic_matching_bracket(type_name, 3)
-		if end < type_name.len {
-			return flat.source_type_id(type_name[4..end])
-		}
+	type_name_id := markused_unwrapped_source_type(c.top_level_expr_type_name(container_id, cur_module, imports, local_values,
+		local_types, true))
+	if flat.source_type_shape(type_name_id).has(.map_type) {
+		syntax := flat.source_type_syntax(type_name_id)
+		if syntax.bracket_closed() { return syntax.bracket_raw_inner() }
 	}
-	container := types.unwrap_pointer(c.tc.parse_canonical_type(flat.source_type_id(type_name)))
+	container := types.unwrap_pointer(c.tc.parse_canonical_type(type_name_id))
 	if container is types.Map {
 		return container.key_type.source_type_id()
 	}
@@ -8700,27 +9442,20 @@ fn (c &CallCollector) top_level_for_in_key_type_name(container_id flat.NodeId, c
 }
 
 fn (c &CallCollector) top_level_for_in_elem_type_name(container_id flat.NodeId, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings) ?u32 {
-	type_name := flat.source_type_name(c.top_level_expr_type_name(container_id, cur_module, imports, local_values, local_types, true)).trim_left('&?!')
-	if type_name.len == 0 {
+	type_name_id := markused_unwrapped_source_type(c.top_level_expr_type_name(container_id, cur_module, imports, local_values, local_types, true))
+	if type_name_id == 0 {
 		return none
 	}
-	if type_name == 'string' { return flat.source_type_u8 }
-	if type_name.starts_with('[]') {
-		return flat.source_type_id(type_name[2..])
-	}
-	if type_name.starts_with('map[') {
-		end := markused_generic_matching_bracket(type_name, 3)
-		if end + 1 < type_name.len {
-			return flat.source_type_id(type_name[end + 1..])
+	if type_name_id == flat.source_type_string { return flat.source_type_u8 }
+	shape := flat.source_type_shape(type_name_id)
+	if shape.has(.array_type) { return flat.source_type_syntax(type_name_id).raw_base() }
+	if shape.has(.map_type) || shape.has(.leading_bracket) {
+		syntax := flat.source_type_syntax(type_name_id)
+		if syntax.bracket_closed() && syntax.bracket_suffix() != 0 {
+			return syntax.bracket_suffix()
 		}
 	}
-	if type_name.starts_with('[') {
-		end := markused_generic_matching_bracket(type_name, 0)
-		if end + 1 < type_name.len {
-			return flat.source_type_id(type_name[end + 1..])
-		}
-	}
-	ct := types.unwrap_pointer(c.tc.parse_canonical_type(flat.source_type_id(type_name)))
+	ct := types.unwrap_pointer(c.tc.parse_canonical_type(type_name_id))
 	if ct is types.Array {
 		return ct.elem_type.source_type_id()
 	}
@@ -8871,7 +9606,7 @@ fn (c &CallCollector) inferred_generic_factory_return_type_name(call_id flat.Nod
 			cur_module, imports)
 	}
 	for candidate in markused_fn_signature_name_candidates(name, cur_module) {
-		generic_params := c.tc.fn_generic_params[candidate] or { []string{} }
+		generic_params := c.tc.fn_generic_params[candidate] or { []u32{} }
 		if generic_params.len == 0 {
 			if receiver_type != 0 && c.generic_receiver_method_name_is_known(candidate) {
 				return_type_source_id_3 := c.generic_factory_return_type_text(candidate, cur_module,
@@ -8901,7 +9636,7 @@ fn (c &CallCollector) inferred_generic_factory_return_type_name(call_id flat.Nod
 		mut args := []u32{cap: generic_params.len}
 		mut complete := true
 		for param in generic_params {
-			if actual_source_id := inferred.type_id(param) {
+			if actual_source_id := inferred[param] {
 				args << c.generic_factory_qualified_type_text(actual_source_id, call_id, cur_module,
 					imports)
 			} else {
@@ -8939,9 +9674,8 @@ fn (c &CallCollector) generic_factory_return_type_text(candidate string, cur_mod
 			return_type = c.generic_factory_signature_type_text(signature_text_source_id, candidate,
 				cur_module)
 			if unwrap_optional_result {
-				text := flat.source_type_name(return_type)
-				if text.starts_with('?') || text.starts_with('!') {
-					return_type = flat.source_type_id(text[1..])
+				if flat.source_type_shape(return_type).has(.optional) {
+					return_type = flat.source_type_syntax(return_type).raw_base()
 				}
 			}
 		}
@@ -9002,34 +9736,37 @@ fn (c &CallCollector) generic_factory_type_arg(id flat.NodeId) u32 {
 	if int(id) < 0 { return u32(0) }
 	node := c.a.node(id)
 	match node.kind {
-		.ident, .selector { return flat.source_type_id(c.qualified_expr_name(id)) }
+		.ident { return node.source_value_id() }
+		.selector { return flat.source_type_id(c.qualified_expr_name(id)) }
 		.index {
 			if node.children_count < 2 || node.value == 'range' { return u32(0) }
-			base := flat.source_type_name(c.generic_factory_type_arg(c.a.child(node, 0)))
-			mut args := []string{}
+			base := c.generic_factory_type_arg(c.a.child(node, 0))
+			mut args := [base]
 			for i in 1 .. node.children_count {
 				arg_source_id_2 := c.generic_factory_type_arg(c.a.child(node, i))
-				arg := flat.source_type_name(arg_source_id_2)
 				if arg_source_id_2 == 0 { return u32(0) }
-				args << arg
+				args << arg_source_id_2
 			}
-			return flat.source_type_id('${base}[${args.join(', ')}]')
+			return flat.source_type_composition(.generic, args)
 		}
 		.array_init {
 			return if node.typ != 0 {
 				node.typ
-			} else if node.value.starts_with('[') {
-				flat.source_type_id(node.value)
+			} else if flat.source_type_shape(node.source_value_id()).has(.leading_bracket) {
+				node.source_value_id()
 			} else {
-				flat.source_type_id('[]${node.value}')
+				flat.source_type_composition_one(.array, node.source_value_id())
 			}
 		}
-		.map_init, .struct_init, .struct_decl { return flat.source_type_id(node.value) }
+		.map_init, .struct_init, .struct_decl { return node.source_value_id() }
 		.prefix {
 			if node.children_count == 0 { return u32(0) }
 			inner_source_id := c.generic_factory_type_arg(c.a.child(node, 0))
-			inner := flat.source_type_name(inner_source_id)
-			return if node.op == .amp { flat.source_type_id('&${inner}') } else { inner_source_id }
+			return if node.op == .amp {
+				flat.source_type_composition_one(.pointer, inner_source_id)
+			} else {
+				inner_source_id
+			}
 		}
 		else { return u32(0) }
 	}
@@ -9276,21 +10013,19 @@ fn (c &CallCollector) generic_index_overload_receiver(typ types.Type, cur_module
 }
 
 fn (c &CallCollector) receiver_is_generic_struct_application(receiver_id u32, cur_module string) bool {
-	clean := flat.source_type_name(markused_clean_receiver_type_name(receiver_id))
-	bracket := clean.index_u8(`[`)
-	if bracket <= 0 || !clean.ends_with(']') {
+	clean := markused_clean_receiver_type_name(receiver_id)
+	shape := flat.source_type_shape(clean)
+	if !shape.has(.bracketed) || shape.has(.leading_bracket) || !flat.source_type_query(clean).has(.bracket_suffix) {
 		return false
 	}
-	base := clean[..bracket]
-	if base in c.tc.struct_generic_params {
-		return true
-	}
-	short_base := base.all_after_last('.')
+	base := flat.source_type_syntax(clean).generic_base()
+	if base in c.tc.struct_generic_params { return true }
+	short_base := flat.source_type_syntax(base).unqualified()
 	if short_base != base && short_base in c.tc.struct_generic_params {
 		return true
 	}
-	if !base.contains('.') && cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
-		return '${cur_module}.${base}' in c.tc.struct_generic_params
+	if !flat.source_type_shape(base).has(.dotted) && cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
+		return flat.source_type_composition_two(.qualified, flat.source_type_id(cur_module), base) in c.tc.struct_generic_params
 	}
 	return false
 }
@@ -9353,10 +10088,9 @@ fn markused_add_operator_receiver_candidates(type_name_id u32, cur_module string
 		return
 	}
 	receivers << type_name_id
-	type_name := flat.source_type_name(type_name_id)
-	if !type_name.contains('.') && cur_module.len > 0 && cur_module != 'main'
+	if !flat.source_type_shape(type_name_id).has(.dotted) && cur_module.len > 0 && cur_module != 'main'
 		&& cur_module != 'builtin' {
-		receivers << flat.source_type_id('${cur_module}.${type_name}')
+		receivers << markused_qualify_source_type(cur_module, type_name_id)
 	}
 }
 
@@ -9364,7 +10098,7 @@ fn markused_alias_base_matches_type(tc &types.TypeChecker, alias_type types.Alia
 	base := types.unwrap_pointer(alias_type.base_type)
 	clean := types.unwrap_pointer(typ)
 	if base.source_type_id() == clean.source_type_id()
-		|| base.name().all_after_last('.') == clean.name().all_after_last('.') {
+		|| flat.source_type_syntax(base.source_type_id()).unqualified() == flat.source_type_syntax(clean.source_type_id()).unqualified() {
 		return true
 	}
 	return tc.c_type(base) == tc.c_type(clean)
@@ -9487,38 +10221,25 @@ fn (c &CallCollector) is_known_fn_name(name string) bool {
 
 // struct_lookup_name supports struct lookup name handling for CallCollector.
 fn (c &CallCollector) struct_lookup_name(type_name_id u32, cur_module string) u32 {
-	type_name := flat.source_type_name(type_name_id)
-	if type_name.len == 0 {
-		return u32(0)
-	}
-	if type_name.contains('.') {
-		if type_name in c.struct_decls {
-			return type_name_id
+	if type_name_id == 0 { return u32(0) }
+	if flat.source_type_shape(type_name_id).has(.dotted) {
+		if type_name_id in c.struct_decls { return type_name_id }
+		syntax := flat.source_type_syntax(type_name_id)
+		type_mod := flat.source_type_name(syntax.qualifier())
+		if info := c.struct_decls[syntax.unqualified()] {
+			if info.module == type_mod { return syntax.unqualified() }
 		}
-		short_type := type_name.all_after_last('.')
-		type_mod := type_name.all_before_last('.')
-		if info := c.struct_decls[short_type] {
-			if info.module == type_mod {
-				return flat.source_type_id(short_type)
-			}
-		}
-		if info := c.struct_decls[type_name] {
-			if info.module == type_mod {
-				return type_name_id
-			}
+		if info := c.struct_decls[type_name_id] {
+			if info.module == type_mod { return type_name_id }
 		}
 		return u32(0)
 	}
-	if info := c.struct_decls[type_name] {
-		if info.module.len == 0 || info.module == cur_module {
-			return type_name_id
-		}
+	if info := c.struct_decls[type_name_id] {
+		if info.module.len == 0 || info.module == cur_module { return type_name_id }
 	}
 	if cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
-		qtype := '${cur_module}.${type_name}'
-		if qtype in c.struct_decls {
-			return flat.source_type_id(qtype)
-		}
+		qualified := flat.source_type_composition_two(.qualified, flat.source_type_id(cur_module), type_name_id)
+		if qualified in c.struct_decls { return qualified }
 	}
 	return u32(0)
 }
@@ -9540,17 +10261,17 @@ fn (c &CallCollector) qualified_expr_name(id flat.NodeId) string {
 	node := c.a.nodes[int(id)]
 	match node.kind {
 		.ident {
-			return node.value
+			return node.value_text()
 		}
 		.selector {
 			if node.children_count == 0 {
-				return node.value
+				return node.value_text()
 			}
 			base := c.qualified_expr_name(c.a.child(&node, 0))
 			if base.len == 0 {
-				return node.value
+				return node.value_text()
 			}
-			return base + '.' + node.value
+			return base + '.' + node.value_text()
 		}
 		else {
 			return ''
@@ -9617,6 +10338,28 @@ fn (c &CallCollector) collect_fn_value_selector(id flat.NodeId, node &flat.Node,
 	}
 }
 
+// A callable field is an indirect call, not a same-named global or method.
+// Its possible targets are retained where function values are assigned.
+fn (c &CallCollector) selector_is_function_field(node &flat.Node, cur_module string, imports map[string]string, local_values map[string]bool, local_types flat.TypeTextBindings) bool {
+	if node.kind != .selector || node.children_count == 0 {
+		return false
+	}
+	base_id := c.a.child(node, 0)
+	if int(base_id) < 0 {
+		return false
+	}
+	receiver := c.receiver_type_name(base_id, cur_module, imports, local_values, local_types)
+	info := c.struct_decl_info_with_imports(receiver, cur_module, imports) or { return false }
+	decl := c.a.node(info.node_id)
+	name := markused_qualify_source_type(info.module, decl.source_value_id())
+	for field in c.tc.structs[name] or { []types.StructField{} } {
+		if field.name == node.value {
+			return types.unalias_type(field.typ) is types.FnType
+		}
+	}
+	return false
+}
+
 fn (c &CallCollector) selector_is_enum_value(node &flat.Node, cur_module string, imports map[string]string, local_values map[string]bool) bool {
 	if node.kind != .selector || node.children_count == 0 || node.value.len == 0 {
 		return false
@@ -9632,17 +10375,17 @@ fn (c &CallCollector) selector_is_enum_value(node &flat.Node, cur_module string,
 	}
 	resolved_name := markused_resolve_imported_source_type(flat.source_type_id(base_name), imports)
 	mut candidates := [resolved_name]
-	qualified_name := flat.source_type_id(qualify_fn(cur_module, flat.source_type_name(resolved_name)))
+	qualified_name := markused_qualify_source_type(cur_module, resolved_name)
 	if qualified_name != resolved_name {
 		candidates << qualified_name
 	}
 	for candidate in candidates {
 		mut enum_name := candidate
 		for _ in 0 .. 16 {
-			if fields := c.tc.enum_fields[flat.source_type_name(enum_name)] {
+			if fields := c.tc.enum_fields[enum_name] {
 				return node.value in fields
 			}
-			target := c.tc.type_aliases.type_id(flat.source_type_name(enum_name)) or { break }
+			target := c.tc.type_aliases.type_id(enum_name) or { break }
 			if target == enum_name {
 				break
 			}
@@ -9658,7 +10401,13 @@ fn (c &CallCollector) collect_generic_method_value_selector(node &flat.Node, cur
 	// reachable set so it emits the wrapper's target specialization.
 	mut has_generic_method_value := false
 	for name in c.fn_value_selector_names(node, cur_module, imports) {
-		if info := c.tc.generic_method_value_info[name] {
+		if !name.contains('.') {
+			continue
+		}
+		// Selector candidates are declaration symbols; split the receiver at this lookup boundary.
+		owner_id := flat.source_type_id(name.all_before_last('.'))
+		method := name.all_after_last('.')
+		if info := c.tc.generic_method_value_info[owner_id][method] {
 			calls << name
 			calls << info.name
 			has_generic_method_value = true
@@ -9674,10 +10423,10 @@ fn (c &CallCollector) fn_value_selector_names(node &flat.Node, cur_module string
 	base_id := c.a.child(node, 0)
 	base := c.a.node(base_id)
 	mut names := []string{}
-	if base.kind == .ident && base.value.len > 0 {
-		markused_push_fn_value_selector_name(mut names, '${base.value}.${node.value}')
-		if base.value in imports {
-			markused_push_fn_value_selector_name(mut names, '${imports[base.value]}.${node.value}')
+	if base.kind == .ident && base.value_text().len > 0 {
+		markused_push_fn_value_selector_name(mut names, '${base.value_text()}.${node.value}')
+		if base.value_text() in imports {
+			markused_push_fn_value_selector_name(mut names, '${imports[base.value_text()]}.${node.value}')
 		}
 	}
 	mut type_names := [resolve_type_name(c.node_type(base_id))]
@@ -9688,8 +10437,8 @@ fn (c &CallCollector) fn_value_selector_names(node &flat.Node, cur_module string
 		}
 	}
 	for type_name in type_names {
-		concrete_method := '${flat.source_type_name(type_name)}.${node.value}'
-		if info := c.tc.generic_method_value_info[concrete_method] {
+		if info := c.tc.generic_method_value_info[type_name][node.value] {
+			concrete_method := '${flat.source_type_name(type_name)}.${node.value}'
 			markused_push_fn_value_selector_name(mut names, concrete_method)
 			markused_push_fn_value_selector_name(mut names, info.name)
 		}
@@ -9747,6 +10496,9 @@ mut:
 struct DeclNameCache {
 mut:
 	modules map[string]&DeclNameResults
+	// markused_c_name results of the receiver-method names this collector
+	// spells; that function depends on its argument only.
+	c_names map[string]string
 }
 
 fn (c &CallCollector) name_has_candidate_decl(name string, cur_module string, imports map[string]string, include_consts bool) bool {
@@ -9856,15 +10608,15 @@ fn (c &CallCollector) add_const_alias_candidate(const_name string, imports map[s
 	expr := c.a.node(info.expr_id)
 	match expr.kind {
 		.ident {
-			c.add_fn_value_candidates(expr.value, info.module, imports, mut calls)
+			c.add_fn_value_candidates(expr.value_text(), info.module, imports, mut calls)
 		}
 		.selector {
 			if expr.children_count > 0 {
 				base := c.a.child_node(expr, 0)
-				if base.kind == .ident && base.value.len > 0 && expr.value.len > 0 {
-					c.add_fn_value_candidates('${base.value}.${expr.value}', info.module, imports, mut calls)
-					if base.value in imports {
-						c.add_fn_value_candidates('${imports[base.value]}.${expr.value}', info.module, imports, mut calls)
+				if base.kind == .ident && base.value_text().len > 0 && expr.value_text().len > 0 {
+					c.add_fn_value_candidates('${base.value_text()}.${expr.value_text()}', info.module, imports, mut calls)
+					if base.value_text() in imports {
+						c.add_fn_value_candidates('${imports[base.value_text()]}.${expr.value_text()}', info.module, imports, mut calls)
 					}
 				}
 			}
@@ -9896,8 +10648,7 @@ fn (c &CallCollector) collect_typed_receiver_method(base_id flat.NodeId, method 
 		}
 	}
 	type_name_source_id_11 := c.receiver_type_name(base_id, cur_module, imports, local_values, local_types)
-	type_name := flat.source_type_name(type_name_source_id_11)
-	if type_name.len == 0 {
+	if type_name_source_id_11 == 0 {
 		return false
 	}
 	if method_name := c.typed_receiver_method_name(type_name_source_id_11, method, cur_module) {
@@ -9912,9 +10663,8 @@ fn (c &CallCollector) flag_enum_intrinsic_receiver_method(type_name_id u32, meth
 		return false
 	}
 	clean_id := markused_clean_receiver_type_name(type_name_id)
-	clean_type_name := flat.source_type_name(clean_id)
 	mut candidates := [clean_id]
-	qualified := flat.source_type_id(qualify_fn(cur_module, clean_type_name))
+	qualified := markused_qualify_source_type(cur_module, clean_id)
 	if qualified != clean_id {
 		candidates << qualified
 	}
@@ -9943,19 +10693,18 @@ fn (c &CallCollector) collect_sum_variant_receiver_methods(base_id flat.NodeId, 
 }
 
 fn (c &CallCollector) collect_sum_variant_receiver_methods_for_type_name(type_name_id u32, method string, cur_module string, mut calls []string) bool {
-	mut clean := flat.source_type_name(markused_clean_receiver_type_name(type_name_id))
-	for clean.starts_with('?') || clean.starts_with('!') {
-		clean = clean[1..].trim_space()
+	mut clean_id := markused_clean_receiver_type_name(type_name_id)
+	for flat.source_type_shape(clean_id).has(.optional) {
+		clean_id = markused_trimmed_source_type(flat.source_type_syntax(clean_id).raw_base())
 	}
-	clean_id := flat.source_type_id(clean)
 	mut sum_names := [clean_id]
-	qualified := flat.source_type_id(qualify_fn(cur_module, clean))
+	qualified := markused_qualify_source_type(cur_module, clean_id)
 	if qualified != clean_id {
 		sum_names << qualified
 	}
 	mut variants := []u32{}
 	for sum_name in sum_names {
-		if known_source_ids := c.tc.sum_types.type_ids(flat.source_type_name(sum_name)) {
+		if known_source_ids := c.tc.sum_types.type_ids(sum_name) {
 			variants = known_source_ids.clone()
 			break
 		}
@@ -10011,8 +10760,8 @@ fn (c &CallCollector) receiver_type_name(base_id flat.NodeId, cur_module string,
 			return type_name_source_id_29
 		}
 	}
-	if base.kind == .struct_init && base.value.len > 0 {
-		return markused_resolve_imported_source_type(flat.source_type_id(base.value), imports)
+	if base.kind == .struct_init && base.source_value_id() != 0 {
+		return markused_resolve_imported_source_type(base.source_value_id(), imports)
 	}
 	if base.kind == .call {
 		type_name_source_id_30 := c.top_level_call_return_type_name(base_id, cur_module, imports, local_values, local_types, false)
@@ -10031,7 +10780,7 @@ fn (c &CallCollector) receiver_type_name(base_id flat.NodeId, cur_module string,
 			if inner_type_source_id_2 != 0 {
 				struct_name := c.struct_lookup_name(inner_type_source_id_2, cur_module)
 				lookup := if struct_name != 0 { struct_name } else { inner_type_source_id_2 }
-				if field_type_source_id := c.tc.struct_field_type_name(lookup, base.value) {
+				if field_type_source_id := c.tc.struct_field_type_name(lookup, base.value_text()) {
 					if field_type_source_id != 0 {
 						return field_type_source_id
 					}
@@ -10049,16 +10798,16 @@ fn (c &CallCollector) receiver_type_name(base_id flat.NodeId, cur_module string,
 			return elem_type_source_id
 		}
 	}
-	if base.kind == .ident && base.value.len > 0 {
-		if local_type_source_id := local_types.type_id(base.value) {
+	if base.kind == .ident && base.value_text().len > 0 {
+		if local_type_source_id := local_types.type_id(base.value_text()) {
 			return local_type_source_id
 		}
 	}
-	if base.kind == .ident && base.value.len > 0 {
-		if base.value in local_values {
+	if base.kind == .ident && base.value_text().len > 0 {
+		if base.value_text() in local_values {
 			return u32(0)
 		}
-		return c.value_type_name(base.value, cur_module, imports)
+		return c.value_type_name(base.value_text(), cur_module, imports)
 	}
 	if base.kind == .selector {
 		name := c.qualified_expr_name(base_id)
@@ -10151,15 +10900,15 @@ fn (c &CallCollector) typed_receiver_method_name_uncached(type_name_id u32, meth
 		return none
 	}
 	mut candidates := []string{cap: 4}
-	if clean_type_name.starts_with('map[') {
+	if flat.source_type_shape(clean_id).has(.map_type) {
 		candidates << markused_map_receiver_method_candidates(clean_id, method, cur_module)
-	} else if clean_type_name.starts_with('[]') {
+	} else if flat.source_type_shape(clean_id).has(.array_type) {
 		candidates << markused_array_receiver_method_candidates(clean_id, method, cur_module)
-	} else if clean_type_name.contains('.') {
+	} else if flat.source_type_shape(clean_id).has(.dotted) {
 		candidates << '${clean_type_name}.${method}'
-		unqualified_type := markused_unqualified_receiver_type_name(clean_type_name)
-		if unqualified_type != clean_type_name {
-			candidates << '${unqualified_type}.${method}'
+		unqualified_type := markused_unqualified_receiver_type_name(clean_id)
+		if unqualified_type != clean_id {
+			candidates << '${flat.source_type_name(unqualified_type)}.${method}'
 		}
 	} else {
 		if cur_module.len > 0 && cur_module != 'main' && cur_module != 'builtin' {
@@ -10171,7 +10920,7 @@ fn (c &CallCollector) typed_receiver_method_name_uncached(type_name_id u32, meth
 		if c.is_known_fn_name(candidate) {
 			return candidate
 		}
-		lowered := markused_c_name(candidate)
+		lowered := c.cached_c_name(candidate)
 		if lowered != candidate && c.is_known_fn_name(lowered) {
 			return lowered
 		}
@@ -10184,28 +10933,26 @@ fn (c &CallCollector) collection_alias_receiver_method_name(type_name_id u32, me
 	mut owner := cur_module
 	mut aliases := []u32{}
 	for _ in 0 .. 16 {
-		current_text := flat.source_type_name(current)
-		qualified := if current_text.contains('.') {
-			current_text
+		qualified_id := if flat.source_type_shape(current).has(.dotted) {
+			current
 		} else {
-			qualify_fn(owner, current_text)
+			markused_qualify_source_type(owner, current)
 		}
-		alias_name := if c.tc.type_aliases.contains(qualified) {
-			qualified
-		} else if c.tc.type_aliases.contains(current_text) {
-			current_text
+		alias_id := if c.tc.type_aliases.contains(qualified_id) {
+			qualified_id
+		} else if c.tc.type_aliases.contains(current) {
+			current
 		} else {
 			return none
 		}
-		alias_id := flat.source_type_id(alias_name)
-		if alias_id in aliases || (c.tc.type_alias_generic_params[alias_name] or { []string{} }).len > 0 {
+		if alias_id in aliases || (c.tc.type_alias_generic_params[alias_id] or { []u32{} }).len > 0 {
 			return none
 		}
 		aliases << alias_id
-		owner = c.tc.type_alias_modules[alias_name] or { owner }
-		target_id := markused_clean_receiver_type_name(c.tc.type_aliases.value_id(alias_name))
-		target := flat.source_type_name(target_id)
-		if !target.starts_with('[]') && !target.starts_with('map[') {
+		owner = c.tc.type_alias_modules[alias_id] or { owner }
+		target_id := markused_clean_receiver_type_name(c.tc.type_aliases.value_id(alias_id))
+		target_shape := flat.source_type_shape(target_id)
+		if !target_shape.has(.array_type) && !target_shape.has(.map_type) {
 			current = target_id
 			continue
 		}
@@ -10252,29 +10999,14 @@ fn (c &CallCollector) collection_alias_receiver_method_name(type_name_id u32, me
 }
 
 fn markused_clean_receiver_type_name(type_id u32) u32 {
-	type_name := flat.source_type_name(type_id)
-	if type_name.len > 0 && !type_name[0].is_space()
-		&& !type_name[type_name.len - 1].is_space() && type_name[0] != `&`
-		&& !type_name.starts_with('mut ') && !type_name.starts_with('shared ') {
-		return type_id
-	}
-	mut clean := type_name.trim_space()
+	mut clean := markused_trimmed_source_type(type_id)
 	for {
-		if clean.starts_with('&') {
-			clean = clean[1..].trim_space()
-			continue
+		shape := flat.source_type_shape(clean)
+		if !shape.has(.pointer) && !shape.has(.mutable_type) && !shape.has(.shared_type) {
+			return clean
 		}
-		if clean.starts_with('mut ') {
-			clean = clean[4..].trim_space()
-			continue
-		}
-		if clean.starts_with('shared ') {
-			clean = clean[7..].trim_space()
-			continue
-		}
-		break
+		clean = markused_trimmed_source_type(flat.source_type_syntax(clean).raw_base())
 	}
-	return if clean == type_name { type_id } else { flat.source_type_id(clean) }
 }
 
 fn markused_can_prefix_collection_receiver(cur_module string) bool {
@@ -10288,25 +11020,20 @@ fn markused_push_receiver_candidate(mut candidates []string, candidate string) {
 }
 
 fn markused_array_receiver_method_candidates(receiver_type_id u32, method string, cur_module string) []string {
-	receiver_type := flat.source_type_name(receiver_type_id)
-	mut clean_type := receiver_type.trim_space()
-	for {
-		if clean_type.starts_with('&') {
-			clean_type = clean_type[1..].trim_space()
-			continue
-		}
-		break
+	mut clean := markused_trimmed_source_type(receiver_type_id)
+	for flat.source_type_shape(clean).has(.pointer) {
+		clean = markused_trimmed_source_type(flat.source_type_syntax(clean).raw_base())
 	}
 	mut candidates := []string{}
-	markused_push_receiver_candidate(mut candidates, '${clean_type}.${method}')
-	if !clean_type.starts_with('[]') || clean_type.len <= 2 {
-		return candidates
-	}
-	elem_type := clean_type[2..]
-	short_elem := if elem_type.contains('.') { elem_type.all_after_last('.') } else { elem_type }
+	markused_push_receiver_candidate(mut candidates, '${flat.source_type_name(clean)}.${method}')
+	if !flat.source_type_shape(clean).has(.array_type) { return candidates }
+	elem := flat.source_type_syntax(clean).raw_base()
+	if elem == 0 { return candidates }
+	elem_syntax := flat.source_type_syntax(elem)
+	short_elem := flat.source_type_name(elem_syntax.unqualified())
 	markused_push_receiver_candidate(mut candidates, '[]${short_elem}.${method}')
-	if elem_type.contains('.') {
-		markused_push_receiver_candidate(mut candidates, '${elem_type.all_before_last('.')}.[]${short_elem}.${method}')
+	if flat.source_type_shape(elem).has(.dotted) {
+		markused_push_receiver_candidate(mut candidates, '${flat.source_type_name(elem_syntax.qualifier())}.[]${short_elem}.${method}')
 	} else if markused_can_prefix_collection_receiver(cur_module) {
 		markused_push_receiver_candidate(mut candidates, '${cur_module}.[]${short_elem}.${method}')
 	}
@@ -10330,7 +11057,7 @@ fn markused_map_receiver_method_candidates(receiver_type_id u32, method string, 
 	mut map_types := []u32{}
 	for key in key_types {
 		for value in value_types {
-			markused_push_receiver_type_candidate(mut map_types, flat.source_type_id('map[${flat.source_type_name(key)}]${flat.source_type_name(value)}'))
+			markused_push_receiver_type_candidate(mut map_types, flat.source_type_composition_two(.map, key, value))
 		}
 	}
 	for map_type in map_types {
@@ -10361,242 +11088,158 @@ fn markused_push_receiver_type_candidate(mut candidates []u32, candidate u32) {
 }
 
 fn markused_receiver_type_text_variants(type_id u32) []u32 {
-	text := flat.source_type_name(type_id)
-	clean_text := text.trim_space()
-	clean := if text.len == clean_text.len { type_id } else { flat.source_type_id(clean_text) }
+	clean := markused_trimmed_source_type(type_id)
 	mut names := []u32{}
 	markused_push_receiver_type_candidate(mut names, clean)
-	markused_push_receiver_type_candidate(mut names, flat.source_type_id(markused_receiver_type_text_short_spelling(clean_text)))
-	if markused_type_text_is_fixed_array(clean_text) {
+	markused_push_receiver_type_candidate(mut names, markused_receiver_type_short_spelling(clean))
+	if markused_type_is_fixed_array(clean) {
 		source := markused_receiver_type_text_source_fixed_spelling(clean)
 		markused_push_receiver_type_candidate(mut names, source)
-		markused_push_receiver_type_candidate(mut names, flat.source_type_id(markused_receiver_type_text_short_spelling(flat.source_type_name(source))))
+		markused_push_receiver_type_candidate(mut names, markused_receiver_type_short_spelling(source))
 	}
 	return names
 }
 
 fn markused_receiver_type_text_source_fixed_spelling(type_id u32) u32 {
-	type_text := flat.source_type_name(type_id)
-	clean := type_text.trim_space()
-	clean_id := if clean.len == type_text.len { type_id } else { flat.source_type_id(clean) }
-	if clean.len == 0 || clean.starts_with('[') || !markused_type_text_is_fixed_array(clean) {
-		return clean_id
+	clean := markused_trimmed_source_type(type_id)
+	if clean == 0 || flat.source_type_shape(clean).has(.leading_bracket) || !markused_type_is_fixed_array(clean) {
+		return clean
 	}
-	elem, dims := markused_postfix_fixed_array_parts(clean)
-	if elem.len == 0 || dims.len == 0 {
-		return clean_id
+	syntax := flat.source_type_syntax(clean)
+	if syntax.postfix_base() == 0 || syntax.postfix_dims().len == 0 { return clean }
+	mut source := syntax.postfix_base()
+	for i := syntax.postfix_dims().len; i > 0; i-- {
+		source = flat.source_type_composition_two(.fixed_array, syntax.postfix_dims()[i - 1], source)
 	}
-	mut source := elem
-	for i := dims.len; i > 0; i-- {
-		source = '[${dims[i - 1]}]${source}'
-	}
-	return flat.source_type_id(source)
+	return source
 }
 
-fn markused_postfix_fixed_array_parts(type_text string) (string, []string) {
-	clean := type_text.trim_space()
-	mut end := clean.len
-	mut dims := []string{}
-	for end > 0 && clean[end - 1] == `]` {
-		start := markused_trailing_matching_bracket_start(clean, end)
-		if start < 0 {
-			break
-		}
-		dims << clean[start + 1..end - 1].trim_space()
-		end = start
-	}
-	return clean[..end], dims
+// markused_receiver_type_short_spelling retains types whose member spelling is unchanged.
+fn markused_receiver_type_short_spelling(type_id u32) u32 {
+	if !flat.source_type_shape(type_id).has(.dotted) { return type_id }
+	return markused_receiver_type_short_spelling_inner(type_id)
 }
 
-fn markused_trailing_matching_bracket_start(s string, end int) int {
-	mut depth := 0
-	for i := end - 1; i >= 0; i-- {
-		if s[i] == `]` {
-			depth++
-		} else if s[i] == `[` {
-			depth--
-			if depth == 0 {
-				return i
-			}
+fn markused_receiver_type_short_spelling_inner(type_id u32) u32 {
+	clean := markused_trimmed_source_type(type_id)
+	shape := flat.source_type_shape(clean)
+	if shape.has(.array_type) {
+		return flat.source_type_composition_one(.array, markused_receiver_type_short_spelling_inner(flat.source_type_syntax(clean).raw_base()))
+	}
+	if shape.has(.leading_bracket) {
+		syntax := flat.source_type_syntax(clean)
+		if syntax.bracket_closed() {
+			return flat.source_type_composition_two(.concat, syntax.bracket_prefix(), markused_receiver_type_short_spelling_inner(syntax.bracket_suffix()))
 		}
 	}
-	return -1
-}
-
-fn markused_receiver_type_text_short_spelling(type_text string) string {
-	clean := type_text.trim_space()
-	if clean.starts_with('[]') {
-		return '[]' + markused_receiver_type_text_short_spelling(clean[2..])
-	}
-	if clean.starts_with('[') {
-		bracket_end := markused_matching_bracket(clean, 0)
-		if bracket_end < clean.len {
-			return clean[..bracket_end + 1] + markused_receiver_type_text_short_spelling(clean[bracket_end + 1..])
+	if shape.has(.map_type) {
+		syntax := flat.source_type_syntax(clean)
+		if syntax.bracket_closed() {
+			return flat.source_type_composition_two(.map, markused_receiver_type_short_spelling_inner(syntax.bracket_raw_inner()), markused_receiver_type_short_spelling_inner(syntax.bracket_suffix()))
 		}
 	}
-	if clean.starts_with('map[') {
-		bracket_end := markused_matching_bracket(clean, 3)
-		if bracket_end < clean.len {
-			key := markused_receiver_type_text_short_spelling(clean[4..bracket_end])
-			value := markused_receiver_type_text_short_spelling(clean[bracket_end + 1..])
-			return 'map[${key}]${value}'
-		}
-	}
-	if clean.contains('.') {
-		return clean.all_after_last('.')
-	}
-	return clean
+	return if shape.has(.dotted) { flat.source_type_syntax(clean).unqualified() } else { clean }
 }
 
 fn markused_receiver_type_text_module_names(type_id u32) []string {
-	return markused_receiver_type_text_module_names_bytes(flat.source_type_name(type_id))
-}
-
-fn markused_receiver_type_text_module_names_bytes(type_text string) []string {
-	clean := type_text.trim_space()
-	mut names := []string{}
-	if clean.starts_with('[]') {
-		return markused_receiver_type_text_module_names_bytes(clean[2..])
+	clean := markused_trimmed_source_type(type_id)
+	shape := flat.source_type_shape(clean)
+	if shape.has(.array_type) {
+		return markused_receiver_type_text_module_names(flat.source_type_syntax(clean).raw_base())
 	}
-	if clean.starts_with('[') {
-		bracket_end := markused_matching_bracket(clean, 0)
-		if bracket_end < clean.len {
-			return markused_receiver_type_text_module_names_bytes(clean[bracket_end + 1..])
+	if shape.has(.leading_bracket) {
+		syntax := flat.source_type_syntax(clean)
+		if syntax.bracket_closed() {
+			return markused_receiver_type_text_module_names(syntax.bracket_suffix())
 		}
 	}
-	if clean.starts_with('map[') {
-		key_type := markused_map_key_type_bytes(clean)
-		value_type := markused_map_value_type_bytes(clean)
-		for name in markused_receiver_type_text_module_names_bytes(key_type) {
+	mut names := []string{}
+	if shape.has(.map_type) {
+		for name in markused_receiver_type_text_module_names(markused_map_key_type(clean)) {
 			markused_push_receiver_candidate(mut names, name)
 		}
-		for name in markused_receiver_type_text_module_names_bytes(value_type) {
+		for name in markused_receiver_type_text_module_names(markused_map_value_type(clean)) {
 			markused_push_receiver_candidate(mut names, name)
 		}
 		return names
 	}
-	if markused_type_text_is_fixed_array(clean) {
-		return markused_receiver_type_text_module_names_bytes(markused_fixed_array_elem_type(clean))
+	if markused_type_is_fixed_array(clean) {
+		return markused_receiver_type_text_module_names(markused_fixed_array_elem_type(clean))
 	}
-	if clean.contains('.') {
-		markused_push_receiver_candidate(mut names, clean.all_before_last('.'))
+	if shape.has(.dotted) {
+		markused_push_receiver_candidate(mut names, flat.source_type_name(flat.source_type_syntax(clean).qualifier()))
 	}
 	return names
 }
 
 fn markused_clean_map_type(receiver_id u32) u32 {
-	receiver_type := flat.source_type_name(receiver_id)
-	mut clean := receiver_type.trim_space()
+	mut clean := markused_trimmed_source_type(receiver_id)
 	for {
-		if clean.starts_with('shared ') {
-			clean = clean[7..].trim_space()
-			continue
-		}
-		if clean.starts_with('&') {
-			clean = clean[1..].trim_space()
-			continue
-		}
-		break
+		shape := flat.source_type_shape(clean)
+		if !shape.has(.shared_type) && !shape.has(.pointer) { return clean }
+		clean = markused_trimmed_source_type(flat.source_type_syntax(clean).raw_base())
 	}
-	return if clean == receiver_type { receiver_id } else { flat.source_type_id(clean) }
 }
 
-fn markused_type_text_is_fixed_array(type_text string) bool {
-	clean := type_text.trim_space()
-	if clean.len == 0 || clean.starts_with('[]') || clean.starts_with('map[') {
+fn markused_type_is_fixed_array(type_id u32) bool {
+	clean := markused_trimmed_source_type(type_id)
+	shape := flat.source_type_shape(clean)
+	if clean == 0 || shape.has(.array_type) || shape.has(.map_type) { return false }
+	syntax := flat.source_type_syntax(clean)
+	if shape.has(.leading_bracket) { return syntax.bracket_closed() }
+	if !shape.has(.bracketed) || !flat.source_type_query(clean).has(.bracket_suffix) {
 		return false
 	}
-	if clean.starts_with('[') {
-		bracket_end := markused_matching_bracket(clean, 0)
-		return bracket_end < clean.len
-	}
-	if !clean.contains('[') || !clean.ends_with(']') {
-		return false
-	}
-	len_text := markused_fixed_array_len_text(clean)
-	return len_text.len > 0 && !len_text.contains(',')
+	return syntax.first_bracket_length() != 0 && !flat.source_type_syntax(syntax.first_bracket_length()).contains_comma()
 }
 
-fn markused_fixed_array_len_text(type_text string) string {
-	return type_text.all_after('[').all_before(']').trim_space()
-}
-
-fn markused_fixed_array_elem_type(type_text string) string {
-	if type_text.starts_with('[') {
-		bracket_end := markused_matching_bracket(type_text, 0)
-		if bracket_end < type_text.len {
-			return type_text[bracket_end + 1..]
-		}
-		return ''
-	}
-	return type_text.all_before('[')
+fn markused_fixed_array_elem_type(type_id u32) u32 {
+	syntax := flat.source_type_syntax(type_id)
+	if flat.source_type_shape(type_id).has(.leading_bracket) { return syntax.bracket_suffix() }
+	return syntax.generic_base()
 }
 
 fn markused_map_key_type(type_id u32) u32 {
-	return flat.source_type_id(markused_map_key_type_bytes(flat.source_type_name(type_id)))
-}
-
-fn markused_map_key_type_bytes(type_str string) string {
-	if !type_str.starts_with('map[') {
-		return ''
-	}
-	bracket_end := markused_matching_bracket(type_str, 3)
-	if bracket_end > 4 {
-		return type_str[4..bracket_end]
-	}
-	return ''
+	if !flat.source_type_shape(type_id).has(.map_type) { return u32(0) }
+	return flat.source_type_syntax(type_id).bracket_source_inner()
 }
 
 fn markused_map_value_type(type_id u32) u32 {
-	return flat.source_type_id(markused_map_value_type_bytes(flat.source_type_name(type_id)))
+	if !flat.source_type_shape(type_id).has(.map_type) { return u32(0) }
+	return flat.source_type_syntax(type_id).bracket_suffix()
 }
 
-fn markused_map_value_type_bytes(type_str string) string {
-	if !type_str.starts_with('map[') {
-		return ''
-	}
-	bracket_end := markused_matching_bracket(type_str, 3)
-	if bracket_end + 1 < type_str.len {
-		return type_str[bracket_end + 1..]
-	}
-	return ''
-}
-
-fn markused_matching_bracket(s string, start int) int {
-	mut depth := 0
-	for i in start .. s.len {
-		if s[i] == `[` {
-			depth++
-		} else if s[i] == `]` {
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return s.len
-}
-
-fn markused_unqualified_receiver_type_name(type_name string) string {
-	if !type_name.starts_with('map[') {
-		return type_name.all_after_last('.')
-	}
-	key_start := 'map['.len
-	key_end := type_name.index_u8(`]`)
-	if key_end < key_start {
-		return type_name
-	}
-	key := type_name[key_start..key_end].all_after_last('.')
-	value := type_name[key_end + 1..].all_after_last('.')
-	return 'map[${key}]${value}'
+fn markused_unqualified_receiver_type_name(type_id u32) u32 {
+	syntax := flat.source_type_syntax(type_id)
+	if !flat.source_type_shape(type_id).has(.map_type) { return syntax.unqualified() }
+	if !syntax.first_bracket_closed() { return type_id }
+	key := flat.source_type_syntax(syntax.first_bracket_raw_inner()).unqualified()
+	value := flat.source_type_syntax(syntax.first_bracket_base()).unqualified()
+	return flat.source_type_composition_two(.map, key, value)
 }
 
 fn (c &CallCollector) add_typed_receiver_method_name(method_name string, mut calls []string) {
 	calls << method_name
-	lowered := markused_c_name(method_name)
+	lowered := c.cached_c_name(method_name)
 	if lowered != method_name {
 		calls << lowered
 	}
+}
+
+// cached_c_name memoizes markused_c_name for the method names that repeat across
+// the bodies of one pass. The cache belongs to this collector (each worker fork
+// has its own), like the declaration-name results beside it.
+fn (c &CallCollector) cached_c_name(name string) string {
+	if isnil(c.decl_name_cache) {
+		return markused_c_name(name)
+	}
+	mut cache := unsafe { c.decl_name_cache }
+	if lowered := cache.c_names[name] {
+		return lowered
+	}
+	lowered := markused_c_name(name)
+	cache.c_names[name] = lowered
+	return lowered
 }
 
 fn (c &CallCollector) value_type_name(name string, cur_module string, imports map[string]string) u32 {
@@ -10625,8 +11268,8 @@ fn (c &CallCollector) value_type_name(name string, cur_module string, imports ma
 
 fn (c &CallCollector) const_initializer_type_name(info ConstDeclInfo) u32 {
 	expr := c.a.node(info.expr_id)
-	if expr.kind == .struct_init && expr.value.len > 0 {
-		resolved := markused_resolve_imported_source_type(flat.source_type_id(expr.value), c.imports(info.import_context))
+	if expr.kind == .struct_init && expr.source_value_id() != 0 {
+		resolved := markused_resolve_imported_source_type(expr.source_value_id(), c.imports(info.import_context))
 		return c.struct_lookup_name(resolved, info.module)
 	}
 	type_name_source_id_12 := resolve_type_name(c.node_type(info.expr_id))
@@ -10663,29 +11306,26 @@ fn (c &CallCollector) value_name_candidates(name string, cur_module string, impo
 
 // Resolve qualified identifiers throughout a type without changing its container syntax.
 fn (c &CallCollector) generic_factory_qualified_type_text(text_id u32, id flat.NodeId, cur_module string, imports map[string]string) u32 {
-	return c.qualified_type_text_preserving_params(text_id, id, cur_module, imports, []string{})
+	return c.qualified_type_text_preserving_params(text_id, id, cur_module, imports, []u32{})
 }
 
-fn (c &CallCollector) qualified_type_text_preserving_params(text_id u32, id flat.NodeId, cur_module string, imports map[string]string, generic_params []string) u32 {
-	text := flat.source_type_name(text_id)
-	mut out := strings.new_builder(text.len)
-	mut i := 0
-	for i < text.len {
-		if !text[i].is_letter() && text[i] != `_` {
-			out.write_u8(text[i])
-			i++
-			continue
+fn (c &CallCollector) qualified_type_text_preserving_params(text_id u32, id flat.NodeId, cur_module string, imports map[string]string, generic_params []u32) u32 {
+	syntax := flat.source_type_syntax(text_id)
+	param_ids := generic_params
+	mut parts := []u32{cap: syntax.symbol_parts().len}
+	mut changed := false
+	for i, part in syntax.symbol_parts() {
+		mut qualified := part
+		if syntax.symbol_is_name()[i] {
+			qualified = markused_resolve_imported_source_type(part, imports)
+			if qualified !in param_ids {
+				qualified = c.tc.qualify_type_name_at(qualified, id, cur_module)
+			}
 		}
-		start := i
-		for i < text.len && (text[i].is_alnum() || text[i] in [`_`, `.`]) { i++ }
-		name := markused_resolve_imported_name(text[start..i], imports)
-		out.write_string(if name in generic_params {
-			name
-		} else {
-			flat.source_type_name(c.tc.qualify_type_name_at(flat.source_type_id(name), id, cur_module))
-		})
+		changed = changed || qualified != part
+		parts << qualified
 	}
-	return flat.source_type_id(out.str())
+	return if changed { flat.source_type_composition(.concat, parts) } else { text_id }
 }
 
 fn markused_resolve_imported_name(name string, imports map[string]string) string {
@@ -10735,7 +11375,7 @@ fn zero_value_struct_type_name(typ types.Type) u32 {
 
 // collect_struct_default_calls updates collect struct default calls state for markused.
 fn (c &CallCollector) collect_struct_default_calls(init &flat.Node, cur_module string, imports map[string]string, mut calls []string) {
-	init_type := c.value_type_in_source(flat.source_type_id(init.value), init, imports)
+	init_type := c.value_type_in_source(init.source_value_id(), init, imports)
 	if init_type is types.Array || init_type is types.ArrayFixed {
 		c.collect_array_default_calls(init, cur_module, imports, mut calls)
 		return
@@ -10749,6 +11389,23 @@ fn (c &CallCollector) collect_struct_default_calls(init &flat.Node, cur_module s
 		}
 	}
 	c.collect_struct_default_calls_from_info(info, value_struct_default_type_name(init_type), set_fields, mut calls)
+}
+
+// markused_positional_param_count counts the declared positional params of a fn
+// decl. Params precede the body statements; the receiver (op == .dot) is the
+// selector base, not a positional argument.
+fn markused_positional_param_count(a &flat.FlatAst, fn_node &flat.Node) int {
+	mut npos := 0
+	for i in 0 .. fn_node.children_count {
+		p := a.child_node(fn_node, i)
+		if p.kind != .param {
+			break
+		}
+		if p.op != .dot {
+			npos++
+		}
+	}
+	return npos
 }
 
 // collect_omitted_params_default_calls marks the field-initializer calls of a
@@ -10780,12 +11437,27 @@ fn (c &CallCollector) collect_omitted_params_default_calls(call &flat.Node, call
 	if name.len == 0 {
 		return
 	}
-	info := c.fn_decls[name] or { c.fn_decls[callee_name] or { return } }
+	info := c.fn_decls[name] or {
+		// `name` is `callee_name` unless the latter was empty; skip the repeated miss.
+		if name == callee_name {
+			return
+		}
+		c.fn_decls[callee_name] or { return }
+	}
 	fn_node := c.a.node(info.node_id)
+	npos := if info.positional_params >= 0 {
+		info.positional_params
+	} else {
+		markused_positional_param_count(c.a, fn_node)
+	}
+	if npos == 0 {
+		return
+	}
 	// Count only positional arguments. Trailing named params
 	// (`compress(data, level: 3)`) are `field_init` children of the call, not
 	// positional arguments; counting them would make the trailing params struct
 	// look fully provided and skip collecting its omitted field defaults.
+	// Most calls provide every param; stop counting as soon as they do.
 	mut provided := 0
 	for i in 1 .. int(call.children_count) {
 		arg := c.a.child_node(call, i)
@@ -10793,18 +11465,30 @@ fn (c &CallCollector) collect_omitted_params_default_calls(call &flat.Node, call
 			continue
 		}
 		provided++
+		if provided >= npos {
+			return
+		}
 	}
-	// Visit only omitted parameter types; ordinary calls need no temporary
-	// signature array. Receiver and named-argument handling stays independent.
+	c.collect_omitted_param_types_default_calls(fn_node, info, provided, mut calls)
+}
+
+// collect_omitted_param_types_default_calls visits the param types at positional
+// index >= `provided`, the params a call omitted. It is kept out of line so the
+// common fully-provided call stays cheap.
+@[noinline]
+fn (c &CallCollector) collect_omitted_param_types_default_calls(fn_node &flat.Node, info FnDeclInfo, provided int, mut calls []string) {
+	imports := c.imports(info.import_context)
 	mut param_index := 0
 	for i in 0 .. fn_node.children_count {
 		p := c.a.child_node(fn_node, i)
-		// The receiver (op == .dot) is the selector base, not a positional argument.
-		if p.kind != .param || p.op == .dot {
+		if p.kind != .param {
+			break
+		}
+		if p.op == .dot {
 			continue
 		}
 		if param_index >= provided {
-			c.collect_struct_default_calls_for_type(p.typ, info.module, c.imports(info.import_context), mut calls)
+			c.collect_struct_default_calls_for_type(p.typ, info.module, imports, mut calls)
 		}
 		param_index++
 	}
@@ -10812,8 +11496,7 @@ fn (c &CallCollector) collect_omitted_params_default_calls(call &flat.Node, call
 
 // collect_struct_default_calls_for_type supports collect_struct_default_calls_for_type handling.
 fn (c &CallCollector) collect_struct_default_calls_for_type(type_name_id u32, cur_module string, imports map[string]string, mut calls []string) {
-	type_name := flat.source_type_name(type_name_id)
-	info := c.struct_decl_info_with_imports(flat.source_type_id(types.generic_base_name(type_name)), cur_module, imports) or {
+	info := c.struct_decl_info_with_imports(types.generic_base_type_id(type_name_id), cur_module, imports) or {
 		return
 	}
 	c.collect_struct_default_calls_from_info(info, type_name_id, map[string]bool{}, mut calls)
@@ -10825,7 +11508,7 @@ fn (c &CallCollector) struct_decl_info(type_name_id u32, cur_module string) ?Str
 	if struct_name == 0 {
 		return none
 	}
-	if info := c.struct_decls[flat.source_type_name(struct_name)] {
+	if info := c.struct_decls[struct_name] {
 		return info
 	}
 	return none
@@ -10883,9 +11566,8 @@ fn (c &CallCollector) collect_struct_default_calls_from_info(info StructDeclInfo
 fn (c &CallCollector) collect_struct_default_calls_from_info_guarded(info StructDeclInfo, struct_name_id u32, provided map[string]bool, mut active_defaults map[u64]bool, mut calls []string) {
 	node := c.a.node(info.node_id)
 	imports := c.imports(info.import_context)
-	_, generic_arg_texts, _ := markused_generic_app_parts(flat.source_type_name(struct_name_id))
-	generic_args := flat.TypeTextList.from_names(generic_arg_texts).ids
-	generic_params := node.generic_params()
+	_, generic_args, _ := markused_generic_app_parts(struct_name_id)
+	generic_params := types.generic_param_ids(node.generic_params())
 	for i in 0 .. node.children_count {
 		field_id := c.a.child(node, i)
 		field := c.a.node(field_id)
@@ -10908,7 +11590,7 @@ fn (c &CallCollector) collect_struct_default_calls_from_info_guarded(info Struct
 		active_defaults[active_key] = true
 		default := c.a.child_node(field, 0)
 		if default.kind == .struct_init {
-			default_type := c.specialized_struct_default_type(flat.source_type_id(default.value), c.a.child(field, 0), info.module, imports, generic_args, generic_params)
+			default_type := c.specialized_struct_default_type(default.source_value_id(), c.a.child(field, 0), info.module, imports, generic_args, generic_params)
 			if default_type is types.Struct {
 				if default_info := c.value_struct_decl_info(default_type, info.module, imports) {
 					mut nested_provided := map[string]bool{}
@@ -10931,15 +11613,15 @@ fn (c &CallCollector) collect_struct_default_calls_from_info_guarded(info Struct
 }
 
 // specialized_struct_default_type substitutes arguments without rebasing their module ownership.
-fn (c &CallCollector) specialized_struct_default_type(type_text_id u32, id flat.NodeId, cur_module string, imports map[string]string, generic_args_ids []u32, generic_params []string) types.Type {
+fn (c &CallCollector) specialized_struct_default_type(type_text_id u32, id flat.NodeId, cur_module string, imports map[string]string, generic_args_ids []u32, generic_params []u32) types.Type {
 	if generic_args_ids.len == 0 || generic_args_ids.len != generic_params.len {
 		return c.value_type_in_source(type_text_id, c.a.node(id), imports)
 	}
 	// Qualify declaration-owned types before inserting semantic arguments from the caller.
-	declared_type := flat.source_type_name(c.qualified_type_text_preserving_params(type_text_id, id, cur_module, imports, generic_params))
-	substituted_type := flat.source_type_name(types.subst_generic_text(flat.source_type_id(declared_type), generic_args_ids.clone(), generic_params))
+	declared_type_id := c.qualified_type_text_preserving_params(type_text_id, id, cur_module, imports, generic_params)
+	substituted_type_id := types.subst_generic_text(declared_type_id, generic_args_ids.clone(), generic_params)
 	// Canonical bare argument names belong to main; protect them from an imported declaration's scope.
-	qualified_type_source_id := c.generic_factory_qualified_type_text(flat.source_type_id(substituted_type), id, 'main', map[string]string{})
+	qualified_type_source_id := c.generic_factory_qualified_type_text(substituted_type_id, id, 'main', map[string]string{})
 
 	// All names are semantic now; no declaration-file import may capture them.
 	return *types.unalias_type(c.tc.parse_resolution_type_in_file(qualified_type_source_id, ''))
@@ -10959,9 +11641,20 @@ mut:
 	structs   int
 }
 
+// markused_trimmed_source_type preserves already-trimmed source spelling identities.
+fn markused_trimmed_source_type(type_id u32) u32 {
+	if !flat.source_type_shape(type_id).has(.padded) { return type_id }
+	return flat.source_type_syntax(type_id).trimmed()
+}
+
+// markused_unwrapped_source_type removes the leading reference/optional spelling syntax.
+fn markused_unwrapped_source_type(type_id u32) u32 {
+	if !flat.source_type_shape(type_id).has(.wrapped) { return type_id }
+	return flat.source_type_syntax(type_id).source_wrapper_base()
+}
+
 // value_type_in_source resolves a value's semantic type in its source context.
 fn (c &CallCollector) value_type_in_source(type_text_id u32, node &flat.Node, imports map[string]string) types.Type {
-	type_text := flat.source_type_name(type_text_id)
 	if !isnil(c.source_type_cache) {
 		if source := c.a.source_files[node.pos.id] {
 			mut cache := c.source_type_cache
@@ -10982,7 +11675,7 @@ fn (c &CallCollector) value_type_in_source(type_text_id u32, node &flat.Node, im
 			if type_id := file.types[text_id] {
 				if typ := c.tc.type_by_id(type_id) { return typ }
 			}
-			typ := types.unalias_type(c.tc.parse_resolution_type_in_file(flat.source_type_id(type_text.trim_space()), source.name))
+			typ := types.unalias_type(c.tc.parse_resolution_type_in_file(markused_trimmed_source_type(type_text_id), source.name))
 			if !markused_type_has_unknown(typ) {
 				if type_id := c.tc.semantic_type_id(typ) {
 					file.types[text_id] = type_id
@@ -10991,30 +11684,29 @@ fn (c &CallCollector) value_type_in_source(type_text_id u32, node &flat.Node, im
 			return *typ
 		}
 	}
-	clean := type_text.trim_space()
+	clean_id := markused_trimmed_source_type(type_text_id)
 	return *types.unalias_type(if source_file := c.a.source_files[node.pos.id] {
-		c.tc.parse_resolution_type_in_file(flat.source_type_id(clean), source_file.name)
+		c.tc.parse_resolution_type_in_file(clean_id, source_file.name)
 	} else {
-		c.tc.parse_canonical_type(markused_resolve_imported_source_type(flat.source_type_id(clean), imports))
+		c.tc.parse_canonical_type(markused_resolve_imported_source_type(clean_id, imports))
 	})
 }
 
 // value_struct_decl_info resolves structs initialized by a semantic value type.
 fn (c &CallCollector) value_struct_decl_info(typ types.Type, cur_module string, imports map[string]string) ?StructDeclInfo {
 	struct_name_source_id := value_struct_default_type_name(typ)
-	struct_name := flat.source_type_name(struct_name_source_id)
 	if struct_name_source_id == 0 {
 		return none
 	}
-	base_name := types.generic_base_name(struct_name)
+	base_name_id := types.generic_base_type_id(struct_name_source_id)
 	// Semantic bare names belong to their registered module, even when substituted
 	// into an imported generic declaration with a same-named struct of its own.
-	owner := if !base_name.contains('.') {
-		c.tc.struct_modules[base_name] or { cur_module }
+	owner := if !flat.source_type_shape(base_name_id).has(.dotted) {
+		c.tc.struct_modules[base_name_id] or { cur_module }
 	} else {
 		cur_module
 	}
-	return c.struct_decl_info_with_imports(flat.source_type_id(base_name), owner, imports)
+	return c.struct_decl_info_with_imports(base_name_id, owner, imports)
 }
 
 // value_struct_default_type_name preserves the specialization initialized by a value type.
@@ -11090,8 +11782,8 @@ fn (c &CallCollector) collect_array_default_calls(node &flat.Node, cur_module st
 			has_len = true
 		}
 	}
-	typ := if node.typ != 0 { node.typ_text() } else { node.value }
-	array_type := c.value_type_in_source(flat.source_type_id(typ), node, imports)
+	typ_id := if node.typ != 0 { node.typ } else { node.source_value_id() }
+	array_type := c.value_type_in_source(typ_id, node, imports)
 	element_type := if array_type is types.Array {
 		if !has_len {
 			// Empty and capacity-only dynamic arrays do not initialize elements.
@@ -11101,7 +11793,7 @@ fn (c &CallCollector) collect_array_default_calls(node &flat.Node, cur_module st
 	} else if array_type is types.ArrayFixed {
 		*array_type.elem_type
 	} else {
-		if (typ.starts_with('[]') || !typ.starts_with('[')) && !has_len {
+		if (flat.source_type_shape(typ_id).has(.array_type) || !flat.source_type_shape(typ_id).has(.leading_bracket)) && !has_len {
 			return
 		}
 		c.value_type_in_source(array_init_element_type_text(node), node, imports)
@@ -11113,23 +11805,19 @@ fn (c &CallCollector) collect_array_default_calls(node &flat.Node, cur_module st
 // array_init_element_type_text returns the value type initialized by an array literal.
 // Fixed-array elements initialize their contents too, but nested dynamic arrays remain empty.
 fn array_init_element_type_text(node &flat.Node) u32 {
-	mut typ := if node.typ != 0 { node.typ_text() } else { node.value }
+	mut typ := if node.typ != 0 { node.typ } else { node.source_value_id() }
 	// Strip the literal's outer dimension once; further dynamic dimensions are containers.
-	if node.typ != 0 && typ.starts_with('[') {
-		close := markused_matching_bracket(typ, 0)
-		if close == typ.len {
-			return u32(0)
-		}
-		typ = typ[close + 1..]
+	if node.typ != 0 && flat.source_type_shape(typ).has(.leading_bracket) {
+		syntax := flat.source_type_syntax(typ)
+		if !syntax.bracket_closed() { return u32(0) }
+		typ = syntax.bracket_suffix()
 	}
-	for typ.starts_with('[') && !typ.starts_with('[]') {
-		close := markused_matching_bracket(typ, 0)
-		if close == typ.len {
-			return u32(0)
-		}
-		typ = typ[close + 1..]
+	for flat.source_type_shape(typ).has(.leading_bracket) && !flat.source_type_shape(typ).has(.array_type) {
+		syntax := flat.source_type_syntax(typ)
+		if !syntax.bracket_closed() { return u32(0) }
+		typ = syntax.bracket_suffix()
 	}
-	return flat.source_type_id(typ)
+	return typ
 }
 
 // resolve_type_name resolves resolve type name information for markused.
@@ -11147,13 +11835,11 @@ fn resolve_type_name(t types.Type) u32 {
 	} else if t is types.String {
 		return flat.source_type_string
 	} else if t is types.Array {
-		return flat.source_type_id('[]${flat.source_type_name(markused_nested_type_name(t.elem_type))}')
+		return t.source_type_id()
 	} else if t is types.ArrayFixed {
-		mut len_text := t.len.str()
-		if t.len_expr.len > 0 { len_text = t.len_expr }
-		return flat.source_type_id('${flat.source_type_name(markused_nested_type_name(t.elem_type))}[${len_text}]')
+		return flat.source_type_fixed_array(t.len, t.len_expr, t.elem_type.source_type_id(), true)
 	} else if t is types.Map {
-		return flat.source_type_id('map[${flat.source_type_name(markused_nested_type_name(t.key_type))}]${flat.source_type_name(markused_nested_type_name(t.value_type))}')
+		return t.source_type_id()
 	} else if t is types.Pointer {
 		return resolve_type_name(t.base_type)
 	} else if t is types.Primitive {
@@ -11190,15 +11876,11 @@ fn resolve_type_name(t types.Type) u32 {
 	} else if t is types.ISize {
 		return flat.source_type_isize
 	} else if t is types.USize {
-		return flat.source_type_usize
+		return flat.source_type_uint
 	} else if t is types.Rune {
 		return flat.source_type_rune
 	}
 	return 0
-}
-
-fn markused_nested_type_name(t types.Type) u32 {
-	return t.source_type_id()
 }
 
 fn markused_type_name(t types.Type, unwrap_optional_result bool) ?u32 {

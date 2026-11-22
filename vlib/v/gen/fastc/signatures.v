@@ -29,7 +29,42 @@ fn fastc_skip_attribute(mut scan scanner.Scanner) !token.Token {
 	return tok
 }
 
-fn fastc_shared_parameter_is_name(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) bool {
+// fastc_scan_attribute_texts consumes one `@[...]` attribute and returns the token after it,
+// plus each `;`-separated entry as written in the source, trimmed (`json: 'Red'`).
+fn fastc_scan_attribute_texts(mut scan scanner.Scanner) !(token.Token, []string) {
+	start := scan.offset
+	mut tok := scan.scan()
+	mut depth := 1
+	mut texts := []string{}
+	mut entry_start := start
+	for {
+		if tok == .eof {
+			return error('fastc parser does not support unfinished attribute')
+		}
+		if tok == .lsbr {
+			depth++
+		} else if tok == .rsbr {
+			depth--
+			if depth == 0 {
+				break
+			}
+		} else if tok == .semicolon && depth == 1 && scan.lit == ';' {
+			text := scan.src[entry_start..scan.pos].trim_space()
+			if text != '' {
+				texts << text
+			}
+			entry_start = scan.offset
+		}
+		tok = scan.scan()
+	}
+	text := scan.src[entry_start..scan.pos].trim_space()
+	if text != '' {
+		texts << text
+	}
+	return scan.scan(), texts
+}
+
+fn fastc_shared_parameter_is_name(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) bool {
 	mut lookahead := scan
 	first := lookahead.scan()
 	if first == .comma {
@@ -40,6 +75,22 @@ fn fastc_shared_parameter_is_name(scan scanner.Scanner, path string, module_name
 	}
 	_, boundary := fastc_scan_type(mut lookahead, first, path, module_name, imports, declared_types, allow_short_placeholders) or { return false }
 	return boundary in [.comma, .semicolon, .rpar, .eof]
+}
+
+// fastc_skip_struct_field_attributes consumes every `@[...]` attribute that follows a
+// field's type or default. It returns the next token and the required/skip flags.
+fn fastc_skip_struct_field_attributes(mut scan scanner.Scanner, first token.Token) !(token.Token, bool, bool) {
+	mut tok := first
+	mut is_required := false
+	mut is_skip := false
+	for tok == .attribute {
+		mut attribute_is_required := false
+		mut attribute_is_skip := false
+		tok, attribute_is_required, attribute_is_skip = fastc_scan_struct_field_attribute(mut scan)!
+		is_required = is_required || attribute_is_required
+		is_skip = is_skip || attribute_is_skip
+	}
+	return tok, is_required, is_skip
 }
 
 fn fastc_scan_struct_field_attribute(mut scan scanner.Scanner) !(token.Token, bool, bool) {
@@ -92,7 +143,8 @@ fn fastc_skip_field_default_from_token(mut scan scanner.Scanner, first token.Tok
 	mut brackets := 0
 	mut braces := 0
 	for tok != .eof {
-		if parens == 0 && brackets == 0 && braces == 0 && tok in [.semicolon, .rcbr] {
+		// A top-level `@[` ends the default: the caller parses the field attributes.
+		if parens == 0 && brackets == 0 && braces == 0 && tok in [.semicolon, .rcbr, .attribute] {
 			return tok
 		}
 		match tok {
@@ -120,18 +172,18 @@ fn fastc_skip_type_declaration(mut scan scanner.Scanner, first token.Token) !tok
 	return if tok == .semicolon { scan.scan() } else { tok }
 }
 
-fn fastc_parameter_is_params_struct(parameter_type string, params_structs map[string]bool) bool {
-	return params_structs[parameter_type.trim_right('*')]
+fn fastc_parameter_is_params_struct(parameter_type u32, params_structs map[string]bool) bool {
+	return params_structs[flat.source_type_name(fastc_trim_pointer_type(parameter_type))]
 }
 
-fn collect_function_signatures(source string, path string, header FastcSourceHeader, prefs &pref.Preferences, skips []int, declared_types map[string]bool, declared_type_c_names flat.TypeTextBindings, params_structs map[string]bool, mut functions map[string]FastcFunctionSignature) ! {
+fn collect_function_signatures(source string, path string, header FastcSourceHeader, prefs &pref.Preferences, skips []int, declared_types map[u32]bool, declared_type_c_names flat.TypeTextBindings, params_structs map[string]bool, mut functions map[string]FastcFunctionSignature) ! {
 	collect_function_signatures_at(source, 0, path, header, prefs, skips, declared_types,
 		declared_type_c_names, params_structs, mut functions)!
 }
 
 // collect_function_signatures_at collects the functions declared in `source`, which starts at
 // byte `source_offset` of the file at `path`.
-fn collect_function_signatures_at(source string, source_offset int, path string, header FastcSourceHeader, prefs &pref.Preferences, skips []int, declared_types map[string]bool, declared_type_c_names flat.TypeTextBindings, params_structs map[string]bool, mut functions map[string]FastcFunctionSignature) ! {
+fn collect_function_signatures_at(source string, source_offset int, path string, header FastcSourceHeader, prefs &pref.Preferences, skips []int, declared_types map[u32]bool, declared_type_c_names flat.TypeTextBindings, params_structs map[string]bool, mut functions map[string]FastcFunctionSignature) ! {
 	file := token.File.unindexed(path, source.len)
 	mut scan := scanner.new_scanner(prefs, .normal)
 	scan.init(file, source)
@@ -140,6 +192,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 	mut next_declaration_is_c_extern := false
 	mut next_declaration_is_markused := false
 	mut next_export_name := ''
+	mut next_c_symbol := ''
 	mut previous_tok := token.Token.unknown
 	mut skip_index := 0
 	mut tok := scan.scan()
@@ -162,6 +215,9 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 			if attribute.export_name != '' {
 				next_export_name = attribute.export_name
 			}
+			if attribute.c_symbol != '' {
+				next_c_symbol = attribute.c_symbol
+			}
 			continue
 		}
 		if brace_depth == 0 && tok == .key_global {
@@ -172,6 +228,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 			next_declaration_is_c_extern = false
 			next_declaration_is_markused = false
 			next_export_name = ''
+			next_c_symbol = ''
 			previous_tok = .unknown
 			continue
 		}
@@ -181,7 +238,18 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 				alias_name := alias_scan.lit
 				if alias_scan.scan() == .assign && alias_scan.scan() == .key_fn {
 					alias_key := fastc_c_declared_type_name(fastc_type_key(header.module_name, alias_name))
-					functions[alias_key] = fastc_scan_function_alias_signature(mut alias_scan, path, header, prefs, declared_types)!
+					signature, next_token := fastc_scan_function_alias_signature(mut alias_scan, path, header, prefs, declared_types)!
+					functions[alias_key] = signature
+					// Resume after the whole alias, including nested callback types.
+					scan = alias_scan
+					tok = next_token
+					next_declaration_is_enabled = true
+					next_declaration_is_c_extern = false
+					next_declaration_is_markused = false
+					next_export_name = ''
+					next_c_symbol = ''
+					previous_tok = .unknown
+					continue
 				}
 			}
 		}
@@ -225,10 +293,10 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 				tok = tok_scan_token
 
 				if receiver_key == '' {
-					receiver_key = fastc_semantic_declared_type_key(flat.source_type_name(receiver_type), declared_type_c_names)
+					receiver_key = flat.source_type_name(fastc_semantic_declared_type_key(receiver_type, declared_type_c_names))
 				}
-				if receiver_is_mut && !flat.source_type_name(receiver_type).ends_with('*') {
-					receiver_type = flat.source_type_id(flat.source_type_name(receiver_type) + '*')
+				if receiver_is_mut && !flat.source_type_query(receiver_type).has(.c_pointer_suffix) {
+					receiver_type = flat.source_type_composition_two(.concat, receiver_type, flat.source_type_id('*'))
 				}
 				parameter_types << receiver_type
 				parameter_mutability << receiver_is_mut
@@ -244,7 +312,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 			mut name := if tok == .name || tok.is_keyword() { scan.lit } else { tok.str() }
 			tok = scan.scan()
 			mut is_c_function := false
-			if flat.source_type_name(receiver_type) == '' && name == 'C' && tok == .dot {
+			if receiver_type == u32(0) && name == 'C' && tok == .dot {
 				is_c_function = true
 				tok = scan.scan()
 				if tok != .name && !tok.is_keyword() {
@@ -252,9 +320,9 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 				}
 				name = scan.lit
 				tok = scan.scan()
-			} else if flat.source_type_name(receiver_type) == '' && tok == .dot {
+			} else if receiver_type == u32(0) && tok == .dot {
 				type_key := fastc_type_key(header.module_name, name)
-				if type_key !in declared_types {
+				if !fastc_source_type_key_exists(declared_types, type_key) {
 					return error('fastc parser does not support static method owner `${name}` in ${path}')
 				}
 				receiver_type = flat.source_type_id(fastc_c_declared_type_name(type_key))
@@ -338,18 +406,20 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 					return error('fastc parser does not support function `${name}` parameter token `${tok.str()}` in ${path}')
 				}
 				parameter_name_or_type := scan.lit
+				parameter_scan := scan
 				tok = scan.scan()
 				mut parameter_names := [parameter_name_or_type]
 				if is_c_function && tok == .dot {
-					tok = scan.scan()
-					if parameter_name_or_type != 'C' || tok != .name {
-						return error('fastc parser does not support qualified C parameter type in ${path}')
-					}
-					parameter_types << flat.source_type_id(scan.lit)
+					// Reparse from the type's first token so imported V types and
+					// native C types follow the same qualified-type rules.
+					mut type_scan := parameter_scan
+					parameter_type, next_token := fastc_scan_type(mut type_scan, .name, path, header.module_name, header.imports, declared_types, prefs.building_v)!
+					parameter_types << parameter_type
 					parameter_mutability << false
 					parameter_constness << false
 					parameter_generic_values << false
-					tok = scan.scan()
+					scan = type_scan
+					tok = next_token
 					if tok == .comma {
 						tok = scan.scan()
 					}
@@ -359,9 +429,9 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 					// An unnamed C parameter is just a type. Resolve declared types
 					// (e.g. an enum like `CParameter`) as well as primitives.
 					type_key := fastc_type_key(header.module_name, parameter_name_or_type)
-					parameter_type := if type_key in declared_types {
+					parameter_type := if fastc_source_type_key_exists(declared_types, type_key) {
 						fastc_c_declared_type_name(type_key)
-					} else if parameter_name_or_type in declared_types {
+					} else if fastc_source_type_key_exists(declared_types, parameter_name_or_type) {
 						fastc_c_declared_type_name(parameter_name_or_type)
 					} else {
 						fastc_primitive_c_type(parameter_name_or_type) or {
@@ -399,13 +469,13 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 					}
 				}
 				is_generic_value := tok == .name && scan.lit in generic_type_params
-				parameter_type_source_id_2, next_token := fastc_scan_type(mut scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v) or {
+				parameter_type_source_id_2, next_token := fastc_scan_parameter_type(mut scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v) or {
 					return error('fastc function `${name}` parameter: ${err.msg()}')
 				}
 				parameter_type := parameter_type_source_id_2
 
-				stored_parameter_type := if parameter_is_mut && !flat.source_type_name(parameter_type).ends_with('*') {
-					flat.source_type_id(flat.source_type_name(parameter_type) + '*')
+				stored_parameter_type := if parameter_is_mut && !flat.source_type_query(parameter_type).has(.c_pointer_suffix) {
+					flat.source_type_composition_two(.concat, parameter_type, flat.source_type_id('*'))
 				} else {
 					parameter_type
 				}
@@ -488,12 +558,13 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 				returned_fn_return_type:       returned_function.return_type
 				returned_fn_option_value_type: returned_function.option_value_type
 				is_variadic:                   is_variadic
-				last_parameter_is_params:      fixed_parameter_count > 0 && fastc_parameter_is_params_struct(flat.source_type_name(parameter_types.last()), params_structs)
+				last_parameter_is_params:      fixed_parameter_count > 0 && fastc_parameter_is_params_struct(parameter_types.last(), params_structs)
 				is_public:                     is_public || is_c_function
 				is_disabled:                   !next_declaration_is_enabled
 				is_c_extern:                   is_c_function && next_declaration_is_c_extern
 				is_markused:                   !is_c_function && next_declaration_is_markused
 				export_name:                   if is_c_function { '' } else { next_export_name }
+				c_symbol:                      if is_c_function { next_c_symbol } else { '' }
 				module_name:                   header.module_name
 				path:                          path
 				position:                      declaration_offset
@@ -501,7 +572,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 			if previous := functions[function_key] {
 				if !is_c_function {
 					is_c_override := previous.path.ends_with('.c.v') || path.ends_with('.c.v')
-					if previous.path == path || !is_c_override || !fastc_type_ids_equal(previous.parameter_types.ids.clone(), signature.parameter_types.ids.clone()) || !fastc_bool_types_equal(previous.parameter_mutability, signature.parameter_mutability) || previous.last_parameter_is_params != signature.last_parameter_is_params || previous.return_type_text() != signature.return_type_text() {
+					if previous.path == path || !is_c_override || !fastc_type_ids_equal(previous.parameter_types.ids.clone(), signature.parameter_types.ids.clone()) || !fastc_bool_types_equal(previous.parameter_mutability, signature.parameter_mutability) || previous.last_parameter_is_params != signature.last_parameter_is_params || previous.return_type != signature.return_type {
 						return error('fastc parser does not support duplicate function `${name}` in ${path}')
 					}
 					if previous.path.ends_with('.c.v') {
@@ -509,6 +580,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 						next_declaration_is_c_extern = false
 						next_declaration_is_markused = false
 						next_export_name = ''
+						next_c_symbol = ''
 						continue
 					}
 				}
@@ -518,6 +590,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 			next_declaration_is_c_extern = false
 			next_declaration_is_markused = false
 			next_export_name = ''
+			next_c_symbol = ''
 			continue
 		}
 		if brace_depth == 0 && tok in [.key_struct, .key_enum, .key_interface, .key_type, .key_union,
@@ -526,6 +599,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 			next_declaration_is_c_extern = false
 			next_declaration_is_markused = false
 			next_export_name = ''
+			next_c_symbol = ''
 		}
 		if tok == .lcbr && brace_depth == 0 {
 			skipped, next_skip := fastc_skip_recorded_body(mut scan, skips, skip_index)
@@ -549,7 +623,7 @@ fn collect_function_signatures_at(source string, source_offset int, path string,
 	}
 }
 
-fn fastc_collect_global_function_signatures(mut scan scanner.Scanner, path string, header FastcSourceHeader, prefs &pref.Preferences, declared_types map[string]bool, enabled bool, is_public bool, mut functions map[string]FastcFunctionSignature) !token.Token {
+fn fastc_collect_global_function_signatures(mut scan scanner.Scanner, path string, header FastcSourceHeader, prefs &pref.Preferences, declared_types map[u32]bool, enabled bool, is_public bool, mut functions map[string]FastcFunctionSignature) !token.Token {
 	mut tok := scan.scan()
 	grouped := tok == .lpar
 	if grouped {
@@ -574,7 +648,7 @@ fn fastc_collect_global_function_signatures(mut scan scanner.Scanner, path strin
 				index_depth++
 			}
 			if type_tok == .key_fn {
-				signature := fastc_scan_function_alias_signature(mut look, path, header, prefs,
+				signature, _ := fastc_scan_function_alias_signature(mut look, path, header, prefs,
 					declared_types)!
 				functions[fastc_function_key(header.module_name, name)] = FastcFunctionSignature{
 					...signature
@@ -680,10 +754,24 @@ fn fastc_skip_global_declaration(mut scan scanner.Scanner, path string) !token.T
 		return tok
 	}
 	tok = scan.scan()
+	if tok in [.name, .lsbr, .amp, .and] {
+		mut initializer_type := scan
+		boundary := fastc_skip_global_type(mut initializer_type, tok, path) or { token.Token.unknown }
+		if boundary == .lcbr {
+			// A nested map or array type is one initializer prefix, not a
+			// sequence of same-line global declarations after each `]`.
+			scan = initializer_type
+			tok = boundary
+		}
+	}
 	mut depth := 0
 	mut expression_can_end := false
 	for tok != .eof {
 		if depth == 0 {
+			if tok == .semicolon && fastc_semicolon_continues_value(scan) {
+				tok = scan.scan()
+				continue
+			}
 			if tok in [.semicolon, .rpar] {
 				return tok
 			}
@@ -707,10 +795,10 @@ fn fastc_skip_global_declaration(mut scan scanner.Scanner, path string) !token.T
 }
 
 // fastc_scan_function_alias_signature scans the signature after `type Name = fn`
-// without consuming the main declaration scanner. Function-pointer aliases are
+// and returns the token following it. Function-pointer aliases are
 // callable locals, so their return and option payload types must survive the alias
 // cast used to initialize those locals.
-fn fastc_scan_function_alias_signature(mut scan scanner.Scanner, path string, header FastcSourceHeader, prefs &pref.Preferences, declared_types map[string]bool) !FastcFunctionSignature {
+fn fastc_scan_function_alias_signature(mut scan scanner.Scanner, path string, header FastcSourceHeader, prefs &pref.Preferences, declared_types map[u32]bool) !(FastcFunctionSignature, token.Token) {
 	mut tok := scan.scan()
 	if tok != .lpar {
 		return error('fastc parser does not support function type in ${path}')
@@ -730,21 +818,18 @@ fn fastc_scan_function_alias_signature(mut scan scanner.Scanner, path string, he
 			parameter_is_mut = true
 			tok = scan.scan()
 		}
-		if tok in [.name, .key_shared, .key_module, .key_type] {
-			mut lookahead := scan
-			next_token := lookahead.scan()
-			if next_token in [.name, .amp, .and, .mul, .question, .not, .key_fn, .lsbr] {
-				tok = scan.scan()
-			}
+		if tok in [.name, .key_shared, .key_module, .key_type] && !fastc_parameter_is_type_only(scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v) {
+			tok = scan.scan()
 		}
-		parameter_type_source_id_2_2, next_token := fastc_scan_type(mut scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v)!
+
+		parameter_type_source_id_2_2, next_token := fastc_scan_parameter_type(mut scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v)!
 		parameter_type := parameter_type_source_id_2_2
 
-		parameter_types << flat.source_type_id(if parameter_is_mut && !flat.source_type_name(parameter_type).ends_with('*') {
-			flat.source_type_name(parameter_type) + '*'
+		parameter_types << if parameter_is_mut && !flat.source_type_query(parameter_type).has(.c_pointer_suffix) {
+			flat.source_type_composition_two(.concat, parameter_type, flat.source_type_id('*'))
 		} else {
-			flat.source_type_name(parameter_type)
-		})
+			parameter_type
+		}
 		parameter_mutability << parameter_is_mut
 		tok = fastc_scan_skip_semicolons(mut scan, next_token)
 	}
@@ -790,21 +875,33 @@ fn fastc_scan_function_alias_signature(mut scan scanner.Scanner, path string, he
 		is_public:            true
 		module_name:          header.module_name
 		path:                 path
-	}
+	}, tok
 }
 
-// fastc_bind_legacy_native_aliases connects explicit C bindings to uniquely
-// marked V functions named with the regular C backend's module basename.
+// fastc_bind_legacy_native_aliases retains V functions named by explicit C bindings.
+// Marked native hooks also accept the regular C backend's module basename.
 fn fastc_bind_legacy_native_aliases(mut functions map[string]FastcFunctionSignature) {
+	fastc_bind_native_aliases(true, mut functions)
+}
+
+fn fastc_bind_native_aliases(require_markused bool, mut functions map[string]FastcFunctionSignature) {
 	mut candidates := map[string]string{}
 	mut ambiguous := map[string]bool{}
 	for key, signature in functions {
 		name := key.all_after_last('.')
-		if key.starts_with('C.') || !signature.is_markused || signature.is_disabled
+		if key.starts_with('C.') || signature.is_disabled || (require_markused && !signature.is_markused)
 			|| signature.is_global || key != fastc_function_key(signature.module_name, name) {
 			continue
 		}
-		c_name := '${signature.module_name.all_after_last('.')}__${name}'
+		qualified := fastc_signature_c_name(key, signature)
+		legacy := '${signature.module_name.all_after_last('.')}__${name}'
+		c_name := if 'C.${qualified}' in functions {
+			qualified
+		} else if signature.is_markused || 'C.${legacy}' in functions {
+			legacy
+		} else {
+			qualified
+		}
 		if c_name in candidates {
 			ambiguous[c_name] = true
 		} else {
@@ -954,6 +1051,10 @@ fn fastc_collect_referenced_function_names(sources []FastcSourceFile, prefs &pre
 	for name in top_level_references.keys() {
 		used[name] = true
 	}
+	if fastc_program_uses_gc(prefs) {
+		// The startup sequence calls it (see fastc_gc_startup_initializer).
+		used['gc_runtime_init'] = true
+	}
 	// Native callers enter exported V functions without a V call site. Their
 	// transitive callees must participate in the same reachability traversal.
 	for key, signature in functions {
@@ -1027,7 +1128,7 @@ fn fastc_collect_type_default_references(mut scan scanner.Scanner, first token.T
 	return tok
 }
 
-fn collect_interface_method_signatures(source string, path string, header FastcSourceHeader, prefs &pref.Preferences, skips []int, declared_types map[string]bool, mut functions map[string]FastcFunctionSignature, mut interface_methods map[string]bool, mut interface_fields map[string]FastcInterfaceField, mut interface_field_paths map[string]string, mut embed_embedders []u32, mut embed_embeddeds []u32) ! {
+fn collect_interface_method_signatures(source string, path string, header FastcSourceHeader, prefs &pref.Preferences, skips []int, declared_types map[u32]bool, mut functions map[string]FastcFunctionSignature, mut interface_methods map[string]bool, mut interface_fields map[string]FastcInterfaceField, mut interface_field_paths map[string]string, mut embed_embedders []u32, mut embed_embeddeds []u32) ! {
 	file := token.File.unindexed(path, source.len)
 	mut scan := scanner.new_scanner(prefs, .normal)
 	scan.init(file, source)
@@ -1151,7 +1252,7 @@ fn collect_interface_method_signatures(source string, path string, header FastcS
 					if member_names.len == 1 {
 						if embedded_key := fastc_resolve_declared_type_key(header.module_name, member_names[0], header.imports, declared_types) {
 							embed_embedders << flat.source_type_id(interface_key)
-							embed_embeddeds << flat.source_type_id(embedded_key)
+							embed_embeddeds << embedded_key
 						}
 					}
 					if tok == .semicolon {
@@ -1209,11 +1310,11 @@ fn collect_interface_method_signatures(source string, path string, header FastcS
 				parameter_type_source_id_2_2_2, next_token := fastc_scan_type(mut scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v)!
 				parameter_type := parameter_type_source_id_2_2_2
 
-				parameter_types << flat.source_type_id(if parameter_is_mut && !flat.source_type_name(parameter_type).ends_with('*') {
-					flat.source_type_name(parameter_type) + '*'
+				parameter_types << if parameter_is_mut && !flat.source_type_query(parameter_type).has(.c_pointer_suffix) {
+					flat.source_type_composition_two(.concat, parameter_type, flat.source_type_id('*'))
 				} else {
-					flat.source_type_name(parameter_type)
-				})
+					parameter_type
+				}
 				parameter_mutability << parameter_is_mut
 				tok = fastc_scan_skip_semicolons(mut scan, next_token)
 				if tok == .comma {
@@ -1234,6 +1335,11 @@ fn collect_interface_method_signatures(source string, path string, header FastcS
 					tok = scan.scan()
 					if tok in [.semicolon, .rcbr] {
 						option_type = flat.source_type_void
+					} else if tok == .lpar {
+						components, next := fastc_scan_multi_return_types(mut scan, path, header.module_name, header.imports, declared_types, prefs.building_v)!
+						return_types = components.clone()
+						option_type = fastc_type_multi_return
+						tok = next
 					} else {
 						option_type_source_id_2_2, tok_scan_token_2_2_2_2_2 := fastc_scan_type(mut scan, tok, path, header.module_name, header.imports, declared_types, prefs.building_v)!
 						option_type = option_type_source_id_2_2
@@ -1283,7 +1389,7 @@ mut:
 	error_message         string
 }
 
-fn fastc_collect_signature_chunk(sources []FastcSourceFile, prefs &pref.Preferences, declared_types map[string]bool, declared_type_c_names flat.TypeTextBindings, params_structs map[string]bool, start int, end int) FastcSignaturePartial {
+fn fastc_collect_signature_chunk(sources []FastcSourceFile, prefs &pref.Preferences, declared_types map[u32]bool, declared_type_c_names flat.TypeTextBindings, params_structs map[string]bool, start int, end int) FastcSignaturePartial {
 	mut partial := FastcSignaturePartial{
 		functions:             map[string]FastcFunctionSignature{}
 		interface_methods:     map[string]bool{}
@@ -1331,7 +1437,7 @@ fn fastc_merge_signature_partial(partial FastcSignaturePartial, mut functions ma
 			previous := functions[key]
 			if !key.starts_with('C.') {
 				is_c_override := previous.path.ends_with('.c.v') || signature.path.ends_with('.c.v')
-				if previous.path == signature.path || !is_c_override || !fastc_type_ids_equal(previous.parameter_types.ids.clone(), signature.parameter_types.ids.clone()) || !fastc_bool_types_equal(previous.parameter_mutability, signature.parameter_mutability) || previous.last_parameter_is_params != signature.last_parameter_is_params || previous.return_type_text() != signature.return_type_text() {
+				if previous.path == signature.path || !is_c_override || !fastc_type_ids_equal(previous.parameter_types.ids.clone(), signature.parameter_types.ids.clone()) || !fastc_bool_types_equal(previous.parameter_mutability, signature.parameter_mutability) || previous.last_parameter_is_params != signature.last_parameter_is_params || previous.return_type != signature.return_type {
 					return error('fastc parser does not support duplicate function `${key.all_after_last('.')}` in ${signature.path}')
 				}
 				if previous.path.ends_with('.c.v') {
@@ -1358,7 +1464,7 @@ fn fastc_merge_signature_partial(partial FastcSignaturePartial, mut functions ma
 	}
 }
 
-fn fastc_scan_multi_return_types(mut scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) !([]u32, token.Token) {
+fn fastc_scan_multi_return_types(mut scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) !([]u32, token.Token) {
 	mut types := []u32{}
 	mut tok := scan.scan()
 	for tok != .rpar {
@@ -1366,8 +1472,17 @@ fn fastc_scan_multi_return_types(mut scan scanner.Scanner, path string, module_n
 			tok = scan.scan()
 			continue
 		}
+		payload := if tok == .question {
+			fastc_peek_option_element(scan, path, module_name, imports, declared_types, allow_short_placeholders)
+		} else {
+			u32(0)
+		}
 		component_type_source_id, next_token := fastc_scan_type(mut scan, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
-		component_type := component_type_source_id
+		component_type := if payload != 0 && component_type_source_id == fastc_type_option {
+			flat.source_type_id(fastc_typed_option_type(payload))
+		} else {
+			component_type_source_id
+		}
 
 		types << component_type
 		tok = next_token
@@ -1384,7 +1499,7 @@ fn fastc_scan_multi_return_types(mut scan scanner.Scanner, path string, module_n
 // fastc_peek_chan_element scans the element type of a `chan Elem` type from a scanner
 // positioned just after the `chan` keyword, returning its C type ('' if erased/none).
 // Works on a copy, so the real scanner is not advanced.
-fn fastc_peek_chan_element(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) u32 {
+fn fastc_peek_chan_element(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) u32 {
 	mut probe := scan
 	elem_tok := probe.scan()
 	if elem_tok in [token.Token.comma, .rpar, .lcbr, .semicolon, .assign, .rcbr, .attribute, .eof] {
@@ -1399,7 +1514,7 @@ fn fastc_peek_chan_element(scan scanner.Scanner, path string, module_name string
 // fastc_peek_option_element recovers the wrapped C value type of an option field (`f ?T`),
 // scanning a copy positioned just after the leading `?`. Returns '' for a bare `?` (no
 // following type) or an unresolvable type.
-fn fastc_peek_option_element(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) u32 {
+fn fastc_peek_option_element(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) u32 {
 	mut probe := scan
 	elem_tok := probe.scan()
 	if elem_tok in [token.Token.comma, .rpar, .lcbr, .semicolon, .assign, .rcbr, .attribute, .eof] {
@@ -1414,7 +1529,7 @@ fn fastc_peek_option_element(scan scanner.Scanner, path string, module_name stri
 // fastc_peek_generic_type_argument recovers the first concrete argument from a
 // generic field type such as `Stack[Item]`. The scanner copy starts immediately
 // after `first`, so this does not advance declaration scanning.
-fn fastc_peek_generic_type_argument(first token.Token, scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) u32 {
+fn fastc_peek_generic_type_argument(first token.Token, scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) u32 {
 	if first != .name {
 		return u32(0)
 	}
@@ -1454,7 +1569,7 @@ fn fastc_is_void_return_boundary(tok token.Token) bool {
 
 // fastc_peek_function_type preserves the signature that fastc_scan_type erases to
 // `voidptr`. The scanner copy is positioned immediately after the leading `fn`.
-fn fastc_peek_function_type(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) !FastcFunctionTypeInfo {
+fn fastc_peek_function_type(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) !FastcFunctionTypeInfo {
 	mut look := scan
 	mut tok := look.scan()
 	if tok != .lpar {
@@ -1472,18 +1587,17 @@ fn fastc_peek_function_type(scan scanner.Scanner, path string, module_name strin
 			parameter_is_mut = true
 			tok = look.scan()
 		}
-		if !fastc_parameter_is_type_only(look, tok, path, module_name, imports, declared_types,
-			allow_short_placeholders) {
+		if !fastc_parameter_is_type_only(look, tok, path, module_name, imports, declared_types, allow_short_placeholders) {
 			tok = look.scan()
 		}
 		parameter_type_source_id_2_2_2_2, next_token := fastc_scan_type(mut look, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
 		parameter_type := parameter_type_source_id_2_2_2_2
 
-		parameter_types << flat.source_type_id(if parameter_is_mut && !flat.source_type_name(parameter_type).ends_with('*') {
-			flat.source_type_name(parameter_type) + '*'
+		parameter_types << if parameter_is_mut && !flat.source_type_query(parameter_type).has(.c_pointer_suffix) {
+			flat.source_type_composition_two(.concat, parameter_type, flat.source_type_id('*'))
 		} else {
-			flat.source_type_name(parameter_type)
-		})
+			parameter_type
+		}
 		tok = fastc_scan_skip_semicolons(mut look, next_token)
 	}
 	tok = look.scan()
@@ -1510,19 +1624,38 @@ fn fastc_peek_function_type(scan scanner.Scanner, path string, module_name strin
 
 // fastc_parameter_is_type_only recognizes one whole unnamed parameter type ending at a
 // separator. Parameters are classified separately because function types can mix names and types.
-fn fastc_parameter_is_type_only(scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) bool {
+fn fastc_parameter_is_type_only(scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) bool {
 	mut look := scan
 	_, next_token := fastc_scan_type(mut look, first, path, module_name, imports, declared_types,
-		allow_short_placeholders) or { return false }
+		allow_short_placeholders) or {
+		if !err.msg().contains(fastc_removed_integer_type('isize'))
+			&& !err.msg().contains(fastc_removed_integer_type('usize')) {
+			return false
+		}
+		// A removed spelling can still be a parameter name or an array dimension
+		// in a named parameter, as in `usize []int` or `map [usize]int`.
+		if first in [.name, .key_shared, .key_module, .key_type] {
+			mut named := scan
+			type_token := named.scan()
+			if _, after_type := fastc_scan_type(mut named, type_token, path, module_name,
+				imports, declared_types, allow_short_placeholders) {
+				if after_type in [.comma, .semicolon, .rpar] {
+					return false
+				}
+			}
+		}
+		// Preserve the removed-type diagnostic when there is no valid named form.
+		return true
+	}
 	return next_token in [.comma, .semicolon, .rpar]
 }
 
-fn fastc_scan_type(mut scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) !(u32, token.Token) {
+fn fastc_scan_type(mut scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) !(u32, token.Token) {
 	typ, next_token := fastc_scan_type_bytes(mut scan, first, path, module_name, imports, declared_types, allow_short_placeholders)!
 	return flat.source_type_id(typ), next_token
 }
 
-fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[string]bool, allow_short_placeholders bool) !(string, token.Token) {
+fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) !(string, token.Token) {
 	mut tok := first
 	mut optional := false
 	wrapper := if first == .not { '__v_result' } else { 'Option' }
@@ -1639,7 +1772,14 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 		if !is_dynamic && fixed_length == '' {
 			return error('fastc parser does not support fixed array dimension in ${path}')
 		}
-		element_type, next_token := fastc_scan_type_bytes(mut scan, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
+		optional_element := tok == .question
+		if optional_element { tok = scan.scan() }
+		payload, next_token := fastc_scan_type_bytes(mut scan, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
+		element_type := if optional_element {
+			fastc_typed_option_type(flat.source_type_id(payload))
+		} else {
+			payload
+		}
 		tok = next_token
 		array_type := if optional {
 			wrapper
@@ -1653,6 +1793,7 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 		return array_type + '*'.repeat(pointers), tok
 	}
 	if tok == .key_fn {
+		info := fastc_peek_function_type(scan, path, module_name, imports, declared_types, allow_short_placeholders)!
 		mut paren_depth := 0
 		for {
 			tok = scan.scan()
@@ -1671,7 +1812,7 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 		if tok == .name || tok == .amp || tok == .and || tok == .mul || tok == .question || tok == .not || tok == .lsbr || tok == .lpar || tok == .key_fn {
 			_, tok = fastc_scan_type_bytes(mut scan, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
 		}
-		return 'voidptr' + '*'.repeat(pointers), tok
+		return if optional { wrapper } else { fastc_callable_type_name(info) } + '*'.repeat(pointers), tok
 	}
 	if tok == .key_none {
 		tok = scan.scan()
@@ -1713,7 +1854,14 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 			return error('fastc parser does not support unfinished map key type in ${path}')
 		}
 		tok = scan.scan()
-		value_type, next_value_token := fastc_scan_type_bytes(mut scan, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
+		optional_value := tok == .question
+		if optional_value { tok = scan.scan() }
+		payload, next_value_token := fastc_scan_type_bytes(mut scan, tok, path, module_name, imports, declared_types, allow_short_placeholders)!
+		value_type := if optional_value {
+			fastc_typed_option_type(flat.source_type_id(payload))
+		} else {
+			payload
+		}
 		tok = next_value_token
 		base := if optional { wrapper } else { fastc_map_c_type(key_type, value_type) }
 		return base + '*'.repeat(pointers), tok
@@ -1741,27 +1889,54 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 		type_module = imported_module
 		is_imported_type = type_module != module_name
 	}
+	if type_module != 'C' && (raw_type == 'isize' || raw_type == 'usize') {
+		return error('fastc parser does not support ${fastc_removed_integer_type(raw_type)} in ${path}')
+	}
+	if tok == .lsbr {
+		argument_start := scan
+		mut depth := 1
+		mut has_legacy_name := false
+		for depth > 0 {
+			tok = scan.scan()
+			if tok == .eof {
+				return error('fastc parser does not support unfinished generic type in ${path}')
+			}
+			if tok == .name && fastc_is_removed_integer_name(scan.lit) {
+				has_legacy_name = true
+			}
+			if tok == .lsbr {
+				depth++
+			} else if tok == .rsbr {
+				depth--
+			}
+		}
+		if has_legacy_name {
+			fastc_validate_removed_generic_argument_types(argument_start, path, module_name,
+				imports, declared_types, allow_short_placeholders)!
+		}
+		tok = scan.scan()
+	}
 	type_key := fastc_type_key(type_module, raw_type)
-	if is_imported_type && type_module != 'builtin' && type_key in declared_types && !declared_types[type_key] {
+	if is_imported_type && type_module != 'builtin' && fastc_source_type_key_exists(declared_types, type_key) && !fastc_source_type_key_value(declared_types, type_key) {
 		return error('fastc parser does not support private type `${raw_type}` from imported module `${type_module}` in ${path}')
 	}
 	mut base := ''
 	if type_module == 'C' {
-		base = if '#Cstruct#${raw_type}' in declared_types {
+		base = if fastc_source_type_key_exists(declared_types, '#Cstruct#${raw_type}') {
 			'struct ${raw_type}'
 		} else {
 			raw_type
 		}
-	} else if type_key in declared_types {
+	} else if fastc_source_type_key_exists(declared_types, type_key) {
 		base = fastc_c_declared_type_name(type_key)
-	} else if raw_type in declared_types {
+	} else if fastc_source_type_key_exists(declared_types, raw_type) {
 		// Builtin declarations use their unqualified spelling as the canonical key.
 		base = fastc_c_declared_type_name(raw_type)
-	} else if raw_type.contains('__') && raw_type.replace('__', '.') in declared_types {
+	} else if raw_type.contains('__') && fastc_source_type_key_exists(declared_types, raw_type.replace('__', '.')) {
 		// Cross-module monomorphization substitutes an already-resolved C spelling
 		// (`config__Config`) into the defining module's generic source.
 		base = raw_type
-	} else if raw_type.starts_with('Array_') || raw_type.starts_with('Map_') || raw_type.starts_with('FixedArray_') {
+	} else if raw_type.starts_with('Array_') || raw_type.starts_with('Map_') || raw_type.starts_with('FixedArray_') || fastc_callable_signature(flat.source_type_id(raw_type)) != none || fastc_typed_option_payload(flat.source_type_id(raw_type)) != none {
 		// On-demand monomorphization likewise substitutes FastC's already-resolved
 		// composite spelling (`Array_string`, `Map_string_int`, ...). Keep it as the
 		// concrete C type when the generated instance is scanned again.
@@ -1770,7 +1945,7 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 		base = fastc_primitive_c_type(raw_type) or { '' }
 	}
 	if base == '' {
-		if type_key !in declared_types {
+		if !fastc_source_type_key_exists(declared_types, type_key) {
 			if allow_short_placeholders && raw_type.len <= 3 && raw_type[0].is_capital() {
 				base = 'voidptr'
 			}
@@ -1781,33 +1956,56 @@ fn fastc_scan_type_bytes(mut scan scanner.Scanner, first token.Token, path strin
 			base = fastc_c_declared_type_name(type_key)
 		}
 	}
-	if tok == .lsbr {
-		mut depth := 1
-		for depth > 0 {
-			tok = scan.scan()
-			if tok == .eof {
-				return error('fastc parser does not support unfinished generic type in ${path}')
-			}
-			if tok == .lsbr {
-				depth++
-			} else if tok == .rsbr {
-				depth--
-			}
-		}
-		tok = scan.scan()
-	}
+
 	if optional {
 		return wrapper, tok
 	}
 	return base + '*'.repeat(pointers), tok
 }
 
+// fastc_validate_removed_generic_argument_types distinguishes types from module
+// qualifiers, array dimensions, and named callback parameters in erased arguments.
+fn fastc_validate_removed_generic_argument_types(scan scanner.Scanner, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) ! {
+	mut look := scan
+	mut tok := fastc_scan_skip_semicolons(mut look, look.scan())
+	for tok !in [.rsbr, .eof] {
+		start := look
+		tok = fastc_scan_generic_argument_type(mut look, tok, path, module_name, imports,
+			declared_types, allow_short_placeholders) or {
+			if err.msg().contains(fastc_removed_integer_type('isize'))
+				|| err.msg().contains(fastc_removed_integer_type('usize')) {
+				return err
+			}
+			// Other unresolved arguments retain the existing generic erasure behavior.
+			look = start
+			fastc_skip_global_type(mut look, tok, path) or { return }
+		}
+		tok = fastc_scan_skip_semicolons(mut look, tok)
+		if tok != .comma {
+			return
+		}
+		tok = fastc_scan_skip_semicolons(mut look, look.scan())
+	}
+}
+
+fn fastc_scan_generic_argument_type(mut scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) !token.Token {
+	_, next := fastc_scan_type_bytes(mut scan, first, path, module_name, imports, declared_types,
+		allow_short_placeholders)!
+	return next
+}
+
 fn fastc_composite_type_part(typ string) string {
-	return typ.replace(' ', '_').replace('*', '_ptr').replace('.', '__')
+	return flat.source_type_name(flat.source_type_composition_one(.fastc_composite_part, flat.source_type_id(typ)))
 }
 
 fn fastc_fixed_array_type(length string, element_type string) string {
-	return 'FixedArray_${fastc_fixed_array_length_part(length)}_FASTC_ARRAY_OF_${fastc_composite_type_part(element_type)}'
+	return flat.source_type_name(fastc_fixed_array_type_id(length, flat.source_type_id(element_type)))
+}
+
+fn fastc_fixed_array_type_id(length string, element_type u32) u32 {
+	return flat.source_type_composition(.concat, [flat.source_type_id('FixedArray_'),
+		flat.source_type_id(fastc_fixed_array_length_part(length)),
+		flat.source_type_id('_FASTC_ARRAY_OF_'), fastc_composite_part_id(element_type)])
 }
 
 fn fastc_fixed_array_length_part(length string) string {
@@ -1819,19 +2017,18 @@ fn fastc_fixed_array_length_part(length string) string {
 }
 
 fn fastc_fixed_array_length(typ string) ?string {
-	if !typ.starts_with('FixedArray_') || !typ.contains('_FASTC_ARRAY_OF_') {
-		return none
-	}
-	details := typ['FixedArray_'.len..]
-	part := details.all_before('_FASTC_ARRAY_OF_')
-	if part.starts_with('EXPRHEX') {
-		decoded := hex.decode(part['EXPRHEX'.len..]) or { return none }
-		return decoded.bytestr()
-	}
-	return part
+	return fastc_fixed_array_length_id(flat.source_type_id(typ))
 }
 
-fn fastc_fixed_length_expression(tokens []FastcExpressionToken, start int, minimum_precedence int, module_name string, imports map[string]string, declared_types map[string]bool) !(string, int) {
+fn fastc_fixed_array_length_id(typ_id u32) ?string {
+	syntax := flat.source_type_syntax(typ_id)
+	if !syntax.fastc_fixed_array_length_valid() {
+		return none
+	}
+	return flat.source_type_name(syntax.fastc_fixed_array_length())
+}
+
+fn fastc_fixed_length_expression(tokens []FastcExpressionToken, start int, minimum_precedence int, module_name string, imports map[string]string, declared_types map[u32]bool) !(string, int) {
 	mut left, mut index := fastc_fixed_length_atom(tokens, start, module_name, imports, declared_types)!
 	for index < tokens.len {
 		op := tokens[index].tok
@@ -1847,7 +2044,7 @@ fn fastc_fixed_length_expression(tokens []FastcExpressionToken, start int, minim
 	return left, index
 }
 
-fn fastc_fixed_length_atom(tokens []FastcExpressionToken, start int, module_name string, imports map[string]string, declared_types map[string]bool) !(string, int) {
+fn fastc_fixed_length_atom(tokens []FastcExpressionToken, start int, module_name string, imports map[string]string, declared_types map[u32]bool) !(string, int) {
 	if start >= tokens.len {
 		return error('fastc parser does not support empty fixed array dimension')
 	}
@@ -1870,8 +2067,10 @@ fn fastc_fixed_length_atom(tokens []FastcExpressionToken, start int, module_name
 		return error('fastc parser does not support fixed array dimension token `${item.tok.str()}`')
 	}
 	if start + 1 < tokens.len && tokens[start + 1].tok == .lpar {
-		if item.lit !in ['int', 'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'usize',
-			'isize'] {
+		if item.lit == 'isize' || item.lit == 'usize' {
+			return error('fastc parser does not support ${fastc_removed_integer_type(item.lit)}')
+		}
+		if item.lit !in ['int', 'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'uint'] {
 			return error('fastc parser does not support function call in fixed array dimension')
 		}
 		value, end := fastc_fixed_length_expression(tokens, start + 2, 1, module_name, imports, declared_types)!
@@ -1888,7 +2087,7 @@ fn fastc_fixed_length_atom(tokens []FastcExpressionToken, start int, module_name
 		if owner := imports[item.lit] {
 			if start + 4 < tokens.len && tokens[start + 3].tok == .dot && tokens[start + 4].tok == .name {
 				key := fastc_type_key(owner, member)
-				if key in declared_types {
+				if fastc_source_type_key_exists(declared_types, key) {
 					return '${fastc_c_declared_type_name(key)}__${tokens[start + 4].lit}', start + 5
 				}
 				return error('fastc parser does not support qualified fixed array dimension')
@@ -1896,7 +2095,7 @@ fn fastc_fixed_length_atom(tokens []FastcExpressionToken, start int, module_name
 			return fastc_c_constant_name(owner, member), start + 3
 		}
 		key := fastc_type_key(module_name, item.lit)
-		if key in declared_types {
+		if fastc_source_type_key_exists(declared_types, key) {
 			return '${fastc_c_declared_type_name(key)}__${member}', start + 3
 		}
 		return error('fastc parser does not support qualified fixed array dimension')
@@ -1905,11 +2104,12 @@ fn fastc_fixed_length_atom(tokens []FastcExpressionToken, start int, module_name
 }
 
 fn fastc_fixed_array_element_type(typ_id u32) ?u32 {
-	typ := flat.source_type_name(typ_id)
-	if !typ.starts_with('FixedArray_') || !typ.contains('_FASTC_ARRAY_OF_') {
+	base := fastc_trim_pointer_type(typ_id)
+	syntax := flat.source_type_syntax(base)
+	if !flat.source_type_query(base).has(.c_fixed_array_prefix) || !syntax.fastc_array_marker() {
 		return none
 	}
-	return flat.source_type_id(fastc_decode_ptr_element_type(typ.trim_right('*').all_after('_FASTC_ARRAY_OF_')))
+	return fastc_decode_ptr_element_type_id(syntax.fastc_array_marker_payload())
 }
 
 fn fastc_decimal_integer_value(source string) ?int {
@@ -2034,68 +2234,96 @@ fn (g &Parser) c_integer_term_value(term string, depth int) ?int {
 	return product
 }
 
+// fastc_composite_part_id separates a container's own name from an encoded pointer suffix.
+fn fastc_composite_part_id(typ u32) u32 {
+	query := flat.source_type_query(typ)
+	if !query.has(.c_pointer_suffix) && (query.has(.c_array_prefix) || query.has(.c_map_prefix))
+		&& flat.source_type_syntax(typ).c_ptr_name_suffix() {
+		return flat.source_type_id('__vf_collection_' + flat.source_type_name(typ) + '_end')
+	}
+	return flat.source_type_composition_one(.fastc_composite_part, typ)
+}
+
 fn fastc_array_c_type(element_type string) string {
-	return 'Array_${fastc_composite_type_part(element_type)}'
+	return flat.source_type_name(fastc_array_c_type_id(flat.source_type_id(element_type)))
+}
+
+fn fastc_array_c_type_id(element_type u32) u32 {
+	return flat.source_type_composition_two(.concat, flat.source_type_id('Array_'), fastc_composite_part_id(element_type))
 }
 
 fn fastc_map_c_type(key_type string, value_type string) string {
-	return 'Map_${fastc_composite_type_part(key_type)}_${fastc_composite_type_part(value_type)}'
+	return flat.source_type_name(fastc_map_c_type_id(flat.source_type_id(key_type), flat.source_type_id(value_type)))
+}
+
+fn fastc_map_c_type_id(key_type u32, value_type u32) u32 {
+	return flat.source_type_composition(.concat, [flat.source_type_id('Map_'),
+		fastc_composite_part_id(key_type), flat.source_type_id('_'),
+		fastc_composite_part_id(value_type)])
 }
 
 fn fastc_map_key_value_types(typ_id u32) ?(u32, u32) {
-	typ := flat.source_type_name(typ_id)
-	base := typ.trim_right('*')
-	if !base.starts_with('Map_') {
-		return none
-	}
-	payload := base['Map_'.len..]
-	// Composite C type names can contain underscores, so splitting every
-	// underscore loses the value type. Map keys are restricted to scalar V
-	// types; use that boundary and retain the complete encoded value type.
-	for key_type in ['string', 'rune', 'int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
+	base := fastc_trim_pointer_type(typ_id)
+	if !flat.source_type_query(base).has(.c_map_prefix) { return none }
+	syntax := flat.source_type_syntax(flat.source_type_syntax(base).c_map_payload())
+	// Retain the scalar-key priority and complete encoded composite value.
+	for key in ['string', 'rune', 'int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
 		'f32', 'f64', 'char', 'uint', 'isize', 'usize', 'voidptr', 'byteptr', 'charptr', 'bool'] {
-		prefix := '${fastc_composite_type_part(key_type)}_'
-		if payload.starts_with(prefix) {
-			return flat.source_type_id(key_type), flat.source_type_id(fastc_decode_map_value_type(payload[prefix.len..]))
+		key_id := flat.source_type_id(key)
+		for index, prefix in syntax.underscore_prefixes() {
+			if prefix == key_id {
+				return key_id, fastc_decode_map_value_type_id(syntax.underscore_suffixes()[index])
+			}
 		}
 	}
 	return none
 }
 
-fn fastc_declared_map_key_value_types(typ_id u32, declared_kinds map[string]FastcDeclaredTypeKind) ?(u32, u32) {
-	typ := flat.source_type_name(typ_id)
-	base := typ.trim_right('*')
-	if !base.starts_with('Map_') {
-		return none
+fn fastc_declared_map_key_value_types(typ_id u32, declared_kinds map[u32]FastcDeclaredTypeKind, declared_type_c_names flat.TypeTextBindings) ?(u32, u32) {
+	base := fastc_trim_pointer_type(typ_id)
+	if !flat.source_type_query(base).has(.c_map_prefix) { return none }
+	syntax := flat.source_type_syntax(flat.source_type_syntax(base).c_map_payload())
+	// Probe the longest encoded key first instead of spelling every declared type.
+	prefixes := syntax.underscore_prefixes()
+	for index := prefixes.len - 1; index >= 0; index-- {
+		c_type := flat.source_type_name(prefixes[index])
+		type_key := declared_type_c_names.ids[c_type] or { continue }
+		kind := declared_kinds[type_key] or { continue }
+		if kind in [.enum_, .alias_] {
+			return prefixes[index], fastc_decode_map_value_type_id(syntax.underscore_suffixes()[index])
+		}
 	}
-	payload := base['Map_'.len..]
-	mut matched_key := ''
-	mut matched_prefix := ''
+	mut matched_key := u32(0)
+	mut matched_index := -1
 	for type_key, kind in declared_kinds {
-		// Map keys may be enums or aliases of scalar key types. Choose the longest
-		// matching C spelling because qualified type names can share prefixes.
-		if kind !in [.enum_, .alias_] {
-			continue
-		}
-		c_type := fastc_c_declared_type_name(type_key)
-		prefix := '${fastc_composite_type_part(c_type)}_'
-		if payload.starts_with(prefix) && prefix.len > matched_prefix.len {
-			matched_key = c_type
-			matched_prefix = prefix
+		if kind !in [.enum_, .alias_] { continue }
+		c_type := fastc_c_declared_type_name(flat.source_type_name(type_key))
+		prefix := flat.source_type_composition_one(.fastc_composite_part, flat.source_type_id(c_type))
+		// Later underscore boundaries are longer prefixes, preserving the longest match.
+		for index, candidate in syntax.underscore_prefixes() {
+			if candidate == prefix && index > matched_index {
+				matched_key = flat.source_type_id(c_type)
+				matched_index = index
+			}
 		}
 	}
-	if matched_key == '' {
-		return none
-	}
-	return flat.source_type_id(matched_key), flat.source_type_id(fastc_decode_map_value_type(payload[matched_prefix.len..]))
+	if matched_key == 0 { return none }
+	return matched_key, fastc_decode_map_value_type_id(syntax.underscore_suffixes()[matched_index])
 }
 
 fn fastc_decode_map_value_type(encoded string) string {
-	// A trailing `_ptr` on a composite value can belong to its nested element
-	// type (`map[string][]&T` -> `Map_string_Array_T_ptr`), not to the map
-	// value itself. Preserve composite names so their own decoder handles it.
-	if encoded.ends_with('_ptr') && !encoded.starts_with('Array_') && !encoded.starts_with('Map_') && !encoded.starts_with('FixedArray_') {
-		return encoded[..encoded.len - '_ptr'.len] + '*'
+	return flat.source_type_name(fastc_decode_map_value_type_id(flat.source_type_id(encoded)))
+}
+
+fn fastc_decode_map_value_type_id(encoded u32) u32 {
+	if flat.source_type_name(encoded).starts_with('__vf_collection_') {
+		return fastc_decode_ptr_element_type_id(encoded)
+	}
+	syntax := flat.source_type_syntax(encoded)
+	query := flat.source_type_query(encoded)
+	// A nested composite owns the `_ptr` suffix of its encoded element.
+	if syntax.c_ptr_name_suffix() && !query.has(.c_array_prefix) && !query.has(.c_map_prefix) && !query.has(.c_fixed_array_prefix) {
+		return flat.source_type_composition_two(.concat, syntax.c_ptr_name_base(), flat.source_type_id('*'))
 	}
 	return encoded
 }
@@ -2104,7 +2332,7 @@ fn (g &Parser) map_key_value_types(typ u32) ?(u32, u32) {
 	if key_type, value_type := fastc_map_key_value_types(typ) {
 		return key_type, value_type
 	}
-	if key_type, value_type := fastc_declared_map_key_value_types(typ, g.declared_kinds) {
+	if key_type, value_type := fastc_declared_map_key_value_types(typ, g.declared_kinds, g.declared_type_c_names) {
 		return key_type, value_type
 	}
 	// An alias of a map type (`type Counts = map[string]int`) has the aliased map's key and value.
@@ -2119,7 +2347,7 @@ fn (g &Parser) map_key_value_types(typ u32) ?(u32, u32) {
 // not a map.
 fn (g &Parser) map_type_of(typ u32) ?u32 {
 	map_type := g.map_type_through_alias(typ)
-	if fastc_trim_pointer_suffix(flat.source_type_name(map_type)).starts_with('Map_') {
+	if flat.source_type_query(map_type).has(.c_map_prefix) {
 		return map_type
 	}
 	return none
@@ -2129,25 +2357,48 @@ fn (g &Parser) map_type_of(typ u32) ?u32 {
 // (`main__Counts` -> `Map_string_int`), keeping a pointer suffix. Any other type is
 // returned unchanged. The alias is a C typedef of the map, so the two are interchangeable.
 fn (g &Parser) map_type_through_alias(typ u32) u32 {
-	if typ == 0 || fastc_trim_pointer_suffix(flat.source_type_name(typ)).starts_with('Map_') {
+	if typ == 0 || flat.source_type_query(typ).has(.c_map_prefix) {
 		return typ
 	}
 	aliased := g.underlying_alias_type(typ)
-	if aliased != typ && fastc_trim_pointer_suffix(flat.source_type_name(aliased)).starts_with('Map_') {
+	if aliased != typ && flat.source_type_query(aliased).has(.c_map_prefix) {
 		return aliased
 	}
 	return typ
 }
 
 fn (g &Parser) is_map_type(typ u32) bool {
-	base := fastc_trim_pointer_suffix(flat.source_type_name(g.underlying_alias_type(fastc_normalize_inferred_type(typ))))
-	return base == 'map' || g.map_key_value_types(flat.source_type_id(base)) != none
+	base := fastc_trim_pointer_type(g.underlying_alias_type(fastc_normalize_inferred_type(typ)))
+	return base == fastc_type_map || g.map_key_value_types(base) != none
 }
 
-fn fastc_register_composite_type(typ string, mut composite_types map[string]bool) {
-	base := typ.trim_right('*')
-	if base.starts_with('Array_') || base.starts_with('Map_') {
-		composite_types[base] = true
+fn fastc_register_composite_type(typ u32, mut composite_types map[string]bool) {
+	base := fastc_trim_pointer_type(typ)
+	query := flat.source_type_query(base)
+	if query.has(.c_fixed_array_prefix) {
+		if element := fastc_array_element_type(base) {
+			fastc_register_composite_type(element, mut composite_types)
+		}
+	}
+	if query.has(.c_array_prefix) || query.has(.c_map_prefix) || fastc_typed_option_payload(base) != none || fastc_callable_signature(base) != none {
+		composite_types[flat.source_type_name(base)] = true
+		if element := fastc_array_element_type(base) {
+			fastc_register_composite_type(element, mut composite_types)
+		}
+		if key_type, value_type := fastc_map_key_value_types(base) {
+			fastc_register_composite_type(key_type, mut composite_types)
+			fastc_register_composite_type(value_type, mut composite_types)
+		}
+		if payload := fastc_typed_option_payload(base) {
+			fastc_register_composite_type(payload, mut composite_types)
+		}
+		if signature := fastc_callable_signature(base) {
+			fastc_register_composite_type(signature.return_type, mut composite_types)
+			fastc_register_composite_type(signature.option_type, mut composite_types)
+			for parameter in signature.parameter_types.ids {
+				fastc_register_composite_type(parameter, mut composite_types)
+			}
+		}
 	}
 }
 
@@ -2290,7 +2541,7 @@ fn fastc_collect_file_references(source_file FastcSourceFile, prefs &pref.Prefer
 		}
 		mut function_references := map[string]bool{}
 		if function_name in references {
-			function_references = references[function_name].clone()
+			function_references = references[function_name].move()
 		}
 		mut depth := 1
 		tok = scan.scan()
@@ -2318,7 +2569,7 @@ fn fastc_collect_file_references(source_file FastcSourceFile, prefs &pref.Prefer
 			}
 			tok = scan.scan()
 		}
-		references[function_name] = function_references.clone()
+		references[function_name] = function_references.move()
 		previous = .rcbr
 	}
 }
@@ -2338,4 +2589,12 @@ fn (value &FastcFunctionTypeInfo) option_value_type_text() string {
 // parameter_types_text resolves indexed types at a text integration boundary.
 fn (value &FastcFunctionTypeInfo) parameter_types_text() []string {
 	return value.parameter_types.names()
+}
+
+fn fastc_scan_parameter_type(mut scan scanner.Scanner, first token.Token, path string, module_name string, imports map[string]string, declared_types map[u32]bool, allow_short_placeholders bool) !(u32, token.Token) {
+	if first == .question {
+		payload, next := fastc_scan_type(mut scan, scan.scan(), path, module_name, imports, declared_types, allow_short_placeholders)!
+		return flat.source_type_id(fastc_typed_option_type(payload)), next
+	}
+	return fastc_scan_type(mut scan, first, path, module_name, imports, declared_types, allow_short_placeholders)
 }

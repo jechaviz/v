@@ -3,6 +3,14 @@ import v.cmdexec
 
 const vexe = @VEXE
 
+fn testsuite_begin() {
+	// The MSVC that a Windows job selects through VFLAGS cannot target Linux, and
+	// this file generates Linux C; let those builds use the default compiler.
+	if os.getenv('VFLAGS').contains('msvc') {
+		os.unsetenv('VFLAGS')
+	}
+}
+
 fn cross_generate(name string, source string) string {
 	return cross_generate_with('-os cross', name, source)
 }
@@ -258,19 +266,6 @@ fn test_cross_is_a_modifier_that_keeps_an_explicit_target() {
 	assert c_code.contains('_WIN32'), 'the explicit -os windows target was lost'
 }
 
-fn test_cross_windows_output_orders_windows_header_before_bcrypt() {
-	c_code := cross_generate_with('-cross -os windows -cc msvc', 'windows_bcrypt', 'module main\n\nimport crypto.rand\n\nfn main() {\n\tmut buffer := []u8{len: 1}\n\tcrypto.rand.read(mut buffer) or {}\n}\n')
-	windows_index := c_code.index('#include <windows.h>') or {
-		assert false, 'the Windows base header is missing'
-		return
-	}
-	bcrypt_index := c_code.index('#include <bcrypt.h>') or {
-		assert false, 'the BCrypt header is missing'
-		return
-	}
-	assert windows_index < bcrypt_index, c_code.all_before('typedef signed char i8;')
-}
-
 // runtime_program prints a value, not a literal, so its C has the full V runtime.
 const runtime_program = "module main\n\nfn main() {\n\tmessage := 'ok'\n\tprintln(message)\n}\n"
 
@@ -371,16 +366,11 @@ fn test_cross_output_uses_getentropy_instead_of_the_linux_syscall_where_unavaila
 	assert condition.contains('__APPLE__'), 'getentropy is guarded by `${condition}`, which does not select Apple'
 	assert condition.contains('__OpenBSD__'), 'getentropy is guarded by `${condition}`, which does not select OpenBSD'
 	assert body[getentropy_at..linux_at].contains('#else'), 'the Linux helper is not in the fallback branch: ${body}'
-	// The helper is defined for Linux alone, with the syscall that the other
-	// hosts lack.
-	helper_signature := 'static inline long v_crypto_getrandom(void* buf, size_t n) {'
-	helper_at := c_code.index(helper_signature) or {
-		assert false, 'the Linux entropy helper is missing from the snapshot'
-		return
-	}
-	guards := enclosing_guards_at(c_code, helper_at)
-	assert guards.any(it in ['#if defined(__linux__)', '#ifdef __linux__']), 'the Linux entropy helper is guarded by ${guards}, which also hold outside Linux'
-	assert function_body(c_code, helper_signature).contains('syscall(SYS_getrandom'), 'the syscall is missing from the Linux entropy helper'
+	// The Linux-only helper remains in its own header. V must preserve the
+	// include rather than opening the header to inline its implementation.
+	helper := os.join_path(@VEXEROOT, 'vlib', 'crypto', 'rand', 'internal', 'getrandom_linux.h').replace('\\', '/')
+	assert c_code.contains('#include "${helper}"'), c_code
+	assert !c_code.contains('static inline long v_crypto_getrandom(void* buf, size_t n) {')
 }
 
 fn test_cross_output_keeps_the_linux_calls_of_the_diagnostics_server_behind_linux_guards() {
@@ -425,19 +415,12 @@ fn test_cross_output_lets_the_target_libc_pick_the_poll_header() {
 	// check is folded for the generating host, so the target C preprocessor has to
 	// pick the header from the libc it actually compiles against.
 	c_code := cross_generate_with('-cross -os linux', 'cmdexec_poll', "module main\n\nimport v.cmdexec\n\nfn main() {\n\tprintln(cmdexec.run('true', []string{}).exit_code)\n}\n")
-	sys_poll_at := c_code.index('#include <sys/poll.h>') or {
-		assert false, 'the glibc poll header is missing from the snapshot'
-		return
-	}
-	before := c_code[..sys_poll_at]
-	guard_at := before.last_index('#if ') or {
-		assert false, '<sys/poll.h> is not behind any preprocessor guard'
-		return
-	}
-	condition := before[guard_at..].all_before('\n')
-	assert condition.contains('__GLIBC__'), '<sys/poll.h> is guarded by `${condition}`, which does not check for glibc'
-	fallback := c_code[sys_poll_at..].all_before('#endif')
-	assert fallback.contains('#else\n#include <poll.h>'), 'musl and the other targets lost <poll.h>: ${fallback}'
+	// @VMODROOT expands to a native root (with backslashes on Windows), while
+	// the remaining path in the V source uses forward slashes. Check that exact
+	// emitted path rather than changing how the source directive is spelled.
+	header := @VEXEROOT + '/vlib/v/cmdexec/cmdexec_poll.h'
+	assert c_code.contains('#include "${header}"'), c_code
+	assert !c_code.contains('static inline short v_cmdexec_poll_revents('), c_code
 }
 
 fn test_glibc_hello_world_declares_the_array_constructors_it_calls() {
@@ -532,6 +515,15 @@ fn test_cross_windows_output_includes_the_same_headers_for_every_c_compiler() {
 	for ccompiler in ['msvc', 'gcc', 'clang', 'tcc'] {
 		c_code := cross_generate_with('-cross -os windows -cc ${ccompiler}', 'headers_${ccompiler}',
 			'module main\n\nimport crypto.rand\n\nfn main() {\n\tmut buffer := []u8{len: 1}\n\tcrypto.rand.read(mut buffer) or {}\n}\n')
+		windows_index := c_code.index('#include <windows.h>') or {
+			assert false, '-cc ${ccompiler}: the Windows base header is missing'
+			return
+		}
+		bcrypt_index := c_code.index('#include <bcrypt.h>') or {
+			assert false, '-cc ${ccompiler}: the BCrypt header is missing'
+			return
+		}
+		assert windows_index < bcrypt_index, '-cc ${ccompiler}: ${c_code.all_before('typedef signed char i8;')}'
 		guard_error := msvc_only_header_guard_error(c_code)
 		assert guard_error == '', '-cc ${ccompiler}: ${guard_error}'
 		includes := c_code.split_into_lines().filter(it.trim_space().starts_with('#include'))
@@ -553,7 +545,7 @@ fn test_cross_windows_literal_initializers_are_c_compiler_independent() {
 fn message() string { return "snapshot literal" }
 fn main() { println(message()) }
 ')
-		assert code.contains('#define _SL(id, s, n) static const string id = {s, n, 1}')
+		assert code.contains('#define _SL(id, s, n) static const string id = {(u8*)s, n, 1}')
 		definitions := code.split_into_lines().filter(it.starts_with('_SL(_str_'))
 		assert definitions.len > 0, '-cc ${ccompiler}: missing literal table'
 		assert definitions.any(it.ends_with(', "snapshot literal", 16);')), '-cc ${ccompiler}: missing snapshot literal'

@@ -9,9 +9,20 @@ pub type SymbolId = u32
 @[heap]
 struct SymbolInterner {
 mut:
-	lock  &sync.Mutex = unsafe { nil }
-	names []string
-	ids   map[string]SymbolId
+	lock   &sync.Mutex = unsafe { nil }
+	names  []string
+	ids    map[string]SymbolId
+	recent [128]SymbolId
+}
+
+// symbol_recent_slot selects the recent slot of a non-empty name from its
+// bytes: the same name arrives from many allocations (call keys are spelled
+// per call), which a slot keyed by the pointer missed every time.
+@[direct_array_access; inline]
+fn symbol_recent_slot(name string) int {
+	mut h := u32(name.len) * 0x9e3779b1 ^ u32(name[0]) * 0x85ebca6b
+	h ^= u32(name[name.len - 1]) * 0xc2b2ae35 ^ u32(name[name.len / 2]) * 0x27d4eb2f
+	return int((h ^ (h >> 15)) & 127)
 }
 
 fn new_symbol_interner() &SymbolInterner {
@@ -29,14 +40,26 @@ fn (mut i SymbolInterner) intern(name string) (SymbolId, string) {
 	defer {
 		i.lock.unlock()
 	}
+	// Cache identities only: input storage can be a disposable or reused buffer.
+	// Checking the canonical bytes makes pointer reuse and hash collisions safe.
+	slot := symbol_recent_slot(name)
+	recent := i.recent[slot]
+	if recent != 0 {
+		canonical := i.names[int(recent) - 1]
+		if canonical.len == name.len && (canonical.str == name.str || canonical == name) {
+			return recent, canonical
+		}
+	}
 	if id := i.ids[name] {
+		i.recent[slot] = id
 		return id, i.names[int(id) - 1]
 	}
-	canonical := name.clone()
 	id := SymbolId(i.names.len + 1)
-	i.names << canonical
+	i.names << name.clone()
+	canonical := i.names.last()
 	i.ids[canonical] = id
-	return id, i.names.last()
+	i.recent[slot] = id
+	return id, canonical
 }
 
 fn (mut i SymbolInterner) name(id SymbolId) string {
@@ -81,9 +104,8 @@ fn (mut i SymbolInterner) promote_from(start int, scope voidptr) {
 	mut names := []string{cap: i.names.len}
 	mut ids := map[string]SymbolId{}
 	for idx, name in i.names {
-		canonical := name.clone()
-		names << canonical
-		ids[canonical] = SymbolId(idx + 1)
+		names << name.clone()
+		ids[names.last()] = SymbolId(idx + 1)
 	}
 	i.names = names
 	i.ids = ids.move()

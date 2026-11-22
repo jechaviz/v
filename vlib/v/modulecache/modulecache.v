@@ -13,7 +13,7 @@ import v.util.cache_refresh
 pub const builtin_bundle_imports = ['strconv', 'strings', 'hash', 'math.bits']
 pub const builtin_bundle_modules = ['builtin', 'strconv', 'strings', 'hash', 'bits', 'math.bits']
 
-const cache_format = 'v3-module-cache-57'
+const cache_format = 'v3-module-cache-58'
 const c_body_begin = '/* V3CACHE_BODY_BEGIN */'
 const c_body_end = '/* V3CACHE_BODY_END */'
 const c_module_prefix = '/* V3CACHE_MODULE '
@@ -28,8 +28,10 @@ const source_body_marker = '// v3cache: source bodies required'
 // `recover()`. A header has the declarations of a module and not its code, so a
 // build that reads it cannot tell otherwise that the program reaches that call.
 const recover_call_marker = '// v3cache: calls recover'
-const source_signature_cache_format = 'v3-source-signature-cache-9'
+const c_struct_source_marker = '// v3cache: c struct source '
+const source_signature_cache_format = 'v3-source-signature-cache-12'
 const program_executable_format = 'v3-program-executable-2'
+const source_type_void_pointer_head = flat.source_type_id('&void')
 
 // PkgConfigProbes remembers what `pkg-config --exists` answered in this compiler
 // process, and which recorded answers apply to it. A build validates the sources
@@ -560,50 +562,6 @@ fn source_signature_details_probed(source_files []string, build_pseudo_values st
 		hash = hash_bytes(hash, content)
 		hash = hash_bytes(hash, [u8(0xff)])
 		source := content.bytestr()
-		vml_paths, vml_lookup_paths, vml_lookup_candidates, has_unresolved_vml_path := compile_time_vml_paths(source, path)
-		if has_unresolved_vml_path {
-			cacheable = false
-		}
-		for lookup_path in vml_lookup_paths {
-			resolved := os.real_path(lookup_path)
-			metadata := file_change_signature(lookup_path)
-			if metadata.len == 0 {
-				cacheable = false
-			}
-			validation << 'vmllookup=${lookup_path}\t${resolved}\t${metadata}'
-			hash = hash_bytes(hash, [u8(0xf7)])
-			hash = hash_bytes(hash, lookup_path.bytes())
-			hash = hash_bytes(hash, [u8(0)])
-			hash = hash_bytes(hash, resolved.bytes())
-			hash = hash_bytes(hash, [u8(0xff)])
-		}
-		for candidate in vml_lookup_candidates {
-			metadata := file_change_signature(candidate)
-			if metadata.len == 0 {
-				cacheable = false
-			}
-			validation << 'vmlcandidate=${candidate}\t${metadata}'
-			hash = hash_bytes(hash, [u8(0xf6)])
-			hash = hash_bytes(hash, candidate.bytes())
-			hash = hash_bytes(hash, [u8(0)])
-			hash = hash_bytes(hash, metadata.bytes())
-			hash = hash_bytes(hash, [u8(0xff)])
-		}
-		for vml_path in vml_paths {
-			// Record the file state before reading the bytes the signature hashes, so an
-			// edit in between leaves an older record that the next validation rejects.
-			vml_signature := file_change_signature(vml_path)
-			if vml_signature.len == 0 {
-				cacheable = false
-			}
-			vml_content := os.read_bytes(vml_path) or { return SourceSignatureDetails{} }
-			validation << 'vml=${vml_path}\t${vml_signature}'
-			hash = hash_bytes(hash, [u8(0xf8)])
-			hash = hash_bytes(hash, vml_path.bytes())
-			hash = hash_bytes(hash, [u8(0)])
-			hash = hash_bytes(hash, vml_content)
-			hash = hash_bytes(hash, [u8(0xff)])
-		}
 		if source_uses_pseudo(source, [
 			'@BUILD_TIMESTAMP',
 			'@BUILD_DATE',
@@ -690,7 +648,7 @@ fn source_signature_details_probed(source_files []string, build_pseudo_values st
 	}
 	if !cacheable {
 		// Keep repeated queries consistent inside one compiler process, while
-		// ensuring another process cannot reuse an artifact whose VML input path
+		// ensuring another process cannot reuse an artifact whose compile-time input
 		// could not be extracted from source text.
 		hash = hash_bytes(hash, [u8(0xf7)])
 		hash = hash_bytes(hash, os.getpid().str().bytes())
@@ -1072,30 +1030,6 @@ fn valid_cached_source_signature(content string, metadata string, build_pseudo_v
 			}
 			continue
 		}
-		if line.starts_with('vml=') {
-			parts := line['vml='.len..].split('\t')
-			if parts.len != 2 || parts[0].len == 0
-				|| !file_change_signature_matches(parts[0], parts[1]) {
-				return none
-			}
-			continue
-		}
-		if line.starts_with('vmlcandidate=') {
-			parts := line['vmlcandidate='.len..].split('\t')
-			if parts.len != 2 || parts[0].len == 0
-				|| !file_change_signature_matches(parts[0], parts[1]) {
-				return none
-			}
-			continue
-		}
-		if line.starts_with('vmllookup=') {
-			parts := line['vmllookup='.len..].split('\t')
-			if parts.len != 3 || parts[0].len == 0 || os.real_path(parts[0]) != parts[1]
-				|| !file_change_signature_matches(parts[0], parts[2]) {
-				return none
-			}
-			continue
-		}
 		if line.starts_with('vmod=') {
 			parts := line['vmod='.len..].split('\t')
 			if parts.len != 4 || parts[0].len == 0 {
@@ -1321,87 +1255,6 @@ fn signature_string_call_arg_prefix(source string, start int) (string, int, bool
 	return '', source.len, false, false
 }
 
-fn compile_time_vml_paths(source string, source_file string) ([]string, []string, []string, bool) {
-	if !source.contains('\$vml') {
-		return []string{}, []string{}, []string{}, false
-	}
-	mut paths := map[string]bool{}
-	mut lookup_paths := map[string]bool{}
-	mut lookup_candidates := map[string]bool{}
-	mut has_unresolved_path := false
-	mut pos := 0
-	for pos < source.len {
-		if source[pos] == `/` && pos + 1 < source.len
-			&& (source[pos + 1] == `/` || source[pos + 1] == `*`) {
-			pos = skip_signature_space_and_comments(source, pos)
-			continue
-		}
-		if source[pos] in [`'`, `"`, `\``] {
-			pos = skip_signature_quoted_text(source, pos, false)
-			continue
-		}
-		if source[pos] == `r` && pos + 1 < source.len && source[pos + 1] in [`'`, `"`] {
-			pos = skip_signature_quoted_text(source, pos + 1, true)
-			continue
-		}
-		if pos + 4 > source.len || source[pos..pos + 4] != '\$vml'
-			|| (pos + 4 < source.len && signature_name_char(source[pos + 4])) {
-			pos++
-			continue
-		}
-		raw_path, next_pos, ok, is_raw := signature_string_call_arg(source, pos + 4)
-		if ok {
-			path_value := if is_raw { raw_path } else { cached_unescape_v_string(raw_path) }
-			path, candidates := resolve_signature_vml_path(path_value, source_file)
-			paths[os.real_path(path)] = true
-			lookup_paths[path] = true
-			for candidate in candidates {
-				lookup_candidates[os.real_path(candidate)] = true
-			}
-		} else {
-			has_unresolved_path = true
-		}
-		pos = if next_pos > pos { next_pos } else { pos + 4 }
-	}
-	mut result := paths.keys()
-	result.sort()
-	mut lookups := lookup_paths.keys()
-	lookups.sort()
-	mut candidates := lookup_candidates.keys()
-	candidates.sort()
-	return result, lookups, candidates, has_unresolved_path
-}
-
-fn resolve_signature_vml_path(path string, source_file string) (string, []string) {
-	if os.is_abs_path(path) {
-		return path, []string{}
-	}
-	dir := os.dir(os.real_path(source_file))
-	direct := os.join_path_single(dir, path)
-	if os.exists(direct) {
-		return direct, []string{}
-	}
-	mut candidates := [direct]
-	in_templates := os.join_path(dir, 'templates', path)
-	if os.exists(in_templates) {
-		return in_templates, candidates
-	}
-	candidates << in_templates
-	root, _ := signature_vmod_root(source_file)
-	if root != dir {
-		vmod_direct := os.join_path_single(root, path)
-		if os.exists(vmod_direct) {
-			return vmod_direct, candidates
-		}
-		candidates << vmod_direct
-		vmod_templates := os.join_path(root, 'templates', path)
-		if os.exists(vmod_templates) {
-			return vmod_templates, candidates
-		}
-	}
-	return direct, []string{}
-}
-
 // file_change_signature returns a value that changes whenever the file at `path`
 // changes, appears or disappears: its metadata when the file system reports one,
 // a digest of its contents when it does not, and `missing` when nothing exists at
@@ -1515,7 +1368,7 @@ pub fn (m &Manager) valid_entry_with_metadata_cache(module_name string, source_f
 	}
 	source_details := m.source_signature_details(source_files)
 	if !source_details.cacheable {
-		cache_trace_module_miss(module_name, 'source has an unresolved compile-time VML path')
+		cache_trace_module_miss(module_name, 'source has an unresolved compile-time input')
 		return none
 	}
 	expected := entry_stamp(m.salt, source_details.signature)
@@ -1527,7 +1380,7 @@ pub fn (m &Manager) valid_entry_with_metadata_cache(module_name string, source_f
 		cache_trace_module_miss(module_name, 'object stamp is missing')
 		return none
 	}
-	if !object_stamp_valid_with_metadata_cache(object_stamp, expected, mut dependency_metadata) {
+	if !object_stamp_valid_with_metadata_cache(m.dir, object_stamp, expected, mut dependency_metadata) {
 		cache_trace_module_miss(module_name, 'object dependency changed')
 		return none
 	}
@@ -1598,6 +1451,25 @@ pub fn header_text_calls_recover(header string) bool {
 	return header.contains('\n${recover_call_marker}\n')
 }
 
+// header_c_struct_sources recovers the original V source of each C struct in a
+// compiler-generated module header. Native headers remain opaque: these records
+// come only from the V declarations serialized into the cache.
+pub fn header_c_struct_sources(header string) map[string]string {
+	mut sources := map[string]string{}
+	for line in header.split_into_lines() {
+		if !line.starts_with(c_struct_source_marker) {
+			continue
+		}
+		entry := line[c_struct_source_marker.len..]
+		name := entry.all_before(' ')
+		source := entry.all_after(' ')
+		if name.starts_with('C.') && source.len > 0 && source != entry {
+			sources[name] = cached_unescape_v_string(source)
+		}
+	}
+	return sources
+}
+
 // valid_object reports whether a cached object matches the supplied sources.
 pub fn (m &Manager) valid_object(cache_name string, source_files []string) ?Entry {
 	if !m.enabled || source_files.len == 0 {
@@ -1610,7 +1482,7 @@ pub fn (m &Manager) valid_object(cache_name string, source_files []string) ?Entr
 	}
 	stamp := os.read_file(entry.object_stamp) or { return none }
 	source_hash := m.cacheable_source_signature(source_files) or { return none }
-	if !object_stamp_valid(stamp, entry_stamp(m.salt, source_hash)) {
+	if !object_stamp_valid(m.dir, stamp, entry_stamp(m.salt, source_hash)) {
 		cache_trace_module_miss(cache_name, 'object source or dependency changed')
 		return none
 	}
@@ -1664,7 +1536,7 @@ fn (m &Manager) object_for_compile_signature(cache_name string, source_files []s
 	}
 	stamp := os.read_file(entry.object_stamp) or { return none }
 	source_hash := m.cacheable_source_signature(source_files) or { return none }
-	if !object_stamp_valid(stamp, entry_stamp(m.salt, source_hash)) {
+	if !object_stamp_valid(m.dir, stamp, entry_stamp(m.salt, source_hash)) {
 		if trace {
 			cache_trace_module_miss(cache_name, 'object source or dependency changed')
 		}
@@ -1677,7 +1549,7 @@ fn (m &Manager) object_for_compile_signature(cache_name string, source_files []s
 		}
 		return none
 	}
-	if !object_stamp_dependencies_match(stamp, dependency_inputs) {
+	if !object_stamp_dependencies_match(m.dir, stamp, dependency_inputs) {
 		if trace {
 			cache_trace_module_miss(cache_name, 'object was built against other dependency interfaces')
 		}
@@ -1698,7 +1570,7 @@ pub fn (m &Manager) valid_cgen(source_files []string, generation_signature strin
 	}
 	stamp := os.read_file(entry.stamp) or { return none }
 	source_hash := m.cacheable_source_signature(source_files) or { return none }
-	expected := cgen_entry_stamp(m.salt, source_hash, dependency_inputs, generation_signature)
+	expected := cgen_entry_stamp(m.dir, m.salt, source_hash, dependency_inputs, generation_signature)
 	if stamp != expected {
 		return none
 	}
@@ -1729,7 +1601,7 @@ pub fn (m &Manager) cached_cgen_dependency_inputs(source_files []string, generat
 	stamp := os.read_file(entry.stamp) or { return none }
 	source_hash := m.cacheable_source_signature(source_files) or { return none }
 	expected_head := entry_stamp(m.salt, source_hash) + 'generation=${hash_text(generation_signature)}\n'
-	return cached_dependency_inputs_from_stamp(stamp, expected_head, fixed_dependencies, restored_prefixes)
+	return cached_dependency_inputs_from_stamp(m.dir, stamp, expected_head, fixed_dependencies, restored_prefixes)
 }
 
 // cached_incremental_dependency_inputs restores dependency records from a
@@ -1749,10 +1621,10 @@ pub fn (m &Manager) cached_incremental_dependency_inputs(source_files []string, 
 		return none
 	}
 	expected_head := entry_stamp(m.salt, declaration_signature) + 'generation=${hash_text('incremental-v5\n${generation_signature}')}\n'
-	return cached_dependency_inputs_from_stamp(stamp, expected_head, fixed_dependencies, restored_prefixes)
+	return cached_dependency_inputs_from_stamp(m.dir, stamp, expected_head, fixed_dependencies, restored_prefixes)
 }
 
-fn cached_dependency_inputs_from_stamp(stamp string, expected_head string, fixed_dependencies map[string]string, restored_prefixes []string) ?map[string]string {
+fn cached_dependency_inputs_from_stamp(dir string, stamp string, expected_head string, fixed_dependencies map[string]string, restored_prefixes []string) ?map[string]string {
 	if !stamp.starts_with(expected_head) {
 		trace_dependency_restore_miss('stamp header changed')
 		return none
@@ -1770,7 +1642,7 @@ fn cached_dependency_inputs_from_stamp(stamp string, expected_head string, fixed
 			trace_dependency_restore_miss('malformed dependency value')
 			return none
 		}
-		key := value[..tab]
+		key := stamp_dependency_path(dir, value[..tab])
 		signature := value[tab + 1..]
 		if key in restored || fixed_seen[key] {
 			trace_dependency_restore_miss('duplicate dependency ${key}')
@@ -1818,7 +1690,7 @@ pub fn (m &Manager) valid_generic_program(source_files []string, semantic_signat
 		return none
 	}
 	stamp := os.read_file(entry.stamp) or { return none }
-	expected := cgen_entry_stamp(m.salt, semantic_signature, dependency_inputs, 'generic-v6\n${generation_signature}')
+	expected := cgen_entry_stamp(m.dir, m.salt, semantic_signature, dependency_inputs, 'generic-v6\n${generation_signature}')
 	if stamp != expected {
 		return none
 	}
@@ -1837,7 +1709,7 @@ pub fn (m &Manager) write_cgen(source_files []string, generation_signature strin
 	os.rm(entry.prepared_stamp) or {}
 	write_atomic(entry.source, source)!
 	write_atomic(entry.metadata, metadata)!
-	stamp := cgen_entry_stamp(m.salt, m.source_signature(source_files), dependency_inputs, generation_signature)
+	stamp := cgen_entry_stamp(m.dir, m.salt, m.source_signature(source_files), dependency_inputs, generation_signature)
 	write_atomic(entry.stamp, stamp)!
 	return entry
 }
@@ -1857,7 +1729,7 @@ pub fn (m &Manager) write_generic_program(source_files []string, semantic_signat
 	write_atomic(entry.body, body)!
 	write_atomic(entry.literals, literals)!
 	write_atomic(entry.metadata, metadata)!
-	stamp := cgen_entry_stamp(m.salt, semantic_signature, dependency_inputs, 'generic-v6\n${generation_signature}')
+	stamp := cgen_entry_stamp(m.dir, m.salt, semantic_signature, dependency_inputs, 'generic-v6\n${generation_signature}')
 	write_atomic(entry.stamp, stamp)!
 	return entry
 }
@@ -1889,7 +1761,7 @@ pub fn (m &Manager) valid_incremental_program(source_files []string, declaration
 		trace_incremental_cache_miss('stamp cannot be read')
 		return none
 	}
-	expected := cgen_entry_stamp(m.salt, declaration_signature, dependency_inputs, 'incremental-v5\n${generation_signature}')
+	expected := cgen_entry_stamp(m.dir, m.salt, declaration_signature, dependency_inputs, 'incremental-v5\n${generation_signature}')
 	if stamp != expected {
 		if os.getenv('V3_CACHE_TRACE') != '' {
 			actual_lines := stamp.split_into_lines()
@@ -1931,7 +1803,7 @@ pub fn (m &Manager) write_incremental_program(source_files []string, declaration
 	write_atomic(entry.tcc_declarations, tcc_declarations)!
 	write_atomic(entry.objects, objects.join('\n'))!
 	write_atomic(entry.metadata, metadata)!
-	stamp := cgen_entry_stamp(m.salt, declaration_signature, dependency_inputs, 'incremental-v5\n${generation_signature}')
+	stamp := cgen_entry_stamp(m.dir, m.salt, declaration_signature, dependency_inputs, 'incremental-v5\n${generation_signature}')
 	write_atomic(entry.stamp, stamp)!
 	return entry
 }
@@ -2003,7 +1875,7 @@ fn (m &Manager) program_executable_slot(source_files []string) string {
 fn (m &Manager) program_executable_identity(source_files []string, generation_signature string, dependency_inputs map[string]string, link_signature string) ?string {
 	source_hash := m.cacheable_source_signature(source_files) or { return none }
 	return 'executable_format=${program_executable_format}\n' +
-		cgen_entry_stamp(m.salt, source_hash, dependency_inputs, generation_signature) +
+		cgen_entry_stamp(m.dir, m.salt, source_hash, dependency_inputs, generation_signature) +
 		'link=${hash_text(link_signature)}\n'
 }
 
@@ -2023,6 +1895,18 @@ pub fn (m &Manager) valid_program_executable(source_files []string, generation_s
 	identity := m.program_executable_identity(source_files, generation_signature, dependency_inputs,
 		link_signature) or { return none }
 	if !stamp.starts_with(identity) {
+		if os.getenv('V3_CACHE_TRACE') != '' {
+			actual_lines := stamp.split_into_lines()
+			expected_lines := identity.split_into_lines()
+			mut line := 0
+			for line < actual_lines.len && line < expected_lines.len
+				&& actual_lines[line] == expected_lines[line] {
+				line++
+			}
+			actual := if line < actual_lines.len { actual_lines[line] } else { '<missing>' }
+			expected := if line < expected_lines.len { expected_lines[line] } else { '<missing>' }
+			eprintln('  V3 program executable miss: stamp line ${line + 1}: cached=${actual} expected=${expected}')
+		}
 		trace_program_executable_miss('the inputs of the program changed')
 		return none
 	}
@@ -2227,7 +2111,7 @@ fn program_executable_of_stamp(stamp string, slot string) string {
 pub fn (m &Manager) write_stamp(module_name string, source_files []string, dependency_inputs map[string]string, compile_signature string) ! {
 	entry := m.entry(module_name, source_files)
 	object_entry := m.object_entry(module_name, source_files, compile_signature)
-	stamp := object_entry_stamp(m.salt, m.source_signature(source_files), dependency_inputs, compile_signature)
+	stamp := object_entry_stamp(m.dir, m.salt, m.source_signature(source_files), dependency_inputs, compile_signature)
 	write_atomic(object_entry.object_stamp, stamp)!
 	write_atomic(entry.object_stamp, stamp)!
 }
@@ -2286,36 +2170,59 @@ fn header_stamp_flags(stamp string, expected_entry string) ?HeaderStampFlags {
 	return none
 }
 
-fn object_entry_stamp(salt string, source_hash string, dependency_inputs map[string]string, compile_signature string) string {
+// cache_dir_dependency_prefix starts the name that a stamp records for a dependency inside
+// the cache directory, such as an imported module header. The rest of the name is relative
+// to the directory, so a copy of the cache at another path, or a copy restored to the same
+// path, is still valid: headers are checked by content once their metadata changes.
+const cache_dir_dependency_prefix = '@cache/'
+
+// stamp_dependency_name returns the name under which a stamp records `path`.
+fn stamp_dependency_name(dir string, path string) string {
+	if dir.len > 0 && path.len > dir.len + 1 && path.starts_with(dir)
+		&& (path[dir.len] == `/` || path[dir.len] == `\\`) {
+		return cache_dir_dependency_prefix + path[dir.len + 1..]
+	}
+	return path
+}
+
+// stamp_dependency_path returns the path of a dependency that a stamp records as `name`.
+fn stamp_dependency_path(dir string, name string) string {
+	if name.starts_with(cache_dir_dependency_prefix) {
+		return os.join_path(dir, name[cache_dir_dependency_prefix.len..])
+	}
+	return name
+}
+
+fn object_entry_stamp(dir string, salt string, source_hash string, dependency_inputs map[string]string, compile_signature string) string {
 	mut out := strings.new_builder(256 + dependency_inputs.len * 96)
 	out.write_string(entry_stamp(salt, source_hash))
 	out.writeln('compile=${hash_text(compile_signature)}')
 	mut paths := dependency_inputs.keys()
 	paths.sort()
 	for path in paths {
-		out.writeln('dependency=${path}\t${dependency_inputs[path]}\t${file_metadata_signature(path)}')
+		out.writeln('dependency=${stamp_dependency_name(dir, path)}\t${dependency_inputs[path]}\t${file_metadata_signature(path)}')
 	}
 	return out.str()
 }
 
-fn cgen_entry_stamp(salt string, source_hash string, dependency_inputs map[string]string, generation_signature string) string {
+fn cgen_entry_stamp(dir string, salt string, source_hash string, dependency_inputs map[string]string, generation_signature string) string {
 	mut out := strings.new_builder(256 + dependency_inputs.len * 96)
 	out.write_string(entry_stamp(salt, source_hash))
 	out.writeln('generation=${hash_text(generation_signature)}')
 	mut paths := dependency_inputs.keys()
 	paths.sort()
 	for path in paths {
-		out.writeln('dependency=${path}\t${dependency_inputs[path]}')
+		out.writeln('dependency=${stamp_dependency_name(dir, path)}\t${dependency_inputs[path]}')
 	}
 	return out.str()
 }
 
-fn object_stamp_valid(stamp string, expected_entry string) bool {
+fn object_stamp_valid(dir string, stamp string, expected_entry string) bool {
 	mut dependency_metadata := map[string]string{}
-	return object_stamp_valid_with_metadata_cache(stamp, expected_entry, mut dependency_metadata)
+	return object_stamp_valid_with_metadata_cache(dir, stamp, expected_entry, mut dependency_metadata)
 }
 
-fn object_stamp_valid_with_metadata_cache(stamp string, expected_entry string, mut dependency_metadata map[string]string) bool {
+fn object_stamp_valid_with_metadata_cache(dir string, stamp string, expected_entry string, mut dependency_metadata map[string]string) bool {
 	if !stamp.starts_with(expected_entry) {
 		return false
 	}
@@ -2334,7 +2241,7 @@ fn object_stamp_valid_with_metadata_cache(stamp string, expected_entry string, m
 		if !line.starts_with('dependency=') {
 			return false
 		}
-		dependency := parse_object_stamp_dependency(line) or { return false }
+		dependency := parse_object_stamp_dependency(dir, line) or { return false }
 		current_metadata := dependency_metadata[dependency.path] or {
 			metadata := file_metadata_signature(dependency.path)
 			dependency_metadata[dependency.path] = metadata
@@ -2368,7 +2275,7 @@ struct ObjectStampDependency {
 	metadata  string
 }
 
-fn parse_object_stamp_dependency(line string) ?ObjectStampDependency {
+fn parse_object_stamp_dependency(dir string, line string) ?ObjectStampDependency {
 	if !line.starts_with('dependency=') {
 		return none
 	}
@@ -2383,19 +2290,19 @@ fn parse_object_stamp_dependency(line string) ?ObjectStampDependency {
 		return none
 	}
 	return ObjectStampDependency{
-		path:      path_and_signature[..signature_tab]
+		path:      stamp_dependency_path(dir, path_and_signature[..signature_tab])
 		signature: path_and_signature[signature_tab + 1..]
 		metadata:  value[metadata_tab + 1..]
 	}
 }
 
-fn object_stamp_dependencies_match(stamp string, expected map[string]string) bool {
+fn object_stamp_dependencies_match(dir string, stamp string, expected map[string]string) bool {
 	mut actual := map[string]string{}
 	for line in stamp.split_into_lines() {
 		if !line.starts_with('dependency=') {
 			continue
 		}
-		dependency := parse_object_stamp_dependency(line) or { return false }
+		dependency := parse_object_stamp_dependency(dir, line) or { return false }
 		if dependency.path in actual {
 			return false
 		}
@@ -2419,9 +2326,17 @@ pub fn header_signature(header string) string {
 }
 
 // file_signature returns a stable content signature for a cache input file.
+@[direct_array_access]
 pub fn file_signature(path string) string {
-	content := os.read_bytes(path) or { return '' }
-	return hash_bytes(u64(1469598103934665603), content).hex()
+	// A build asks for the signatures of the same native headers once per cached
+	// object that depends on them, so this loop is on a hot path: one read, and no
+	// bounds checks in a loop that stays within `data`.
+	data := os.read_bytes(path) or { return '' }
+	mut hash := u64(1469598103934665603)
+	for i in 0 .. data.len {
+		hash = (hash ^ u64(data[i])) * u64(1099511628211)
+	}
+	return hash.hex()
 }
 
 fn sanitize_name(name string) string {
@@ -2438,13 +2353,24 @@ fn sanitize_name(name string) string {
 }
 
 fn hash_text(value string) string {
-	return hash_bytes(u64(1469598103934665603), value.bytes()).hex()
+	return hash_string(u64(1469598103934665603), value).hex()
 }
 
 fn hash_bytes(initial u64, bytes []u8) u64 {
 	mut hash := initial
 	for c in bytes {
 		hash = (hash ^ u64(c)) * u64(1099511628211)
+	}
+	return hash
+}
+
+// hash_string is hash_bytes over the bytes of `value`, without copying them. Module
+// headers are hashed for every cached object that depends on them.
+@[direct_array_access]
+fn hash_string(initial u64, value string) u64 {
+	mut hash := initial
+	for i in 0 .. value.len {
+		hash = (hash ^ u64(value[i])) * u64(1099511628211)
 	}
 	return hash
 }
@@ -2666,7 +2592,7 @@ pub fn rewrite_cached_runtime_strings(cached_source string, old_values []string,
 			continue
 		}
 		new_symbol := cached_c_string_symbol(new_value)
-		new_definition := 'static const string ${new_symbol} = {"${cached_c_escape(new_value)}", ${new_value.len}, 1};'
+		new_definition := 'static const string ${new_symbol} = {(u8*)"${cached_c_escape(new_value)}", ${new_value.len}, 1};'
 		if defined_symbols[new_symbol] {
 			target_definitions_present[new_symbol] = true
 		}
@@ -4722,6 +4648,23 @@ fn c_declaration_item(item string, has_brace bool, types_only bool, definition_p
 		return item
 	}
 	clean := trim_leading_c_comments(trimmed)
+	// Keep the ordinary declaration path immutable; GNU markers are uncommon.
+	if clean.len >= '__extension__'.len && clean[0] == `_`
+		&& clean.starts_with('__extension__')
+		&& (clean.len == '__extension__'.len
+			|| !c_generated_identifier_byte(clean['__extension__'.len])) {
+		mut rest := clean
+		for rest.starts_with('__extension__') {
+			tail := rest['__extension__'.len..]
+			if tail.len > 0 && c_generated_identifier_byte(tail[0]) {
+				break
+			}
+			rest = trim_leading_c_comments(tail.trim_space())
+		}
+		converted := c_declaration_item(rest, has_brace, types_only, definition_preserving_macros)
+		// Classification ignores the markers; unchanged declarations retain them.
+		return if converted == rest { item } else { converted }
+	}
 	if block := c_extern_c_block(item) {
 		inner_header, _, _, _, _, _ := c_declaration_header_mode(block.inner, types_only)
 		mut result := block.before
@@ -5400,7 +5343,7 @@ fn module_header_const_storage_name(module_name string, name string) string {
 	return name
 }
 
-fn module_header_const_replacements(a &flat.FlatAst, module_name string, file_ids []flat.NodeId, const_order []string) (map[int]flat.NodeId, map[int]string) {
+fn module_header_const_replacements(a &flat.FlatAst, tc &types.TypeChecker, module_name string, file_ids []flat.NodeId, const_order []string) (map[int]flat.NodeId, map[int]string) {
 	mut replacements := map[int]flat.NodeId{}
 	mut files := map[int]string{}
 	if const_order.len == 0 {
@@ -5422,14 +5365,28 @@ fn module_header_const_replacements(a &flat.FlatAst, module_name string, file_id
 					continue
 				}
 				mut rank := const_order.len + declarations.len
+				mut has_initializer := false
 				for j in 0 .. node.children_count {
 					field := a.child_node(&node, j)
+					if field.children_count == 0 {
+						continue
+					}
+					expr_id := a.child(field, 0)
+					if const_initializer_is_stored(a, expr_id, tc.resolve_type(expr_id)) {
+						continue
+					}
+					has_initializer = true
 					name := module_header_const_storage_name(module_name, field.value)
 					if field_rank := ranks[name] {
 						if field_rank < rank {
 							rank = field_rank
 						}
 					}
+				}
+				// Stored constants have no initializer in the header. Keep their
+				// declaration slots stable when cached helper bodies change the ranks.
+				if !has_initializer {
+					continue
 				}
 				files[int(id)] = file_node.value
 				declarations << ModuleHeaderConstDecl{
@@ -5555,7 +5512,7 @@ fn module_header_indexed(a &flat.FlatAst, tc &types.TypeChecker, module_name str
 				if node.kind == .c_fn_decl && node.is_mut {
 					trusted_c_fns[node.value] = true
 				}
-				if !calls_recover && node_calls_recover(a, tc, id) {
+				if !calls_recover && node_calls_recover(a, tc, id, false, false) {
 					calls_recover = true
 				}
 			}
@@ -5566,9 +5523,22 @@ fn module_header_indexed(a &flat.FlatAst, tc &types.TypeChecker, module_name str
 		out.writeln('')
 	}
 	mut seen := map[string]bool{}
-	const_replacements, const_files := module_header_const_replacements(a, module_name, file_ids, const_order)
+	mut seen_types := map[u64]bool{}
+	mut selected_imports := map[string]bool{}
+	mut mapped_declarations := []string{}
+	const_replacements, const_files := module_header_const_replacements(a, tc, module_name, file_ids, const_order)
 	for file_id in file_ids {
 		file_node := a.node(file_id)
+		cached_struct_sources := if file_node.value in a.cached_header_sources {
+			cached_header := source_cache[file_node.value] or {
+				loaded := os.read_file(file_node.value) or { '' }
+				source_cache[file_node.value] = loaded
+				loaded
+			}
+			header_c_struct_sources(cached_header)
+		} else {
+			map[string]string{}
+		}
 		for i in 0 .. file_node.children_count {
 			mut decl_ids := []flat.NodeId{}
 			append_declaration_nodes(a, a.child(file_node, i), mut decl_ids)
@@ -5579,8 +5549,15 @@ fn module_header_indexed(a &flat.FlatAst, tc &types.TypeChecker, module_name str
 				if node.kind == .module_decl {
 					continue
 				}
-				key := decl_key(a, node)
-				if key.len > 0 && seen[key] {
+				type_key := nominal_decl_key(node)
+				key := if type_key == 0 { decl_key(a, node) } else { '' }
+				if (type_key != 0 && seen_types[type_key]) || (key.len > 0 && seen[key]) {
+					continue
+				}
+				if node.kind == .import_decl {
+					seen[key] = true
+					out.writeln(header_import_text(a, node, import_paths, mut selected_imports))
+					out.writeln('')
 					continue
 				}
 				attrs := declaration_attrs[int(effective_id)] or { CachedDeclarationAttrs{} }
@@ -5596,8 +5573,14 @@ fn module_header_indexed(a &flat.FlatAst, tc &types.TypeChecker, module_name str
 						effective_attrs << source_attr
 					}
 				}
+				raw_source := if source_embedded {
+					declaration_source_with_line(a, node, source_file, mut source_cache) or {
+						CachedDeclarationSource{}
+					}
+				} else {
+					CachedDeclarationSource{}
+				}
 				mut text := if source_embedded {
-					raw_source := declaration_source_with_line(a, node, source_file, mut source_cache) or { CachedDeclarationSource{} }
 					cached_embedded_declaration_source(raw_source.text, vroot, source_file, raw_source.line)
 				} else {
 					decl_text(a, tc, module_name, node, vroot, source_file, import_paths, effective_attrs, source_is_public)
@@ -5621,14 +5604,37 @@ fn module_header_indexed(a &flat.FlatAst, tc &types.TypeChecker, module_name str
 						'@[trusted]'
 					}
 				}
+				mut prefix_lines := 0
 				if attrs_text.len > 0 && (!source_embedded || !text.trim_space().starts_with('@[')) {
 					text = '${attrs_text}\n${text}'
+					prefix_lines = attrs_text.count('\n') + 1
 				}
-				if key.len > 0 {
+				// A panic in an embedded body reports its .v position, so map the body
+				// back to its source file. Only such bodies get a directive: the header
+				// is its dependents' signature, and line numbers make every edit above
+				// the declaration change it.
+				line_directive := if source_embedded && node_calls_panic(a, effective_id) {
+					cached_declaration_line_directive(a, node, raw_source.start, prefix_lines)
+				} else {
+					''
+				}
+				if type_key != 0 {
+					seen_types[type_key] = true
+				} else if key.len > 0 {
 					seen[key] = true
 				}
-				out.writeln(text)
-				out.writeln('')
+				if node.kind == .struct_decl && node.value.starts_with('C.') {
+					origin := cached_struct_sources[node.value] or { source_file }
+					out.writeln('${c_struct_source_marker}${node.value} ${escape_v_string(origin)}')
+				}
+				if line_directive.len > 0 {
+					// A `#line` directive maps all the lines after it, so the mapped
+					// declarations go last, each after its own directive.
+					mapped_declarations << '${line_directive}\n${text}'
+				} else {
+					out.writeln(text)
+					out.writeln('')
+				}
 			}
 		}
 	}
@@ -5642,11 +5648,12 @@ fn module_header_indexed(a &flat.FlatAst, tc &types.TypeChecker, module_name str
 		if seen[key] {
 			continue
 		}
-		text := import_text(a, node, import_paths)
-		if text.len == 0 {
-			continue
-		}
+		text := header_import_text(a, node, import_paths, mut selected_imports)
 		seen[key] = true
+		out.writeln(text)
+		out.writeln('')
+	}
+	for text in mapped_declarations {
 		out.writeln(text)
 		out.writeln('')
 	}
@@ -5866,8 +5873,9 @@ fn declaration_node_source_is_embeddable(a &flat.FlatAst, id flat.NodeId) bool {
 }
 
 struct CachedDeclarationSource {
-	text string
-	line int
+	text  string
+	line  int
+	start int // byte offset of `text` in its source file
 }
 
 fn declaration_source_text(a &flat.FlatAst, node flat.Node, file_name string, mut source_cache map[string]string) ?string {
@@ -5897,8 +5905,9 @@ fn declaration_source_with_line(a &flat.FlatAst, node flat.Node, file_name strin
 	}
 	text := source[start..end]
 	return CachedDeclarationSource{
-		text: text
-		line: if text.contains('@LINE') || text.contains('@FILE_LINE') {
+		text:  text
+		start: start
+		line:  if text.contains('@LINE') || text.contains('@FILE_LINE') {
 			source[..start].count('\n') + 1
 		} else {
 			1
@@ -5910,6 +5919,48 @@ struct CachedSourcePathEdit {
 	start       int
 	end         int
 	replacement string
+}
+
+// node_calls_panic reports whether the declaration `id` calls `panic`. It matches
+// the callee by name, because the bodies of generic functions stay unresolved; a
+// function of that name of the module's own only costs a needless directive.
+fn node_calls_panic(a &flat.FlatAst, id flat.NodeId) bool {
+	mut pending := [id]
+	for pending.len > 0 {
+		current := pending.pop()
+		if int(current) < 0 || int(current) >= a.nodes.len {
+			continue
+		}
+		node := a.nodes[int(current)]
+		if node.kind == .call && node.children_count > 0 {
+			callee := a.child_node(&node, 0)
+			if callee.kind == .ident && callee.value == 'panic' {
+				return true
+			}
+		}
+		for i in 0 .. node.children_count {
+			pending << a.child(&node, i)
+		}
+	}
+	return false
+}
+
+// cached_declaration_line_directive returns a `#line` directive that maps the
+// declaration source starting at byte `start` (preceded by `prefix_lines` extra
+// header lines) back to its logical source position.
+fn cached_declaration_line_directive(a &flat.FlatAst, node flat.Node, start int, prefix_lines int) string {
+	file := a.source_files[node.pos.id] or { return '' }
+	if start < 0 || start > file.size {
+		return ''
+	}
+	// A header that is cached again keeps the position its own directives give.
+	position := file.logical_position_at(start)
+	line := position.line - prefix_lines
+	if line < 1 || position.filename.len == 0 {
+		return ''
+	}
+	name := position.filename.replace('\\', '\\\\').replace('"', '\\"')
+	return '#line ${line} "${name}"'
 }
 
 fn cached_embedded_declaration_source(source string, vroot string, source_file string, source_line int) string {
@@ -6171,6 +6222,30 @@ fn cached_embed_file_path_edit(source string, start int, vroot string, source_fi
 		end:         content_end + 1
 		replacement: "'${escape_v_string(path)}'"
 	}
+}
+
+// embedded_source_paths lists the resolved `$embed_file` paths in one source
+// file. Callers use it to keep resources that cached declaration bodies omit in
+// the whole-program cache identity.
+pub fn embedded_source_paths(source_file string, vroot string) []string {
+	source := os.read_file(source_file) or { return [] }
+	mut paths := []string{}
+	mut search_from := 0
+	for {
+		marker := source.index_after('$embed_file', search_from) or { break }
+		search_from = marker + '$embed_file'.len
+		edit := cached_embed_file_path_edit(source, marker, vroot, source_file) or { continue }
+		if edit.replacement.len < 3 {
+			continue
+		}
+		escaped_path := edit.replacement[1..edit.replacement.len - 1]
+		path := cached_unescape_v_string(escaped_path)
+		if os.is_file(path) && path !in paths {
+			paths << path
+		}
+		search_from = edit.end
+	}
+	return paths
 }
 
 fn cached_unescape_v_string(value string) string {
@@ -6602,6 +6677,17 @@ fn source_balanced_declaration_end(source string, start int, open u8, close u8) 
 	return none
 }
 
+fn type_has_generic_receiver_args(tc &types.TypeChecker, type_id u32) bool {
+	if !flat.source_type_shape(type_id).has(.bracketed) {
+		return false
+	}
+	base := flat.source_type_syntax(type_id).generic_base()
+	short_base := flat.source_type_syntax(base).unqualified()
+	// Declaration lookup and structural selection share source spelling IDs.
+	return base in tc.struct_generic_params
+		|| short_base in tc.struct_generic_params
+}
+
 fn node_creates_generic_specialization(a &flat.FlatAst, tc &types.TypeChecker, id flat.NodeId, generic_callees map[string]bool) bool {
 	if int(id) < 0 || int(id) >= a.nodes.len {
 		return false
@@ -6624,11 +6710,9 @@ fn node_creates_generic_specialization(a &flat.FlatAst, tc &types.TypeChecker, i
 		// required by the cached module object. Unwrap aliases first: a `type
 		// IntNumber = Number[int]` operand resolves to the alias name (no `[`), which
 		// would otherwise hide the generic receiver base.
-		operand_type :=
-			types.unalias_type(tc.resolve_type(a.child(&node, 0))).name().trim_left('&?!')
-		receiver_base := operand_type.all_before('[')
-		if operand_type.contains('[') && (receiver_base in tc.struct_generic_params
-			|| receiver_base.all_after_last('.') in tc.struct_generic_params) {
+		operand_id := types.unalias_type(tc.resolve_type(a.child(&node, 0))).source_type_id()
+		operand_type := flat.source_type_syntax(operand_id).source_wrapper_base()
+		if type_has_generic_receiver_args(tc, operand_type) {
 			return true
 		}
 	}
@@ -6641,11 +6725,15 @@ fn node_creates_generic_specialization(a &flat.FlatAst, tc &types.TypeChecker, i
 		}
 		callee := a.nodes[int(callee_id)]
 		if callee.kind == .selector && callee.children_count > 0 {
-			receiver_type :=
-				types.unalias_type(tc.resolve_type(a.child(callee, 0))).name().trim_left('&?')
-			receiver_base := receiver_type.all_before('[')
-			if receiver_type.contains('[') && (receiver_base in tc.struct_generic_params
-				|| receiver_base.all_after_last('.') in tc.struct_generic_params) {
+			mut receiver_type := types.unalias_type(tc.resolve_type(a.child(callee, 0))).source_type_id()
+			for {
+				shape := flat.source_type_shape(receiver_type)
+				if !shape.has(.pointer) && !shape.has(.option_type) {
+					break
+				}
+				receiver_type = flat.source_type_syntax(receiver_type).raw_base()
+			}
+			if type_has_generic_receiver_args(tc, receiver_type) {
 				return true
 			}
 		}
@@ -6659,25 +6747,99 @@ fn node_creates_generic_specialization(a &flat.FlatAst, tc &types.TypeChecker, i
 }
 
 // node_calls_recover reports whether the code below a node calls the builtin
-// `recover()`.
-fn node_calls_recover(a &flat.FlatAst, tc &types.TypeChecker, id flat.NodeId) bool {
+// `recover()`, or with `values`, also uses it as a value, like `f := recover`.
+// With `values`, `shadowed` says that the function around the node binds the name
+// itself, as a parameter, a capture or a local.
+fn node_calls_recover(a &flat.FlatAst, tc &types.TypeChecker, id flat.NodeId, values bool, shadowed bool) bool {
 	if int(id) < 0 || int(id) >= a.nodes.len {
 		return false
 	}
 	node := a.nodes[int(id)]
-	if node.kind == .call && node.children_count == 1 {
+	// What a name the checker leaves unresolved stands for. It leaves the body of a
+	// generic function unresolved and untyped.
+	unresolved := if shadowed { '' } else { 'recover' }
+	if values && node.kind == .ident && node.value == 'recover' {
+		// A typed name that is not the builtin's value is not the builtin.
+		untyped := tc.expr_type(id) == none
+		name := tc.resolved_fn_value_name(id) or { if untyped { unresolved } else { '' } }
+		if name in ['recover', 'builtin.recover'] {
+			return true
+		}
+	}
+	mut start := 0
+	mut bound := shadowed
+	if values && node.kind in [.fn_decl, .fn_literal] {
+		// A function sees the locals around it only through its captures, which come
+		// before its parameters.
+		bound = false
+		for start < node.children_count {
+			child := a.child_node(&node, start)
+			if child.kind !in [.ident, .param] {
+				break
+			}
+			bound = bound || child.value == 'recover'
+			start++
+		}
+	} else if node.kind == .call && node.children_count > 0 {
 		callee := a.child_node(&node, 0)
 		if callee.kind == .ident && callee.value == 'recover' {
 			// A module can have a function of that name of its own.
-			name := tc.resolved_call_name(id) or { 'recover' }
-			if name in ['recover', 'builtin.recover'] {
+			name := tc.resolved_call_name(id) or { unresolved }
+			if node.children_count == 1 && name in ['recover', 'builtin.recover'] {
 				return true
 			}
+			// The call itself was decided above; its callee is not a value use.
+			start = 1
 		}
 	}
-	for i in 0 .. node.children_count {
-		if node_calls_recover(a, tc, a.child(&node, i)) {
+	for i in start .. node.children_count {
+		child_id := a.child(&node, i)
+		child := a.node(child_id)
+		if values && node.kind in [.fn_decl, .fn_literal, .block] && binds_recover(a, child) {
+			// `recover := value` in a function body or a block: the value comes first, and the
+			// name is a local from the next statement on. Elsewhere, like an if-guard, which
+			// binds only in its guarded block, the name stays unbound and counts.
+			if node_calls_recover(a, tc, a.child(child, 1), values, bound) {
+				return true
+			}
+			bound = true
+		} else if node_calls_recover(a, tc, child_id, values, bound) {
 			return true
+		}
+	}
+	return false
+}
+
+// binds_recover reports whether a statement is `recover := value`.
+fn binds_recover(a &flat.FlatAst, node &flat.Node) bool {
+	if node.kind != .decl_assign || node.children_count != 2 {
+		return false
+	}
+	name := a.child_node(node, 0)
+	return name.kind == .ident && name.value == 'recover'
+}
+
+// declarations_use_recover reports whether a declaration of the program may use the
+// builtin `recover`, by calling it or using it as a value. A name the checker leaves
+// unresolved counts, unless the function around it binds that name itself, so the
+// answer errs toward panic frames. A build that keeps every concrete function
+// (`-no-skip-unused`) can run any of them, as an object file can export them.
+pub fn declarations_use_recover(a &flat.FlatAst, tc &types.TypeChecker) bool {
+	for node_idx in tc.top_level_idx {
+		file := a.nodes[node_idx]
+		if file.kind != .file {
+			continue
+		}
+		// Each declaration on its own, also inside a top-level block: a top-level
+		// `recover :=` of a script binds nothing for the declarations after it.
+		for i in 0 .. file.children_count {
+			mut decl_ids := []flat.NodeId{}
+			append_declaration_nodes(a, a.child(&file, i), mut decl_ids)
+			for id in decl_ids {
+				if node_calls_recover(a, tc, id, true, false) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -6690,15 +6852,15 @@ fn generic_call_source_name(a &flat.FlatAst, id flat.NodeId) ?string {
 	node := a.nodes[int(id)]
 	match node.kind {
 		.ident {
-			return node.value
+			return node.value_text()
 		}
 		.selector {
 			if node.children_count == 0 {
 				return none
 			}
 			base := a.child_node(&node, 0)
-			if base.kind == .ident && base.value.len > 0 && node.value.len > 0 {
-				return '${base.value}.${node.value}'
+			if base.kind == .ident && base.value_text().len > 0 && node.value_text().len > 0 {
+				return '${base.value_text()}.${node.value_text()}'
 			}
 		}
 		.index, .paren {
@@ -6784,6 +6946,7 @@ fn declaration_node_needs_source(a &flat.FlatAst, id flat.NodeId) bool {
 		return false
 	}
 	if node.generic_params().len > 0 || fn_decl_has_generic_receiver(a, node)
+		|| a.free_method_receiver_calls(id).len > 0
 		|| declaration_contains_fn_literal(a, node)
 		|| (node.kind in [.const_decl, .struct_decl, .global_decl]
 			&& declaration_has_unserializable_initializer(a, node))
@@ -6856,13 +7019,14 @@ fn fn_decl_has_generic_receiver(a &flat.FlatAst, node flat.Node) bool {
 	if receiver.kind != .param {
 		return false
 	}
-	receiver_type := clean_receiver_type(receiver.typ_text())
-	declared_receiver := node.value.all_before_last('.')
+	receiver_type := clean_receiver_type(receiver.typ)
+	declared_receiver := flat.source_type_id(node.value.all_before_last('.'))
 	if receiver_type != declared_receiver
-		&& receiver_type.all_after_last('.') != declared_receiver.all_after_last('.') {
+		&& flat.source_type_syntax(receiver_type).unqualified() != flat.source_type_syntax(declared_receiver).unqualified() {
 		return false
 	}
-	return receiver_type.contains('[') && receiver_type.contains(']')
+	return flat.source_type_shape(receiver_type).has(.bracketed)
+		&& flat.source_type_syntax(receiver_type).contains_closing_bracket()
 }
 
 fn file_module_name(a &flat.FlatAst, file_node flat.Node) string {
@@ -6875,6 +7039,15 @@ fn file_module_name(a &flat.FlatAst, file_node flat.Node) string {
 	return ''
 }
 
+fn nominal_decl_key(node flat.Node) u64 {
+	return match node.kind {
+		.struct_decl, .enum_decl, .type_decl, .interface_decl {
+			(u64(node.kind) << 32) | u64(flat.source_type_id(node.value))
+		}
+		else { u64(0) }
+	}
+}
+
 fn decl_key(a &flat.FlatAst, node flat.Node) string {
 	return match node.kind {
 		.import_decl {
@@ -6884,7 +7057,7 @@ fn decl_key(a &flat.FlatAst, node flat.Node) string {
 			}
 			'import:${node.value}:${node.typ_text()}:${selected.join(',')}'
 		}
-		.fn_decl, .c_fn_decl, .struct_decl, .enum_decl, .type_decl, .interface_decl {
+		.fn_decl, .c_fn_decl {
 			'${int(node.kind)}:${node.value}'
 		}
 		.directive {
@@ -7142,17 +7315,38 @@ fn cached_vmod_root(source_file string) string {
 }
 
 fn import_text(a &flat.FlatAst, node flat.Node, import_paths map[string]string) string {
+	mut names := []string{}
+	for i in 0 .. node.children_count {
+		names << a.child_node(&node, i).value
+	}
+	return import_text_with_names(node, import_paths[node.value] or { node.value }, names)
+}
+
+// header_import_text is import_text for a module header, which joins the imports of
+// all the files of a module in one file. Two files can select the same symbol of
+// a module, which one file cannot do twice: the header selects it once.
+fn header_import_text(a &flat.FlatAst, node flat.Node, import_paths map[string]string, mut selected map[string]bool) string {
 	import_path := import_paths[node.value] or { node.value }
+	mut names := []string{}
+	for i in 0 .. node.children_count {
+		name := a.child_node(&node, i).value
+		key := '${import_path}\x00${name}'
+		if selected[key] {
+			continue
+		}
+		selected[key] = true
+		names << name
+	}
+	return import_text_with_names(node, import_path, names)
+}
+
+fn import_text_with_names(node flat.Node, import_path string, names []string) string {
 	mut text := 'import ${import_path}'
 	default_alias := import_path.all_after_last('.')
 	if node.typ != 0 && node.typ_text() != default_alias {
 		text += ' as ${node.typ_text()}'
 	}
-	if node.children_count > 0 {
-		mut names := []string{}
-		for i in 0 .. node.children_count {
-			names << a.child_node(&node, i).value
-		}
+	if names.len > 0 {
 		text += ' { ${names.join(', ')} }'
 	}
 	return text
@@ -7180,22 +7374,22 @@ fn fn_text(a &flat.FlatAst, module_name string, node flat.Node, is_c bool, decla
 	mut head := if is_c { 'fn C.${name}' } else { '${visibility}fn ${name}' }
 	mut param_start := 0
 	if !is_c && !node.is_static_type_method() && name.contains('.') && params.len > 0 {
-		receiver_type := name.all_before_last('.')
-		first_type := clean_receiver_type(params[0].typ_text())
+		receiver_type := flat.source_type_id(name.all_before_last('.'))
+		first_type := clean_receiver_type(params[0].typ)
 		if first_type == receiver_type
-			|| first_type.all_after_last('.') == receiver_type.all_after_last('.') {
+			|| flat.source_type_syntax(first_type).unqualified() == flat.source_type_syntax(receiver_type).unqualified() {
 			receiver := params[0]
 			receiver_name := if receiver.value.len > 0 { receiver.value } else { 'it' }
-			mut receiver_decl_type := receiver.typ_text()
+			mut receiver_decl_type := receiver.typ
 			mut receiver_prefix := ''
 			if receiver.is_mut {
 				receiver_prefix = 'mut '
-				receiver_decl_type = receiver_decl_type.trim_left('&').trim_space()
-			} else if receiver_decl_type.starts_with('shared ') {
+				receiver_decl_type = flat.source_type_syntax(flat.source_type_syntax(receiver_decl_type).pointer_raw_base()).trimmed()
+			} else if flat.source_type_shape(receiver_decl_type).has(.shared_type) {
 				receiver_prefix = 'shared '
-				receiver_decl_type = receiver_decl_type['shared '.len..].trim_space()
+				receiver_decl_type = flat.source_type_syntax(flat.source_type_syntax(receiver_decl_type).raw_base()).trimmed()
 			}
-			head = '${visibility}fn (${receiver_prefix}${receiver_name} ${receiver_decl_type}) ${name.all_after_last('.')}'
+			head = '${visibility}fn (${receiver_prefix}${receiver_name} ${flat.source_type_name(receiver_decl_type)}) ${name.all_after_last('.')}'
 			param_start = 1
 		}
 	}
@@ -7210,18 +7404,18 @@ fn fn_text(a &flat.FlatAst, module_name string, node flat.Node, is_c bool, decla
 		if pname.len == 0 {
 			pname = 'arg${i - param_start}'
 		}
-		mut ptype := p.typ_text()
+		mut ptype := p.typ
 		mut prefix := ''
 		if p.is_mut && p.op == .amp {
 			prefix = 'mut '
-			if !ptype.starts_with('&') {
-				ptype = '&${ptype}'
+			if !flat.source_type_shape(ptype).has(.pointer) {
+				ptype = flat.source_type_composition_one(.pointer, ptype)
 			}
-		} else if ptype.starts_with('&') && p.is_mut {
+		} else if flat.source_type_shape(ptype).has(.pointer) && p.is_mut {
 			prefix = 'mut '
-			ptype = ptype[1..].trim_space()
+			ptype = flat.source_type_syntax(flat.source_type_syntax(ptype).raw_base()).trimmed()
 		}
-		ptexts << '${prefix}${pname} ${ptype}'
+		ptexts << '${prefix}${pname} ${flat.source_type_name(ptype)}'
 	}
 	head += '(${ptexts.join(', ')})'
 	if node.typ != 0 && node.typ != flat.source_type_void {
@@ -7313,13 +7507,10 @@ fn fn_is_noreturn(a &flat.FlatAst, module_name string, name string) bool {
 	return short_qualified_name in a.noreturn_fns
 }
 
-fn clean_receiver_type(value string) string {
-	mut typ := value.trim_space()
-	for typ.starts_with('&') {
-		typ = typ[1..].trim_space()
-	}
-	if typ.starts_with('shared ') {
-		typ = typ['shared '.len..].trim_space()
+fn clean_receiver_type(value u32) u32 {
+	mut typ := flat.source_type_syntax(value).pointer_base()
+	if flat.source_type_shape(typ).has(.shared_type) {
+		typ = flat.source_type_syntax(flat.source_type_syntax(typ).raw_base()).trimmed()
 	}
 	return typ
 }
@@ -7429,11 +7620,11 @@ fn global_text(a &flat.FlatAst, tc &types.TypeChecker, module_name string, node 
 			line += 'volatile '
 		}
 		line += field.value
-		mut field_type := field.typ_text()
-		if field_type.len == 0 {
-			field_type = cached_global_type_name(tc, module_name, field.value)
+		mut field_type := field.typ
+		if field_type == 0 {
+			field_type = cached_global_source_type_id(tc, module_name, field.value)
 		}
-		if field_type.len > 0 {
+		if field_type != 0 {
 			line += ' ${cached_type_source_text(tc, field_type)}'
 		}
 		if field.children_count > 0 {
@@ -7448,29 +7639,33 @@ fn global_text(a &flat.FlatAst, tc &types.TypeChecker, module_name string, node 
 	return out.str()
 }
 
-fn cached_global_type_name(tc &types.TypeChecker, module_name string, name string) string {
+fn cached_global_source_type_id(tc &types.TypeChecker, module_name string, name string) u32 {
 	for candidate in [name, '${module_name}.${name}', '${module_name.all_after_last('.')}.${name}'] {
 		if typ := tc.file_scope.lookup(candidate) {
-			mut type_name := typ.name()
-			if type_name == 'nil' || type_name == 'none' || type_name == 'unknown' {
-				return 'voidptr'
+			source_id := typ.source_type_id()
+			if source_id in [flat.source_type_nil, flat.source_type_none, flat.source_type_unknown] {
+				return flat.source_type_voidptr
 			}
-			if type_name.starts_with('&void[') {
-				type_name = 'voidptr' + type_name['&void'.len..]
+			if flat.source_type_shape(source_id).has(.pointer)
+				&& flat.source_type_shape(source_id).has(.bracketed) {
+				syntax := flat.source_type_syntax(source_id)
+				if syntax.generic_base() == source_type_void_pointer_head {
+					return flat.source_type_composition_two(.concat, flat.source_type_voidptr, syntax.bracket_from())
+				}
 			}
-			return type_name
+			return source_id
 		}
 	}
-	return ''
+	return 0
 }
 
-fn cached_type_source_text(tc &types.TypeChecker, type_text string) string {
-	typ := tc.parse_resolution_type(flat.source_type_id(type_text))
+fn cached_type_source_text(tc &types.TypeChecker, source_id u32) string {
+	typ := tc.parse_resolution_type(source_id)
 	if typ is types.ArrayFixed {
 		len_text := if typ.len_expr.len > 0 { typ.len_expr } else { typ.len.str() }
 		return '[${len_text}]${cached_type_source_name(typ.elem_type)}'
 	}
-	return type_text
+	return flat.source_type_name(source_id)
 }
 
 fn cached_type_source_name(typ types.Type) string {
@@ -7481,6 +7676,13 @@ fn cached_type_source_name(typ types.Type) string {
 	return typ.name()
 }
 
+fn const_initializer_is_stored(a &flat.FlatAst, expr_id flat.NodeId, typ types.Type) bool {
+	return typ is types.Array || typ is types.ArrayFixed || typ is types.Map
+		|| typ is types.Struct || typ is types.Pointer || typ is types.Interface
+		|| typ is types.SumType || typ is types.OptionType || typ is types.ResultType
+		|| (a.node(expr_id).kind == .call && typ !is types.FnType)
+}
+
 fn const_text(a &flat.FlatAst, tc &types.TypeChecker, node flat.Node, source_is_public bool) string {
 	mut lines := []string{cap: node.children_count}
 	for i in 0 .. node.children_count {
@@ -7489,10 +7691,7 @@ fn const_text(a &flat.FlatAst, tc &types.TypeChecker, node flat.Node, source_is_
 		if field.children_count > 0 {
 			expr_id := a.child(field, 0)
 			typ := tc.resolve_type(expr_id)
-			if typ is types.Array || typ is types.ArrayFixed || typ is types.Map
-				|| typ is types.Struct || typ is types.Pointer || typ is types.Interface
-				|| typ is types.SumType || typ is types.OptionType || typ is types.ResultType
-				|| (a.node(expr_id).kind == .call && typ !is types.FnType) {
+			if const_initializer_is_stored(a, expr_id, typ) {
 				// Stored constants belong to the module object. Its interface needs
 				// the checked type, not the table or the code that initializes it.
 				lines << '${line} ${cached_type_source_name(typ)}'
@@ -7567,7 +7766,7 @@ fn type_text(a &flat.FlatAst, node flat.Node, source_is_public bool) string {
 	}
 	mut variants := []string{}
 	for i in 0 .. node.children_count {
-		variants << a.child_node(&node, i).value
+		variants << a.child_node(&node, i).value_text()
 	}
 	return head + variants.join(' | ')
 }
@@ -7604,18 +7803,18 @@ fn interface_field_text(a &flat.FlatAst, field &flat.Node) string {
 		for pi in 0 .. field.children_count {
 			param := a.child_node(field, pi)
 			mut prefix := ''
-			mut param_type := param.typ_text()
+			mut param_type := param.typ
 			if param.is_mut {
 				prefix = 'mut '
 				if param.op == .amp {
-					if !param_type.starts_with('&') {
-						param_type = '&${param_type}'
+					if !flat.source_type_shape(param_type).has(.pointer) {
+						param_type = flat.source_type_composition_one(.pointer, param_type)
 					}
-				} else if param_type.starts_with('&') {
-					param_type = param_type[1..].trim_space()
+				} else if flat.source_type_shape(param_type).has(.pointer) {
+					param_type = flat.source_type_syntax(flat.source_type_syntax(param_type).raw_base()).trimmed()
 				}
 			}
-			params << '${prefix}arg${pi} ${param_type}'
+			params << '${prefix}arg${pi} ${flat.source_type_name(param_type)}'
 		}
 		ret := if field.typ != 0 { ' ${field.typ_text()}' } else { '' }
 		return '\t${field.value}(${params.join(', ')})${ret}'
@@ -7633,10 +7832,14 @@ fn expr_text(a &flat.FlatAst, id flat.NodeId) string {
 	node := a.nodes[int(id)]
 	return match node.kind {
 		.int_literal, .float_literal, .bool_literal, .ident {
-			node.value
+			node.value_text()
 		}
 		.char_literal {
-			'`${escape_v_char(node.value)}`'
+			if node.value.starts_with('c:') {
+				c_string_expr_text(node.value[2..])
+			} else {
+				'`${escape_v_char(node.value)}`'
+			}
 		}
 		.string_literal {
 			"'${escape_v_string(node.value)}'"
@@ -7661,9 +7864,9 @@ fn expr_text(a &flat.FlatAst, id flat.NodeId) string {
 		}
 		.selector {
 			if node.children_count > 0 {
-				'${expr_text(a, a.child(&node, 0))}.${node.value}'
+				'${expr_text(a, a.child(&node, 0))}.${node.value_text()}'
 			} else {
-				node.value
+				node.value_text()
 			}
 		}
 		.enum_val {
@@ -7677,11 +7880,11 @@ fn expr_text(a &flat.FlatAst, id flat.NodeId) string {
 			call_expr_text(a, node)
 		}
 		.cast_expr, .as_expr {
-			target := if node.typ != 0 { node.typ_text() } else { node.value }
+			target := if node.typ != 0 { node.typ_text() } else { node.value_text() }
 			'${target}(${expr_text(a, a.child(&node, 0))})'
 		}
 		.sizeof_expr {
-			'sizeof(${node.value})'
+			'sizeof(${node.value_text()})'
 		}
 		.typeof_expr {
 			'typeof(${expr_text(a, a.child(&node, 0))})'
@@ -7747,7 +7950,7 @@ fn expr_can_serialize(a &flat.FlatAst, id flat.NodeId) bool {
 			expr_children_can_serialize(a, node)
 		}
 		.map_init {
-			(node.value.len > 0 || node.typ != 0) && node.children_count % 2 == 0
+			(node.source_value_id() != 0 || node.typ != 0) && node.children_count % 2 == 0
 				&& expr_children_can_serialize(a, node)
 		}
 		.cast_expr, .as_expr {
@@ -7780,13 +7983,13 @@ fn array_init_expr_text(a &flat.FlatAst, node flat.Node) string {
 	for i in 0 .. node.children_count {
 		values << expr_text(a, a.child(&node, i))
 	}
-	typ := if node.typ != 0 { node.typ_text() } else { node.value }
+	typ := if node.typ != 0 { node.typ_text() } else { node.value_text() }
 	return '${typ}{${values.join(', ')}}'
 }
 
 fn call_expr_text(a &flat.FlatAst, node flat.Node) string {
 	if node.children_count == 0 {
-		return '${node.value}()'
+		return '${node.value_text()}()'
 	}
 	callee := expr_text(a, a.child(&node, 0))
 	mut args := []string{}
@@ -7810,8 +8013,8 @@ fn map_expr_text(a &flat.FlatAst, node flat.Node) string {
 	for i := 0; i + 1 < node.children_count; i += 2 {
 		values << '${expr_text(a, a.child(&node, i))}: ${expr_text(a, a.child(&node, i + 1))}'
 	}
-	prefix := if node.value.len > 0 {
-		node.value
+	prefix := if node.source_value_id() != 0 {
+		node.value_text()
 	} else if node.typ != 0 {
 		node.typ_text()
 	} else {
@@ -7825,7 +8028,7 @@ fn struct_init_expr_text(a &flat.FlatAst, node flat.Node) string {
 	for i in 0 .. node.children_count {
 		values << expr_text(a, a.child(&node, i))
 	}
-	return '${node.value}{${values.join(', ')}}'
+	return '${node.value_text()}{${values.join(', ')}}'
 }
 
 fn op_text(op flat.Op) string {
@@ -7896,4 +8099,28 @@ fn escape_v_char(value string) string {
 	// escape sequences. Escaping it again would turn `\\` into `\\\\` in a
 	// cached header and change the rune's value when that header is parsed.
 	return value
+}
+
+// C-string nodes retain escape spellings. Preserve those escapes while using a
+// double-quoted delimiter, including strings originally written with single quotes.
+fn c_string_expr_text(value string) string {
+	mut out := strings.new_builder(value.len + 4)
+	out.write_string('c"')
+	mut escaped := false
+	for ch in value {
+		if escaped {
+			if ch != `\'` { out.write_u8(`\\`) }
+			out.write_u8(ch)
+			escaped = false
+		} else if ch == `\\` {
+			escaped = true
+		} else if ch == `"` {
+			out.write_string('\\"')
+		} else {
+			out.write_u8(ch)
+		}
+	}
+	if escaped { out.write_string('\\\\') }
+	out.write_u8(`"`)
+	return out.str()
 }

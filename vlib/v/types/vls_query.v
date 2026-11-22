@@ -223,10 +223,10 @@ fn (tc &TypeChecker) vls_condition_value_hover_at(file_id int, offset int, sourc
 	}
 	for i in 0 .. decl.children_count {
 		param := tc.a.child_node(&decl, i)
-		if param.kind == .param && param.value == word && param.typ_text().len > 0 {
+		if param.kind == .param && param.value == word && param.typ != 0 {
 			declared := tc.parse_type(param.typ)
 			if type_contains_unknown(declared) {
-				return tc.vls_generic_value_text(id, word, param.typ_text())
+				return tc.vls_generic_value_text(id, word, param.typ)
 			}
 			return '${word} ${tc.vls_type_text(declared)}'
 		}
@@ -625,7 +625,7 @@ fn vls_name_span(node flat.Node, source string) ?(int, int) {
 			return start, end
 		}
 		.cast_expr, .struct_init {
-			name := node.value
+			name := node.value_text()
 			if name.len == 0 || start + name.len > end || !vls_holds_at(source, start, name) {
 				return none
 			}
@@ -633,7 +633,7 @@ fn vls_name_span(node flat.Node, source string) ?(int, int) {
 		}
 		.is_expr, .as_expr {
 			// `x is Type`: the type ends the node.
-			name := node.value
+			name := node.value_text()
 			if name.len == 0 || name.len > end - start || !vls_holds_at(source, end - name.len, name) {
 				return none
 			}

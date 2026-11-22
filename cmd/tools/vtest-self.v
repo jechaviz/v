@@ -134,10 +134,17 @@ const skip_with_fsanitize_memory = [
 	'cmd/tools/vpm/install_version_input_test.v', // known flaky, for fsanitize_memory, due to using mbedtls
 	'cmd/tools/vpm/install_version_test.v', // known flaky, for fsanitize_memory, due to using mbedtls
 	'cmd/tools/vpm/update_test.v', // known flaky, for fsanitize_memory, due to using mbedtls
+	// These integration tests enter uninstrumented EGL/Mesa drivers, whose internal
+	// allocations MSan cannot track (libEGL fails in scandir64 during initialization).
+	// Keep CPU canvas tests instrumented; canvas CI, ASan and UBSan still run these.
+	'vlib/gg/canvas/gpu_context_linux_test.c.v',
+	'vlib/gg/canvas/gpu_surface_linux_test.v',
+	'vlib/gg/canvas/gpu_surface_test.v',
 	'vlib/net/tcp_simple_client_server_test.v',
 	'vlib/net/http/cookie_test.v',
 	'vlib/net/http/http_test.v',
 	'vlib/net/http/http_proxy_test.v',
+	'vlib/net/http/http_proxy_origin_form_test.v', // -d use_openssl: uninstrumented libcrypto trips MSan in OPENSSL_init_ssl
 	'vlib/net/http/status_test.v',
 	'vlib/net/http/header_test.v',
 	'vlib/net/http/server_test.v',
@@ -249,7 +256,6 @@ const skip_with_fsanitize_undefined = [
 ]
 const skip_on_ubuntu_musl = [
 	'do_not_remove',
-	'cmd/tools/fast/bench_test.v', // parsing-only test compiles fast's main package, pulling db.sqlite and the host glibc .pc/header (sys/cdefs.h)
 	'vlib/arrays/parallel/parallel_test.v',
 	'vlib/builtin/js/array_test.js.v',
 	// crypto.ecdsa (and net.quic, which imports it -- added for
@@ -306,7 +312,6 @@ const skip_on_ubuntu_musl = [
 	'vlib/gg/multiwindow_gl_readback_helpers_d_gg_multiwindow_test.v',
 	'vlib/gg/multiwindow_wayland_services_d_gg_multiwindow_test.v',
 	'vlib/x/multiwindow/service_native_win32_no_flag_test.v',
-	'vlib/sokol/gfx/metal_private_hook_contract_test.v',
 	'vlib/orm/orm_test.v',
 	'vlib/orm/orm_sql_or_blocks_test.v',
 	'vlib/orm/orm_create_and_drop_test.v',
@@ -333,8 +338,6 @@ const skip_on_ubuntu_musl = [
 	'vlib/orm/orm_func_test.v',
 	'vlib/orm/orm_module_table_prefix/orm_module_table_prefix_test.v',
 	'vlib/orm/orm_where_in_test.v',
-	'vlib/sokol/gfx/gfx_test.v', // sokol_app.h needs GL/gl.h, not installed in the musl Docker image
-	'vlib/v/gen/c/sql_assert_temp_var_test.v', // sqlite header dependency pulls in glibc sys/cdefs.h on musl-gcc
 	'vlib/v/tests/concurrency/shared_nested_lock_runtime_test.v', // nested shared lock times out on the musl image
 	'vlib/v/tests/orm_bulk_insert_update_test.v',
 	'vlib/v/tests/orm_enum_test.v',
@@ -367,6 +370,16 @@ const skip_on_ubuntu_musl = [
 	'vlib/veb/tests/veb_app_test.v',
 	'vlib/ncurses/ncurses_test.v',
 	'vlib/v/tests/fixed_array_update_c_struct_alias_test.v',
+]
+
+// On Linux, every file of gg.canvas includes EGL/OpenGL and FreeType headers. The musl
+// Docker image has neither for musl-gcc (`EGL/egl.h: No such file or directory`), so
+// none of the module's tests can compile there.
+const skip_dirs_on_ubuntu_musl = [
+	'vlib/sokol/audio', // requires musl-native ALSA headers
+	'vlib/sokol/gfx', // sokol_app.h requires musl-native OpenGL and X11 headers
+	'vlib/sokol/sapp', // the sapp module includes sokol_app.h, which needs X11/Xlib.h
+	'vlib/gg/canvas',
 ]
 
 fn Config.init(vargs []string, targs []string) !Config {
@@ -432,9 +445,9 @@ fn Config.init(vargs []string, targs []string) !Config {
 	return cfg
 }
 
-fn self_test_matches_filename(path string) bool {
+fn self_test_matches_filename(path string, node_present bool) bool {
 	if path.ends_with('_test.v') || path.ends_with('_test.c.v')
-		|| (testing.is_node_present && path.ends_with('_test.js.v')) {
+		|| (node_present && path.ends_with('_test.js.v')) {
 		return true
 	}
 	name := os.file_name(path)
@@ -494,9 +507,10 @@ fn main() {
 	}
 	mut tpaths := map[string]bool{}
 	mut tpaths_ref := &tpaths
+	node_present := testing.is_node_present()
 	for dir in cfg.test_dirs {
-		os.walk(os.join_path(vroot, dir), fn [mut tpaths_ref] (p string) {
-			if self_test_matches_filename(p) {
+		os.walk(os.join_path(vroot, dir), fn [mut tpaths_ref, node_present] (p string) {
+			if self_test_matches_filename(p, node_present) {
 				unsafe {
 					tpaths_ref[p] = true
 				}
@@ -513,7 +527,9 @@ fn main() {
 		&& (shard.count == 1 || self_test_shard_for_file(it, shard.count) == shard.index))
 	// The compiler tests have their own driver, so they are excluded from `v test-self`.
 	for test_dir in temporarily_disabled_self_test_vlib_dirs {
-		dir_fragment := '${os.path_separator}vlib${os.path_separator}${test_dir}${os.path_separator}'
+		// `test_dir` is written with `/`; the test paths use the platform separator.
+		test_path := test_dir.replace('/', os.path_separator)
+		dir_fragment := '${os.path_separator}vlib${os.path_separator}${test_path}${os.path_separator}'
 		tsession.skip_files << tsession.files.filter(it.contains(dir_fragment))
 	}
 	if vtest.skip_ownership_autofree_tests() {
@@ -548,6 +564,10 @@ fn main() {
 	}
 	if cfg.is_ubuntu_musl_ci {
 		tsession.skip_files << skip_on_ubuntu_musl
+		for dir in skip_dirs_on_ubuntu_musl {
+			dir_prefix := os.join_path(vroot, dir) + os.path_separator
+			tsession.skip_files << tsession.files.filter(it.starts_with(dir_prefix))
+		}
 		tsession.custom_defines << 'self_ubuntu_musl_ci'
 	}
 	// dump(tsession.skip_files)

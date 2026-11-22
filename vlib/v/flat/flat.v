@@ -16,6 +16,12 @@ pub const empty_node = NodeId(-1)
 pub const method_value_borrow_receiver_marker = '__v3_method_value_borrow_receiver'
 pub const method_value_clone_receiver_marker_prefix = '__v3_method_value_clone_receiver:'
 
+// Attribute kind sidecars preserve the public kind in the low bits and distinguish a
+// whole-string key from a keyed argument after legacy attribute strings are unquoted.
+pub const attribute_kind_mask = 7
+pub const attribute_kind_no_arg = 8
+pub const attribute_kind_raw_string = 16
+
 const static_type_method_name_marker = '@static@'
 
 // empty_node_ids returns `len` ids that are all empty_node. A single memset
@@ -24,7 +30,7 @@ const static_type_method_name_marker = '@static@'
 pub fn empty_node_ids(len int) []NodeId {
 	mut ids := []NodeId{len: len}
 	if len > 0 {
-		unsafe { C.memset(ids.data, 0xff, usize(len) * sizeof(NodeId)) }
+		unsafe { C.memset(ids.data, 0xff, uint(len) * sizeof(NodeId)) }
 	}
 	return ids
 }
@@ -203,6 +209,18 @@ pub:
 	enum_backing_type u32
 	// Per-expression debugger source types are separate from binding/display metadata.
 	debugger_value_types TypeTextList
+	// Explicit generic call arguments are source spellings, independent of call markers.
+	call_type_args TypeTextList
+	// Function-value signatures are distinct from the selector result annotation.
+	fn_value_type u32
+	// Lowered sum-variant accesses retain the selected source variant identity.
+	generated_variant_type u32
+	// Optional mutable argument views retain their source identity independently of typ.
+	mut_optional_arg_view_type u32
+	// Struct and enum field attributes keep each attribute's VAttribute kind as the spelling
+	// of a comma-separated list aligned with the attribute names, like the `@attributes:`
+	// directive of a declaration. The names unquote `@['x']`, so they cannot tell its kind.
+	attribute_kinds u32
 }
 
 // Comment retains source comments for syntax-preserving tools such as vfmt.
@@ -238,6 +256,11 @@ mut:
 __global g_node_payload_table &NodePayloadTable
 __global g_node_payload_lock u32
 __global g_canonical_comptime_payload NodePayload
+// Empty borrowed type lists share a typed descriptor without rebuilding it per lookup.
+__global g_empty_source_type_ids []u32 = []u32{}
+// Accessors of nodes without a payload share this empty list instead of
+// constructing one per call; readers never write through a zero-capacity view.
+__global g_empty_payload_texts []string = []string{}
 
 // node_payload registers an uncommon node payload and returns its id, or 0
 // for an empty list.
@@ -252,10 +275,16 @@ pub fn node_payload_with_constraints(generic_params []string, generic_constraint
 	return node_payload_with_type_constraints(generic_params, TypeTextList.from_names(generic_constraints))
 }
 
+// node_payload_with_constraint_ids registers generic names and source constraint identities.
+// The ordered constraint list is copied before the immutable payload is published.
+pub fn node_payload_with_constraint_ids(params []string, constraints []u32) u32 {
+	return node_payload_with_type_constraints(params, TypeTextList{ ids: constraints.clone() })
+}
+
 // node_payload_with_type_metadata registers names and independent source type metadata.
 // Names follow node_payload ownership rules; the debugger ID list is copied from the caller.
 pub fn node_payload_with_type_metadata(generic_params []string, enum_backing_type u32, debugger_types []u32) u32 {
-	return node_payload_with_types(generic_params, TypeTextList{}, enum_backing_type, TypeTextList{ ids: debugger_types.clone() })
+	return node_payload_with_types(generic_params, TypeTextList{}, enum_backing_type, TypeTextList{ ids: debugger_types.clone() }, TypeTextList{}, 0, 0, 0, 0)
 }
 
 // node_payload_with_debugger_types registers binding/display names with ordered source type IDs.
@@ -264,19 +293,48 @@ pub fn node_payload_with_debugger_types(generic_params []string, debugger_types 
 	return node_payload_with_type_metadata(generic_params, 0, debugger_types)
 }
 
-fn node_payload_with_type_constraints(generic_params []string, generic_constraints TypeTextList) u32 {
-	return node_payload_with_types(generic_params, generic_constraints, 0, TypeTextList{})
+// node_payload_with_fn_value_type registers marker names and an independent source type identity.
+// Names follow node_payload ownership rules; the source identity remains process-wide.
+pub fn node_payload_with_fn_value_type(params []string, type_id u32) u32 {
+	return node_payload_with_types(params, TypeTextList{}, 0, TypeTextList{}, TypeTextList{}, type_id, 0, 0, 0)
 }
 
-fn node_payload_with_types(generic_params []string, generic_constraints TypeTextList, enum_backing_type u32, debugger_value_types TypeTextList) u32 {
-	if generic_params.len == 0 && generic_constraints.ids.len == 0 && enum_backing_type == 0 && debugger_value_types.ids.len == 0 {
+// node_payload_with_generated_variant_type registers marker names and an independent source type identity.
+// Names follow node_payload ownership rules; the source identity remains process-wide.
+pub fn node_payload_with_generated_variant_type(params []string, type_id u32) u32 {
+	return node_payload_with_types(params, TypeTextList{}, 0, TypeTextList{}, TypeTextList{}, 0, type_id, 0, 0)
+}
+
+// node_payload_with_mut_optional_arg_view_type registers marker names and an independent source type identity.
+// Names follow node_payload ownership rules; the source identity remains process-wide.
+pub fn node_payload_with_mut_optional_arg_view_type(params []string, type_id u32) u32 {
+	return node_payload_with_types(params, TypeTextList{}, 0, TypeTextList{}, TypeTextList{}, 0, 0, type_id, 0)
+}
+
+// node_payload_with_attribute_kinds registers field attribute names with the spelling id of
+// their comma-separated VAttribute kinds (see NodePayload.attribute_kinds).
+pub fn node_payload_with_attribute_kinds(params []string, attribute_kinds u32) u32 {
+	return node_payload_with_types(params, TypeTextList{}, 0, TypeTextList{}, TypeTextList{}, 0, 0, 0, attribute_kinds)
+}
+
+fn node_payload_with_type_constraints(generic_params []string, generic_constraints TypeTextList) u32 {
+	return node_payload_with_types(generic_params, generic_constraints, 0, TypeTextList{}, TypeTextList{}, 0, 0, 0, 0)
+}
+
+fn node_payload_with_types(generic_params []string, generic_constraints TypeTextList, enum_backing_type u32, debugger_value_types TypeTextList, call_type_args TypeTextList, fn_value_type u32, generated_variant_type u32, mut_optional_arg_view_type u32, attribute_kinds u32) u32 {
+	if generic_params.len == 0 && generic_constraints.ids.len == 0 && enum_backing_type == 0 && debugger_value_types.ids.len == 0 && call_type_args.ids.len == 0 && fn_value_type == 0 && generated_variant_type == 0 && mut_optional_arg_view_type == 0 && attribute_kinds == 0 {
 		return 0
 	}
 	payload := &NodePayload{
-		generic_params:       generic_params
-		generic_constraints:  generic_constraints
-		enum_backing_type:    enum_backing_type
-		debugger_value_types: debugger_value_types
+		generic_params:             generic_params
+		generic_constraints:        generic_constraints
+		enum_backing_type:          enum_backing_type
+		debugger_value_types:       debugger_value_types
+		call_type_args:             call_type_args
+		fn_value_type:              fn_value_type
+		generated_variant_type:     generated_variant_type
+		mut_optional_arg_view_type: mut_optional_arg_view_type
+		attribute_kinds:            attribute_kinds
 	}
 	node_payload_lock()
 	mut table := node_payload_table_load()
@@ -294,16 +352,16 @@ fn node_payload_with_types(generic_params []string, generic_constraints TypeText
 		node_payload_unlock()
 		panic('v3: too many node payloads (${idx})')
 	}
-	mut chunk := payload_ptr_get(voidptr(table), usize(chunk_idx))
+	mut chunk := payload_ptr_get(voidptr(table), uint(chunk_idx))
 	if isnil(chunk) {
 		chunk = node_payload_new_chunk()
-		payload_ptr_set(voidptr(table), usize(chunk_idx), chunk)
+		payload_ptr_set(voidptr(table), uint(chunk_idx), chunk)
 		if isnil(chunk) {
 			node_payload_unlock()
 			panic('v3: could not allocate a node payload chunk')
 		}
 	}
-	payload_ptr_set(chunk, usize(idx & node_payload_chunk_mask), voidptr(payload))
+	payload_ptr_set(chunk, uint(idx & node_payload_chunk_mask), voidptr(payload))
 	node_payload_count_publish(table, u32(idx + 1))
 	node_payload_unlock()
 	return u32(idx + 1)
@@ -323,8 +381,8 @@ pub fn node_payload_at(id u32) &NodePayload {
 	if isnil(table) || idx >= int(node_payload_count_load(table)) {
 		return &NodePayload(unsafe { nil })
 	}
-	chunk := payload_ptr_get(voidptr(table), usize(idx >> node_payload_chunk_bits))
-	return unsafe { &NodePayload(payload_ptr_get(chunk, usize(idx & node_payload_chunk_mask))) }
+	chunk := payload_ptr_get(voidptr(table), uint(idx >> node_payload_chunk_bits))
+	return unsafe { &NodePayload(payload_ptr_get(chunk, uint(idx & node_payload_chunk_mask))) }
 }
 
 // node_flag_skip_ownership_drops marks a block/if/for/fn node whose scope must
@@ -340,6 +398,12 @@ pub const node_flag_freed_assignment = u8(8)
 // node_flag_borrowed_map_key marks a generated read-only map iteration whose
 // key cannot escape. The bit is shared with the assignment-only flag above.
 pub const node_flag_borrowed_map_key = u8(8)
+// node_flag_in_range_index marks an `.index` read the transform proved in range
+// (see Node.is_in_range_index()). The bit is shared with the flags above.
+pub const node_flag_in_range_index = u8(8)
+// node_flag_retained_reference marks an implicit `&temporary` retained by a field.
+// It uses the same bit on prefix nodes; the C backend must copy its backing value.
+pub const node_flag_retained_reference = u8(8)
 // node_flag_mut_builtin_pointer_param marks a source `mut p voidptr`/`byteptr`/`charptr`
 // parameter before the parser folds its mutable caller slot into the type text.
 pub const node_flag_mut_builtin_pointer_param = u8(16)
@@ -396,6 +460,72 @@ pub mut:
 	flags          u8 // node_flag_* bits; see skip_ownership_drops/is_static_type_method
 	children_count i32
 	pos            token.Pos
+	source_value   u32 // original type operand spelling; separate from the checked annotation
+}
+
+// value_text resolves original type operands, explicit call type arguments or ordinary text.
+// Value receivers keep these borrowed accessors from heap-promoting caller-local nodes.
+@[inline]
+pub fn (n Node) value_text() string {
+	// Raw text wins while a freshly constructed or rewritten node is canonicalized.
+	if n.value.len > 0 {
+		return n.value
+	}
+	if n.source_value != 0 {
+		return source_type_name(n.source_value)
+	}
+	if n.kind == .call && n.payload != 0 {
+		return node_payload_at(n.payload).call_type_args.names().join(', ')
+	}
+	return ''
+}
+
+// source_value_id returns the original operand spelling independently of its annotation.
+@[inline]
+pub fn (n Node) source_value_id() u32 {
+	if n.value.len > 0 {
+		return source_type_id(n.value)
+	}
+	return n.source_value
+}
+
+// source_value_kinds has bit `k` set for every node kind `k` whose value is a
+// type operand. All of these kinds are below 64.
+pub const source_value_kinds = u64(1) << u8(NodeKind.struct_init) | u64(1) << u8(NodeKind.assoc) |
+	u64(1) << u8(NodeKind.cast_expr) | u64(1) << u8(NodeKind.as_expr) |
+	u64(1) << u8(NodeKind.is_expr) | u64(1) << u8(NodeKind.map_init) |
+	u64(1) << u8(NodeKind.array_init) | u64(1) << u8(NodeKind.array_literal) |
+	u64(1) << u8(NodeKind.sizeof_expr) | u64(1) << u8(NodeKind.typeof_expr) |
+	u64(1) << u8(NodeKind.offsetof_expr)
+
+@[inline]
+fn (n Node) has_source_value_kind() bool {
+	return u8(n.kind) < 64 && (source_value_kinds >> u8(n.kind)) & 1 != 0
+}
+
+// set_value_text preserves indexed type operands and ordinary node text separately.
+@[inline]
+pub fn (mut n Node) set_value_text(text string) {
+	if n.source_value != 0 || n.has_source_value_kind() {
+		n.set_source_value_id(source_type_id(text))
+	} else {
+		n.value = text
+	}
+}
+
+// set_source_value_id stores an original type operand, including type-only identifiers.
+@[inline]
+pub fn (mut n Node) set_source_value_id(id u32) {
+	n.source_value = id
+	n.value = ''
+}
+
+// canonicalize_source_value indexes legacy type operands before publishing a node.
+@[inline]
+pub fn (mut n Node) canonicalize_source_value() {
+	if n.value.len > 0 && (n.source_value != 0 || n.has_source_value_kind()) {
+		n.set_source_value_id(source_type_id(n.value))
+	}
 }
 
 // typ_text resolves a node's indexed annotation at a source or emission boundary.
@@ -468,6 +598,13 @@ pub fn (n &Node) has_literal_interpolation_text() bool {
 	return (n.flags & node_flag_literal_interpolation_text) != 0
 }
 
+// is_in_range_index reports whether this array or string index read needs no
+// bounds check: its loop proves the index is in range for the indexed value.
+@[inline]
+pub fn (n &Node) is_in_range_index() bool {
+	return n.kind == .index && (n.flags & node_flag_in_range_index) != 0
+}
+
 // is_mut_builtin_pointer_param reports whether this parameter was declared as
 // `mut p voidptr`, `mut p byteptr`, or `mut p charptr` in source.
 @[inline]
@@ -501,6 +638,13 @@ pub fn (n &Node) payload_ptr() &NodePayload {
 	return node_payload_at(n.payload)
 }
 
+fn (n Node) payload_metadata() &NodePayload {
+	if n.payload == 0 {
+		return &g_canonical_comptime_payload
+	}
+	return node_payload_at(n.payload)
+}
+
 // type_text_id returns the stable u32 source-spelling identity of this annotation.
 @[inline]
 pub fn (n &Node) type_text_id() u32 {
@@ -511,7 +655,7 @@ pub fn (n &Node) type_text_id() u32 {
 @[inline]
 pub fn (n &Node) generic_params() []string {
 	if n.payload == 0 {
-		return []string{}
+		return g_empty_payload_texts
 	}
 	return node_payload_at(n.payload).generic_params
 }
@@ -521,7 +665,7 @@ pub fn (n &Node) generic_params() []string {
 @[inline]
 pub fn (n &Node) generic_constraints() []string {
 	if n.payload == 0 {
-		return []string{}
+		return g_empty_payload_texts
 	}
 	return node_payload_at(n.payload).generic_constraints.names()
 }
@@ -531,7 +675,7 @@ pub fn (n &Node) generic_constraints() []string {
 @[inline]
 pub fn (n &Node) generic_constraint_ids() []u32 {
 	if n.payload == 0 {
-		return []u32{}
+		return g_empty_source_type_ids
 	}
 	return node_payload_at(n.payload).generic_constraints.ids
 }
@@ -544,33 +688,29 @@ pub fn (n &Node) enum_backing_type_id() u32 {
 	return node_payload_at(n.payload).enum_backing_type
 }
 
+// attribute_kinds_id returns the spelling id of a field's comma-separated attribute kinds,
+// or zero when the parser did not record them.
+@[inline]
+pub fn (n &Node) attribute_kinds_id() u32 {
+	if n.payload == 0 {
+		return 0
+	}
+	return node_payload_at(n.payload).attribute_kinds
+}
+
 // set_enum_backing_type_id replaces the source storage type while preserving other metadata.
 // Generic parameter and attribute names remain separate from this source spelling identity.
 @[inline]
 pub fn (mut n Node) set_enum_backing_type_id(type_id u32) {
-	params := if n.payload == 0 {
-		[]string{}
-	} else {
-		node_payload_at(n.payload).generic_params.clone()
-	}
-	constraints := if n.payload == 0 {
-		TypeTextList{}
-	} else {
-		node_payload_at(n.payload).generic_constraints.clone()
-	}
-	debugger_types := if n.payload == 0 {
-		TypeTextList{}
-	} else {
-		node_payload_at(n.payload).debugger_value_types.clone()
-	}
-	n.payload = node_payload_with_types(params, constraints, type_id, debugger_types)
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(payload.generic_params.clone(), payload.generic_constraints.clone(), type_id, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
 }
 
 // debugger_value_type_ids returns the source type IDs ordered with debugger child expressions.
 // The immutable payload list is borrowed for read-only use.
 @[inline]
 pub fn (n &Node) debugger_value_type_ids() []u32 {
-	if n.payload == 0 || n.kind != .debugger_stmt { return []u32{} }
+	if n.payload == 0 || n.kind != .debugger_stmt { return g_empty_source_type_ids }
 	return node_payload_at(n.payload).debugger_value_types.ids
 }
 
@@ -578,17 +718,127 @@ pub fn (n &Node) debugger_value_type_ids() []u32 {
 // The input list is copied before publication, so caller mutation cannot change the payload.
 @[inline]
 pub fn (mut n Node) set_debugger_value_type_ids(type_ids []u32) {
-	params := if n.payload == 0 {
-		[]string{}
-	} else {
-		node_payload_at(n.payload).generic_params.clone()
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(payload.generic_params.clone(), payload.generic_constraints.clone(), payload.enum_backing_type, TypeTextList{ ids: type_ids.clone() }, payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// call_type_args returns the ordered source-spelling IDs of explicit generic call arguments.
+// The immutable payload list is borrowed for read-only use; call markers remain in value.
+@[inline]
+pub fn (n Node) call_type_args() []u32 {
+	if n.payload == 0 {
+		return g_empty_source_type_ids
 	}
-	constraints := if n.payload == 0 {
+	return node_payload_at(n.payload).call_type_args.ids
+}
+
+// set_call_type_args replaces explicit generic arguments while preserving other metadata.
+// The input list is copied before publication, independently of caller-owned storage.
+@[inline]
+pub fn (mut n Node) set_call_type_args(args []u32) {
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(payload.generic_params.clone(), payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), TypeTextList{ ids: args.clone() }, payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// fn_value_type_id returns the lowered source type identity, or zero when absent.
+// This metadata is independent of the node's result annotation and ordinary marker names.
+@[inline]
+pub fn (n Node) fn_value_type_id() u32 {
+	if n.payload == 0 {
+		return 0
+	}
+	return node_payload_at(n.payload).fn_value_type
+}
+
+// set_fn_value_type_id replaces the lowered source identity and preserves all other metadata.
+@[inline]
+pub fn (mut n Node) set_fn_value_type_id(type_id u32) {
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(payload.generic_params.clone(), payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), type_id, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// set_generic_params_and_fn_value_type_id replaces marker names and the lowered source identity.
+// Equal-length generic constraints and all other source metadata remain independent.
+@[inline]
+pub fn (mut n Node) set_generic_params_and_fn_value_type_id(params []string, type_id u32) {
+	payload := n.payload_metadata()
+	constraints := payload.generic_constraints
+	n.payload = node_payload_with_types(params, if constraints.ids.len == params.len {
+		constraints.clone()
+	} else {
 		TypeTextList{}
-	} else {
-		node_payload_at(n.payload).generic_constraints.clone()
+	}, payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), type_id, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// generated_variant_type_id returns the lowered source type identity, or zero when absent.
+// This metadata is independent of the node's result annotation and ordinary marker names.
+@[inline]
+pub fn (n Node) generated_variant_type_id() u32 {
+	if n.payload == 0 {
+		return 0
 	}
-	n.payload = node_payload_with_types(params, constraints, n.enum_backing_type_id(), TypeTextList{ ids: type_ids.clone() })
+	return node_payload_at(n.payload).generated_variant_type
+}
+
+// set_generated_variant_type_id replaces the lowered source identity and preserves all other metadata.
+@[inline]
+pub fn (mut n Node) set_generated_variant_type_id(type_id u32) {
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(payload.generic_params.clone(), payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, type_id, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// set_generic_params_and_generated_variant_type_id replaces marker names and the lowered source identity.
+// Equal-length generic constraints and all other source metadata remain independent.
+@[inline]
+pub fn (mut n Node) set_generic_params_and_generated_variant_type_id(params []string, type_id u32) {
+	payload := n.payload_metadata()
+	constraints := payload.generic_constraints
+	n.payload = node_payload_with_types(params, if constraints.ids.len == params.len {
+		constraints.clone()
+	} else {
+		TypeTextList{}
+	}, payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, type_id, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// mut_optional_arg_view_type_id returns the lowered source type identity, or zero when absent.
+// This metadata is independent of the node's result annotation and ordinary marker names.
+@[inline]
+pub fn (n Node) mut_optional_arg_view_type_id() u32 {
+	if n.payload == 0 {
+		return 0
+	}
+	return node_payload_at(n.payload).mut_optional_arg_view_type
+}
+
+// set_mut_optional_arg_view_type_id replaces the lowered source identity and preserves all other metadata.
+@[inline]
+pub fn (mut n Node) set_mut_optional_arg_view_type_id(type_id u32) {
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(payload.generic_params.clone(), payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, type_id, payload.attribute_kinds)
+}
+
+// set_generic_params_and_mut_optional_arg_view_type_id replaces marker names and the lowered source identity.
+// Equal-length generic constraints and all other source metadata remain independent.
+@[inline]
+pub fn (mut n Node) set_generic_params_and_mut_optional_arg_view_type_id(params []string, type_id u32) {
+	payload := n.payload_metadata()
+	constraints := payload.generic_constraints
+	n.payload = node_payload_with_types(params, if constraints.ids.len == params.len {
+		constraints.clone()
+	} else {
+		TypeTextList{}
+	}, payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, type_id, payload.attribute_kinds)
+}
+
+// has_lowered_type_metadata reports whether a payload retains an independent lowered type.
+@[inline]
+pub fn (n Node) has_lowered_type_metadata() bool {
+	if n.payload == 0 {
+		return false
+	}
+	payload := node_payload_at(n.payload)
+	return payload.fn_value_type != 0 || payload.generated_variant_type != 0
+		|| payload.mut_optional_arg_view_type != 0
 }
 
 // set_generic_params replaces this node's uncommon managed payload. The
@@ -596,29 +846,39 @@ pub fn (mut n Node) set_debugger_value_type_ids(type_ids []u32) {
 // passes that move the params to longer-lived memory rebuild the payload.
 @[inline]
 pub fn (mut n Node) set_generic_params(params []string) {
-	constraints := if n.payload == 0 {
-		TypeTextList{}
-	} else {
-		node_payload_at(n.payload).generic_constraints
-	}
+	payload := n.payload_metadata()
+	constraints := payload.generic_constraints
 	n.payload = node_payload_with_types(params, if constraints.ids.len == params.len {
 		constraints.clone()
 	} else {
 		TypeTextList{}
-	}, n.enum_backing_type_id(), TypeTextList{ ids: n.debugger_value_type_ids().clone() })
+	}, payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
 }
 
 // set_generic_params_and_constraints replaces this node's generic params and the
 // constraints they name.
 @[inline]
 pub fn (mut n Node) set_generic_params_and_constraints(params []string, constraints []string) {
-	n.payload = node_payload_with_types(params, TypeTextList.from_names(constraints), n.enum_backing_type_id(), TypeTextList{ ids: n.debugger_value_type_ids().clone() })
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(params, TypeTextList.from_names(constraints), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
+}
+
+// set_generic_params_and_constraint_ids replaces generic names and source constraint identities.
+// The constraint list is copied and independent source type metadata is preserved.
+@[inline]
+pub fn (mut n Node) set_generic_params_and_constraint_ids(params []string, constraints []u32) {
+	payload := n.payload_metadata()
+	n.payload = node_payload_with_types(params, TypeTextList{ ids: constraints.clone() }, payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
 }
 
 // FlatAst represents flat ast data used by flat.
 @[heap]
 pub struct FlatAst {
 pub mut:
+	// guard_exhaustive_match makes the transformer stop on a value that no branch
+	// of an exhaustive value `match` names. Set for the native backend.
+	guard_exhaustive_match bool
+
 	nodes           []Node
 	children        []NodeId
 	user_code_start int
@@ -689,6 +949,9 @@ pub mut:
 	// judge a warm header by the code it stands for rather than by where the
 	// cache directory happens to be.
 	cached_header_sources map[string]string
+	// cached_header_module_sources maps each of those headers to all the sources
+	// of its module: a header holds what each of them declares.
+	cached_header_module_sources map[string][]string
 	// file_node_ids records every .file node the parser creates, in creation
 	// order: (marker, trailing) pairs per source file. The trailing node's
 	// children are the file's top-level declarations, letting collect build
@@ -697,6 +960,11 @@ pub mut:
 	// or file_index_incomplete is set (a source file failed to read).
 	file_node_ids         []i32
 	file_index_incomplete bool
+	// directive_scan_ids lists, in node order, the nodes that the scans for C
+	// directives read (see index_directive_scan_nodes), and directive_scan_nodes
+	// is the node count that it was built for: 0 without an index.
+	directive_scan_ids   []i32
+	directive_scan_nodes int
 	// debugger_stmts counts the `$dbg` statements the parser created, so that
 	// a scan for them can stop once it knows there is none.
 	debugger_stmts int
@@ -721,7 +989,9 @@ pub mut:
 	// semantic/compiler caches can use compact TextId identities.
 	text_values []string
 	text_ids    map[string]TextId
-	worker_pool &workers.Pool = unsafe { nil }
+	// recent_text_ids borrows identities only; canonical storage stays in text_values.
+	recent_text_ids []TextId
+	worker_pool     &workers.Pool = unsafe { nil }
 	// contextual_anon_struct_types names the anonymous aggregates the parser
 	// synthesized to type a `struct { ... }` literal rather than to declare a field.
 	// Such a name only ever stands in for a literal whose type the context supplies, so
@@ -729,13 +999,13 @@ pub mut:
 	// themselves keep the visibility they were written with, so neither their generated
 	// names nor a type a user happened to call `AnonStruct_...` become reachable across
 	// module boundaries.
-	contextual_anon_struct_types map[string]bool
+	contextual_anon_struct_types map[u32]bool
 	// synthesized_anon_struct_types names every anonymous aggregate the parser made up,
 	// for a declaration as well as for a literal. A name matching `AnonStruct_` proves
 	// nothing on its own - a user may declare a type so named - so this is what tells
 	// the checker that an expected type really is one it may adopt a bare
 	// `struct { ... }` literal into.
-	synthesized_anon_struct_types map[string]bool
+	synthesized_anon_struct_types map[u32]bool
 	// specialized_fn_nodes identifies program-specific monomorphized function
 	// declarations appended after parsing. Module-cache cgen keeps them with main.
 	specialized_fn_nodes   map[int]bool
@@ -816,8 +1086,8 @@ pub fn FlatAst.new() FlatAst {
 		comptime_skipped_goto_labels:  map[string]bool{}
 		export_fn_names:               map[string]string{}
 		noreturn_fns:                  map[string]bool{}
-		contextual_anon_struct_types:  map[string]bool{}
-		synthesized_anon_struct_types: map[string]bool{}
+		contextual_anon_struct_types:  map[u32]bool{}
+		synthesized_anon_struct_types: map[u32]bool{}
 		source_files:                  map[int]&token.File{}
 		template_call_sites:           map[int]token.Pos{}
 		template_actions:              map[int]string{}
@@ -841,18 +1111,33 @@ pub fn FlatAst.new() FlatAst {
 }
 
 // intern_text returns the canonical AST-owned copy and stable identity of text.
+@[direct_array_access]
 pub fn (mut a FlatAst) intern_text(value string) (TextId, string) {
 	if value.len == 0 {
 		return TextId(0), ''
 	}
+	if a.recent_text_ids.len == 0 {
+		a.recent_text_ids = []TextId{len: 4096}
+	}
+	slot := source_type_recent_slot(value) & 4095
+	cached := a.recent_text_ids[slot]
+	if cached != 0 && int(cached) <= a.text_values.len {
+		canonical := a.text_values[int(cached) - 1]
+		if canonical == value {
+			return cached, canonical
+		}
+	}
 	if id := a.text_ids[value] {
+		a.recent_text_ids[slot] = id
 		return id, a.text_values[int(id) - 1]
 	}
-	canonical := value.clone()
 	id := TextId(a.text_values.len + 1)
-	a.text_values << canonical
+	// Appending the owned expression avoids another implicit string clone.
+	a.text_values << value.clone()
+	canonical := a.text_values.last()
 	a.text_ids[canonical] = id
-	return id, a.text_values.last()
+	a.recent_text_ids[slot] = id
+	return id, canonical
 }
 
 // intern_texts_from replays the source AST's compact text table into a.
@@ -878,6 +1163,8 @@ pub fn (mut a FlatAst) reserve_transform_texts(headroom int) {
 // transform into the current arena and rebuilds table backing only if it grew
 // into the disposable scope.
 pub fn (mut a FlatAst) promote_transform_texts_from(start int, scope voidptr) {
+	// Scratch storage may have been allocated in the disposable scope.
+	a.recent_text_ids = []TextId{}
 	first := if start < 0 { 0 } else { start }
 	mut rebuild := scoped_text_storage_owned(scope, a.text_values.data)
 	$if prealloc {
@@ -970,7 +1257,7 @@ pub mut:
 // passed on by reference is allocated as well, after it is zeroed whole and
 // copied: this allocates it alone and clears no more than a pass reads.
 pub fn new_text_probe_cache() &TextProbeCache {
-	mut cache := unsafe { &TextProbeCache(malloc_noscan(sizeof(TextProbeCache))) }
+	mut cache := unsafe { &TextProbeCache(malloc_noscan(int(sizeof(TextProbeCache)))) }
 	cache.reset()
 	return cache
 }
@@ -1027,8 +1314,8 @@ fn (mut a FlatAst) intern_node_texts_range_wide(start int, end int) {
 	// A slot's text and identity are read only once its nonzero pointer key
 	// matches, so the keys alone start out cleared.
 	mut probe := WideTextProbe{
-		ptrs: unsafe { &voidptr(vcalloc_noscan(isize(wide_text_probe_slots) * isize(sizeof(voidptr)))) }
-		vals: unsafe { &string(malloc_noscan(isize(wide_text_probe_slots) * isize(sizeof(string)))) }
+		ptrs: unsafe { &voidptr(vcalloc_noscan(int(wide_text_probe_slots) * int(sizeof(voidptr)))) }
+		vals: unsafe { &string(malloc_noscan(int(wide_text_probe_slots) * int(sizeof(string)))) }
 	}
 	defer {
 		// These buffers borrow the AST's canonical text; release only the scratch storage.
@@ -1040,20 +1327,21 @@ fn (mut a FlatAst) intern_node_texts_range_wide(start int, end int) {
 	for idx in first .. end {
 		// Interning grows the text tables, never the node array, so this slot stays valid.
 		mut node := &a.nodes[idx]
+		node.canonicalize_source_value()
 		node.value = a.intern_text_ptr_probed(node.value, mut probe)
 		if node.payload == 0 {
 			continue
 		}
 		payload := node.payload_ptr()
 		params := payload.generic_params
-		if params.len > 0 || payload.enum_backing_type != 0 || payload.debugger_value_types.ids.len > 0 {
+		if params.len > 0 || payload.enum_backing_type != 0 || payload.debugger_value_types.ids.len > 0 || payload.call_type_args.ids.len > 0 || payload.fn_value_type != 0 || payload.generated_variant_type != 0 || payload.mut_optional_arg_view_type != 0 {
 			// Always rebuild the payload, as intern_node_texts_one does.
 			mut canonical_params := []string{cap: params.len}
 			for item in params {
 				canonical := a.intern_text_ptr_probed(item, mut probe)
 				canonical_params << canonical
 			}
-			node.payload = node_payload_with_types(canonical_params, payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone())
+			node.payload = node_payload_with_types(canonical_params, payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
 		}
 	}
 }
@@ -1092,7 +1380,7 @@ pub fn (mut a FlatAst) intern_node_texts_range_cached(start int, end int, mut va
 	value_cache.reset()
 	type_cache.reset()
 	for idx in first .. end {
-		a.intern_node_texts_one(idx, mut value_cache.ptrs, mut value_cache.values, mut type_cache.ptrs, mut type_cache.values, mut type_cache.ids)
+		a.intern_node_texts_one(idx, mut value_cache.ptrs, mut value_cache.values)
 	}
 }
 
@@ -1105,29 +1393,40 @@ pub fn (mut a FlatAst) intern_node_texts_at(indexes []int) {
 		return
 	}
 	mut value_cache := new_text_probe_cache()
-	mut type_cache := new_text_probe_cache()
+	a.intern_node_texts_at_cached(indexes, mut value_cache)
+}
+
+// intern_node_texts_at_cached is intern_node_texts_at with the probe cache of
+// the caller, which is not emptied: a merge passes the lists of all of its
+// chunks through one cache, whose pointer keys stay valid until the chunks'
+// arenas are released, instead of allocating one for every list.
+pub fn (mut a FlatAst) intern_node_texts_at_cached(indexes []int, mut value_cache TextProbeCache) {
 	for idx in indexes {
-		a.intern_node_texts_one(idx, mut value_cache.ptrs, mut value_cache.values, mut type_cache.ptrs, mut type_cache.values, mut type_cache.ids)
+		a.intern_node_texts_one(idx, mut value_cache.ptrs, mut value_cache.values)
 	}
 }
 
-fn (mut a FlatAst) intern_node_texts_one(idx int, mut cache_ptrs [4096]voidptr, mut cache_vals [4096]string, mut type_cache_ptrs [4096]voidptr, mut type_cache_vals [4096]string, mut type_cache_ids [4096]u16) {
+// The callers index live nodes (a parsed range, or recorded merge misses), so
+// the slot needs no bounds check; the param loop is indexed for the same reason.
+@[direct_array_access]
+fn (mut a FlatAst) intern_node_texts_one(idx int, mut cache_ptrs [4096]voidptr, mut cache_vals [4096]string) {
 	// Interning grows the text tables, never the node array, so this slot stays valid.
 	mut node := &a.nodes[idx]
+	node.canonicalize_source_value()
 	node.value = a.intern_text_ptr_cached(node.value, mut cache_ptrs, mut cache_vals)
 	if node.payload == 0 {
 		return
 	}
 	payload := node.payload_ptr()
 	params := payload.generic_params
-	if params.len > 0 || payload.enum_backing_type != 0 || payload.debugger_value_types.ids.len > 0 {
+	if params.len > 0 || payload.enum_backing_type != 0 || payload.debugger_value_types.ids.len > 0 || payload.call_type_args.ids.len > 0 || payload.fn_value_type != 0 || payload.generated_variant_type != 0 || payload.mut_optional_arg_view_type != 0 {
 		// Always rebuild the payload: the params array itself may live in a
 		// stage arena even when every param string is already canonical.
 		mut canonical_params := []string{cap: params.len}
-		for item in params {
-			canonical_params << a.intern_text_ptr_cached(item, mut cache_ptrs, mut cache_vals)
+		for index in 0 .. params.len {
+			canonical_params << a.intern_text_ptr_cached(params[index], mut cache_ptrs, mut cache_vals)
 		}
-		node.payload = node_payload_with_types(canonical_params, payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone())
+		node.payload = node_payload_with_types(canonical_params, payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
 	}
 }
 
@@ -1276,20 +1575,24 @@ pub fn node_kind_from_id(id int) NodeKind {
 // add_val updates add val state for FlatAst.
 pub fn (mut a FlatAst) add_val(kind NodeKind, value string) NodeId {
 	id := NodeId(a.nodes.len)
-	a.nodes << Node{
+	mut node := Node{
 		kind:  kind
 		value: value
 	}
+	node.canonicalize_source_value()
+	a.nodes << node
 	return id
 }
 
 // add_val_id updates add val id state for FlatAst.
 pub fn (mut a FlatAst) add_val_id(kind_id int, value string) NodeId {
 	id := NodeId(a.nodes.len)
-	a.nodes << Node{
+	mut node := Node{
 		kind:  node_kind_from_id(kind_id)
 		value: value
 	}
+	node.canonicalize_source_value()
+	a.nodes << node
 	return id
 }
 
@@ -1300,6 +1603,7 @@ pub fn (mut a FlatAst) add_val_id(kind_id int, value string) NodeId {
 pub fn (n Node) with_shifted_children(shift i32) Node {
 	return Node{
 		value:          n.value
+		source_value:   n.source_value
 		typ:            n.typ
 		payload:        n.payload
 		pos:            n.pos
@@ -1316,6 +1620,7 @@ pub fn (n Node) with_shifted_children(shift i32) Node {
 pub fn (n Node) with_pos(pos token.Pos) Node {
 	return Node{
 		value:          n.value
+		source_value:   n.source_value
 		typ:            n.typ
 		payload:        n.payload
 		pos:            pos
@@ -1330,22 +1635,19 @@ pub fn (n Node) with_pos(pos token.Pos) Node {
 
 // clone_owned returns a deep copy whose managed text and payload survive scoped arenas.
 pub fn (n Node) clone_owned() Node {
+	payload := n.payload_metadata()
 	mut params := []string{cap: n.generic_params().len}
 	for param in n.generic_params() {
 		params << param.clone()
 	}
-	constraints := if n.payload == 0 {
-		TypeTextList{}
-	} else {
-		node_payload_at(n.payload).generic_constraints.clone()
-	}
 	return Node{
 		value:          n.value.clone()
+		source_value:   n.source_value
 		typ:            n.typ
 		payload:        if n.payload == canonical_comptime_type_payload {
 			canonical_comptime_type_payload
 		} else {
-			node_payload_with_types(params, constraints, n.enum_backing_type_id(), TypeTextList{ ids: n.debugger_value_type_ids().clone() })
+			node_payload_with_types(params, payload.generic_constraints.clone(), payload.enum_backing_type, payload.debugger_value_types.clone(), payload.call_type_args.clone(), payload.fn_value_type, payload.generated_variant_type, payload.mut_optional_arg_view_type, payload.attribute_kinds)
 		}
 		pos:            n.pos
 		children_start: n.children_start
@@ -1359,18 +1661,29 @@ pub fn (n Node) clone_owned() Node {
 
 // add_node updates add node state for FlatAst.
 pub fn (mut a FlatAst) add_node(node Node) NodeId {
+	if node.value.len > 0 && (node.source_value != 0 || node.has_source_value_kind()) {
+		return a.add_canonicalized_node(node)
+	}
 	id := NodeId(a.nodes.len)
-	mut stored := node
 	if a.nodes.len < a.nodes.cap {
 		unsafe {
-			mut slot := &Node(&u8(a.nodes.data) + usize(a.nodes.len) * sizeof(Node))
-			*slot = stored
+			mut slot := &Node(&u8(a.nodes.data) + uint(a.nodes.len) * sizeof(Node))
+			*slot = node
 			a.nodes.len++
 		}
 		return id
 	}
-	a.nodes << stored
+	a.nodes << node
 	return id
+}
+
+// add_canonicalized_node keeps the legacy operand copy off the immutable append path.
+@[noinline]
+fn (mut a FlatAst) add_canonicalized_node(node Node) NodeId {
+	mut canonical := node
+	canonical.canonicalize_source_value()
+	// Canonicalization clears value, so this enters the immutable append path once.
+	return a.add_node(canonical)
 }
 
 // child_count converts a dynamic child count to Node's compact storage type.
@@ -1390,7 +1703,7 @@ pub fn (mut a FlatAst) begin_children() int {
 pub fn (mut a FlatAst) add_child(id NodeId) {
 	if a.children.len < a.children.cap {
 		unsafe {
-			mut slot := &NodeId(&u8(a.children.data) + usize(a.children.len) * sizeof(NodeId))
+			mut slot := &NodeId(&u8(a.children.data) + uint(a.children.len) * sizeof(NodeId))
 			*slot = id
 			a.children.len++
 		}
@@ -1400,10 +1713,12 @@ pub fn (mut a FlatAst) add_child(id NodeId) {
 }
 
 // child supports child handling for FlatAst.
+// Array lengths are never negative, so one unsigned comparison rejects both a
+// negative index and one at or past the end.
 @[direct_array_access; inline]
 pub fn (a &FlatAst) child(node &Node, index int) NodeId {
 	child_index := node.children_start + index
-	if index < 0 || index >= node.children_count || child_index < 0 || child_index >= a.children.len {
+	if u64(index) >= u64(node.children_count) || u64(child_index) >= u64(a.children.len) {
 		return empty_node
 	}
 	// Bounds are checked above; avoid a second array bounds check on this hot path.
@@ -1414,7 +1729,7 @@ pub fn (a &FlatAst) child(node &Node, index int) NodeId {
 @[direct_array_access; inline]
 pub fn (a &FlatAst) child_node(node &Node, index int) &Node {
 	id := a.child(node, index)
-	if int(id) < 0 || int(id) >= a.nodes.len {
+	if u64(int(id)) >= u64(a.nodes.len) {
 		return &empty_node_value
 	}
 	// Bounds are checked above; avoid a second array bounds check on this hot path.
@@ -1424,7 +1739,7 @@ pub fn (a &FlatAst) child_node(node &Node, index int) &Node {
 // node supports node handling for FlatAst.
 @[direct_array_access; inline]
 pub fn (a &FlatAst) node(id NodeId) &Node {
-	if int(id) < 0 || int(id) >= a.nodes.len {
+	if u64(int(id)) >= u64(a.nodes.len) {
 		return &empty_node_value
 	}
 	// Bounds are checked above; avoid a second array bounds check on this hot path.
@@ -1453,8 +1768,8 @@ pub fn (a &FlatAst) print_tree(id NodeId, indent int) {
 		prefix += '  '
 	}
 	mut info := '${node.kind}'
-	if node.value.len > 0 {
-		info += ' "${node.value}"'
+	if node.value_text().len > 0 {
+		info += ' "${node.value_text()}"'
 	}
 	if node.op != .none {
 		info += ' op=${node.op}'

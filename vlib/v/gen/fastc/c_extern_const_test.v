@@ -15,13 +15,13 @@ fn test_fastc_explicit_pthread_helpers_keep_the_native_header_ownership() {
 @[c_extern]
 fn C.v3_pthread_zero() C.pthread_t
 @[c_extern]
-fn C.v3_pthread_create(worker &C.pthread_t, stack_size usize, start_routine fn (voidptr) voidptr, arg voidptr) int
+fn C.v3_pthread_create(worker &C.pthread_t, stack_size uint, start_routine fn (voidptr) voidptr, arg voidptr) int
 @[c_extern]
 fn C.v3_pthread_is_current(worker C.pthread_t) int
 @[c_extern]
 fn C.unrelated_native_hook(value voidptr) int
 ', 'pthread_c_extern.c.v', FastcSourceHeader{ module_name: 'main' }, prefs, []int{},
-		map[string]bool{}, flat.TypeTextBindings{}, map[string]bool{}, mut functions) or {
+		map[u32]bool{}, flat.TypeTextBindings{}, map[string]bool{}, mut functions) or {
 		panic(err)
 	}
 	declarations := fastc_c_extern_prototypes(functions)
@@ -70,7 +70,7 @@ fn test_fastc_c_extern_preserves_const_parameter_names() {
 fn C.renameat(old_directory i32, const_old_path &char, new_directory i32, const_new_path &char) i32
 @[c_extern]
 fn C.const_pair(const_left &char, right &char)
-', 'const_c_extern.v', header, prefs, []int{}, map[string]bool{}, flat.TypeTextBindings{},
+', 'const_c_extern.v', header, prefs, []int{}, map[u32]bool{}, flat.TypeTextBindings{},
 		map[string]bool{}, mut functions) or { panic(err) }
 	declarations := fastc_c_extern_prototypes(functions)
 	assert declarations.contains('extern i32 renameat(i32, const char*, i32, const char*);'), declarations
@@ -111,7 +111,12 @@ fn answer() int { return C.fastc_native_answer() }
 fn main() { println(answer()) }
 ') or { panic(err) }
 	program := os.join_path(root, 'program')
-	build := cmdexec.run(@VEXE, ['-b', 'fastc', '-nocache', '-o', program, root])
+	// The outer GCC/UBSan runner's VFLAGS must not select an unsupported FastC parser compiler.
+	// Keep the nested FastC build and all of its runtime assertions active.
+	build := cmdexec.run_in_merged_with_env(@VEXE, ['-b', 'fastc', '-nocache', '-o', program, root], @VEXEROOT, {
+		'VFLAGS':  ''
+		'VOSARGS': ''
+	})
 	assert build.exit_code == 0, build.output
 	run := cmdexec.run(program, [])
 	assert run.exit_code == 0, run.output

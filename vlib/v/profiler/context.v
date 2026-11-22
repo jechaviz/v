@@ -33,7 +33,7 @@ pub const default_allocator = Allocator{
 }
 
 fn default_alloc(size int, ctx voidptr) voidptr {
-	return unsafe { C.malloc(usize(size)) }
+	return unsafe { C.malloc(uint(size)) }
 }
 
 fn default_free(ptr voidptr, ctx voidptr) {
@@ -41,7 +41,7 @@ fn default_free(ptr voidptr, ctx voidptr) {
 }
 
 fn default_realloc(ptr voidptr, new_size int, ctx voidptr) voidptr {
-	return unsafe { C.realloc(ptr, usize(new_size)) }
+	return unsafe { C.realloc(ptr, uint(new_size)) }
 }
 
 // User code calls these - they use the current allocator implicitly
@@ -58,11 +58,13 @@ pub fn realloc(ptr voidptr, new_size int) voidptr {
 	return profiler_context.allocator.realloc_fn(ptr, new_size, profiler_context.allocator.ctx)
 }
 
-// Scoped allocator helper - saves and restores the allocator
+// push_allocator is a scoped allocator helper, which saves and restores the allocator.
 // Usage:
-//   old := profiler.push_allocator(my_allocator)
-//   defer { profiler.pop_allocator(old) }
-//   // ... all allocations here use my_allocator
+// ```v ignore
+// old := profiler.push_allocator(my_allocator)
+// defer { profiler.pop_allocator(old) }
+// // ... all allocations here use my_allocator
+// ```
 pub fn push_allocator(a Allocator) Allocator {
 	old := profiler_context.allocator
 	profiler_context.allocator = a

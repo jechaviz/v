@@ -47,18 +47,18 @@ $cases = @(
 $surface = @(
     [pscustomobject]@{
         Path = 'vlib/x/multiwindow/service_native_win32_contract_red_test.v'
-		Hash = 'a67fe2c406bfee3a67db212679e0157a5474c1859e0971b80b3f2609f5a67664'
+		Hash = 'd394e8641ec422f354de0c611a57a3b86bf0b38ca7691cb2771cb5a00cafde70'
     }
     [pscustomobject]@{
         Path = 'vlib/gg/multiwindow_win32_public_services_contract_windows_test.v'
-        Hash = 'c42841ea38453a4e9041c940b73e4621ee093f82338da47adb936a094b2b09a2'
+        Hash = 'aae9e07b56175987fb94f794380c1bf0b36c53fb7ef8c7e77efc423879b43234'
     }
     [pscustomobject]@{
         Path = 'vlib/x/multiwindow/event_sequence_exhaustion_test.v'
         Hash = 'caa2c020d0d5ea50a57e8949af7f7353e82c18949edbfe226c0855f5c1bd4533'
     }
 )
-$knownCompositeSha256 = '1567c7a3a81d6a7cfe14ec231fd1f138e2fb7b116a3a944a30acd51c93f40e69'
+$knownCompositeSha256 = 'd0d7a9b22f096fe0b2ca9946528869c078768307f6ea946b6c3831838f736ad6'
 
 function Get-W3TextSha256 {
     param(

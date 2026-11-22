@@ -30,7 +30,7 @@ fn (mut b Builder) preserve_sum_guard(id flat.NodeId, truth bool) {
 		return
 	}
 	if node.kind == .is_expr && truth && node.children_count > 0 {
-		b.preserve_sum_variant(b.a.child(&node, 0), flat.source_type_id(node.value), 0)
+		b.preserve_sum_variant(b.a.child(&node, 0), node.source_value_id(), 0)
 		return
 	}
 	if node.kind != .infix || node.children_count < 2 {
@@ -66,7 +66,7 @@ fn (b &Builder) sum_guard_binding_addr(expr_id flat.NodeId) ?ValueID {
 	for b.valid_node_id(current) {
 		expr := b.a.nodes[int(current)]
 		if expr.kind == .ident {
-			return b.vars[expr.value] or { return none }
+			return b.vars.get(expr.value_text()) or { return none }
 		}
 		if (expr.kind == .paren || (expr.kind == .prefix && expr.op == .mul))
 			&& expr.children_count > 0 {
@@ -87,14 +87,13 @@ fn (mut b Builder) preserve_sum_variant(expr_id flat.NodeId, variant_name_id u32
 	}
 	sum_type := b.sum_storage_type(addr) or { return }
 	sum_name_source_id := b.sum_name_for_type_id(sum_type) or { return }
-	sum_name := flat.source_type_name(sum_name_source_id)
 	if variant_name_id != 0 {
 		if variant_source_id := b.find_sum_variant(sum_name_source_id, variant_name_id) {
 			b.sum_guard_variants[addr] = variant_source_id
 		}
 		return
 	}
-	variants := b.sum_type_variants.type_ids(sum_name) or { return }
+	variants := b.sum_type_variants.type_ids(sum_name_source_id) or { return }
 	if tag > 0 && tag <= variants.len {
 		b.sum_guard_variants[addr] = variants[tag - 1]
 	}

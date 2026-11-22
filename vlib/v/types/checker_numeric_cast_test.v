@@ -82,8 +82,8 @@ fn test_numeric_literal_cast_retains_generic_target_declaration_validation() {
 	cast := a.add_node(flat.Node{ kind: .cast_expr, value: 'Choice', children_start: children, children_count: 1 })
 	mut tc := TypeChecker.new(&a)
 	tc.diagnose_unknown_calls = true
-	tc.sum_types.set('Choice', ['int'])
-	tc.sum_generic_params['Choice'] = ['T']
+	tc.sum_types.set(flat.source_type_id('Choice'), ['int'])
+	tc.sum_generic_params[flat.source_type_id('Choice')] = generic_param_ids(['T'])
 	tc.check_cast_expr(cast, *a.node(cast))
 	assert tc.errors.len == 1, tc.errors.str()
 	assert tc.errors[0].msg == 'generic sumtype `Choice` must specify type parameter, e.g. Choice[int]'
@@ -98,13 +98,15 @@ fn test_numeric_literal_cast_keeps_builtin_spelling_metadata_behavior() {
 	for sum_type in [true, false] {
 		mut tc := TypeChecker.new(&a)
 		tc.diagnose_unknown_calls = true
-		tc.type_aliases.set_id('u64', flat.source_type_i8)
+		tc.type_aliases.set_id(flat.source_type_id('u64'), flat.source_type_i8)
 		if sum_type {
-			tc.sum_generic_params['u64'] = ['T']
+			tc.sum_generic_params[flat.source_type_id('u64')] = generic_param_ids(['T'])
 		} else {
-			tc.interface_generic_params['u64'] = ['T']
+			tc.interface_generic_params[flat.source_type_id('u64')] = generic_param_ids(['T'])
 		}
-		assert (tc.bare_generic_decl_type_name('u64') or { panic('missing generic declaration') }) == 'u64'
+		assert (tc.bare_generic_decl_type_name_id(flat.source_type_u64) or {
+			panic('missing generic declaration')
+		}) == flat.source_type_u64
 		assert tc.qualify_name('u64') == 'u64'
 		assert tc.parse_type(flat.source_type_u64).name() == 'u64'
 		tc.check_cast_expr(cast, *a.node(cast))
@@ -130,4 +132,56 @@ fn test_numeric_literal_cast_retains_checked_literal_wrapper_types() {
 	tc.register_synth_type(literal, Type(OptionType{ base_type: builtin_int_type }))
 	tc.check_cast_expr(cast, *a.node(cast))
 	assert tc.errors.any(it.msg == 'cannot type cast an Option'), tc.errors.str()
+}
+
+// Both canonical payloads and legacy raw overrides must keep the spelling that
+// controls pointer-cast diagnostics, even when semantic targets are equivalent.
+fn test_string_pointer_cast_keeps_source_payload_and_raw_override_diagnostics() {
+	mut a := flat.FlatAst.new()
+	child_id := a.add_node(flat.Node{ kind: .ident, value: 's' })
+	for spelling in ['voidptr', 'byteptr', 'charptr'] {
+		mut tc := TypeChecker.new(&a)
+		// These synthetic nodes have no source positions, so opt in to diagnostics.
+		tc.diagnose_unknown_calls = true
+		target_id := flat.source_type_id(spelling)
+		node := flat.Node{ kind: .cast_expr, source_value: target_id }
+		target := *tc.parse_type(target_id)
+		assert tc.check_cast_from_string(child_id, node, child_id, builtin_string_type, target)
+		expected := 'cannot cast string to `${spelling}`${if spelling == 'voidptr' {
+			''
+		} else {
+			' outside `unsafe`'
+		}}, use ${spelling}(s.str) instead'
+		assert tc.errors.len == 1, tc.errors.str()
+		assert tc.errors[0].msg == expected, tc.errors.str()
+	}
+	mut tc := TypeChecker.new(&a)
+	tc.diagnose_unknown_calls = true
+	node := flat.Node{ kind: .cast_expr, value: 'charptr', source_value: flat.source_type_voidptr }
+	target := *tc.parse_type(flat.source_type_charptr)
+	assert tc.check_cast_from_string(child_id, node, child_id, builtin_string_type, target)
+	assert tc.errors.len == 1, tc.errors.str()
+	assert tc.errors[0].msg == 'cannot cast string to `charptr` outside `unsafe`, use charptr(s.str) instead', tc.errors.str()
+}
+
+fn test_string_pointer_cast_diagnostics_from_parsed_source() {
+	tc := numeric_cast_checker('string_pointers', "module main
+fn main() {
+ s := 'text'
+ _ = voidptr(s)
+ _ = byteptr(s)
+ _ = charptr(s)
+ unsafe {
+  _ = byteptr(s)
+  _ = charptr(s)
+ }
+}
+")
+	assert tc.errors.map(it.msg) == [
+		'cannot cast string to `voidptr`, use voidptr(s.str) instead',
+		'cannot cast string to `byteptr` outside `unsafe`, use byteptr(s.str) instead',
+		'cannot cast string to `charptr` outside `unsafe`, use charptr(s.str) instead',
+		'cannot cast string to `byteptr`, use byteptr(s.str) instead',
+		'cannot cast string to `charptr`, use charptr(s.str) instead',
+	], tc.errors.str()
 }

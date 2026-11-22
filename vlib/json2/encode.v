@@ -36,7 +36,7 @@ mut:
 	level  int
 	prefix string
 
-	output strings.Builder = strings.new_builder(2048)
+	output strings.Builder = strings.new_builder(128)
 }
 
 // encode encodes a value as JSON, or JSON5 with `json5: true`.
@@ -104,10 +104,10 @@ fn (mut encoder Encoder) encode_value[T](val T) {
 		encoder.encode_number(i32(val))
 	} $else $if T.unaliased_typ is i64 {
 		encoder.encode_number(i64(val))
-	} $else $if T.unaliased_typ is usize {
-		encoder.encode_number(usize(val))
 	} $else $if T.unaliased_typ is isize {
-		encoder.encode_number(isize(val))
+		encoder.encode_number(i64(val))
+	} $else $if T.unaliased_typ is uint {
+		encoder.encode_number(uint(val))
 	} $else $if T.unaliased_typ is f32 {
 		encoder.encode_number(f32(val))
 	} $else $if T.unaliased_typ is f64 {
@@ -363,7 +363,7 @@ fn (mut encoder Encoder) encode_boolean(val bool) {
 @[manualfree]
 fn (mut encoder Encoder) encode_number[T](val T) {
 	$if T is $int {
-		$if T is u8 || T is u16 || T is u32 || T is u64 || T is usize {
+		$if T is u8 || T is u16 || T is u32 || T is u64 || T is uint {
 			encoder.output.write_u_decimal(u64(val))
 		} $else {
 			encoder.output.write_decimal(i64(val))
@@ -467,7 +467,8 @@ fn (mut encoder Encoder) encode_map[K, T](val map[K]T) {
 				unsafe { key.free() }
 			}
 		}
-		unsafe { source_keys.free() }
+		raw_source_keys := unsafe { &array(&source_keys) }
+		unsafe { raw_source_keys.free() }
 	}
 	mut keys := []EncoderMapKey[K]{cap: val.len}
 	defer {

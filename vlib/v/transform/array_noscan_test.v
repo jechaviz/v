@@ -6,14 +6,14 @@ import v.types
 fn test_array_new_selects_noscan_for_scalar_elements() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('ScalarAlias', flat.source_type_f64)
-	tc.type_aliases.set_id('ScalarAliasChain', flat.source_type_id('ScalarAlias'))
+	tc.type_aliases.set_id(flat.source_type_id('ScalarAlias'), flat.source_type_f64)
+	tc.type_aliases.set_id(flat.source_type_id('ScalarAliasChain'), flat.source_type_id('ScalarAlias'))
 	mut t := new_transformer(mut a, &tc, {
 		'main': true
 	})
 	len_expr := t.make_int_literal(3)
 	cap_expr := t.make_int_literal(7)
-	for elem_type in ['f64', 'f32', 'int', 'u8', 'bool', 'char', 'rune', 'isize', 'usize', 'ScalarAlias',
+	for elem_type in ['f64', 'f32', 'int', 'u8', 'bool', 'char', 'rune', 'uint', 'ScalarAlias',
 		'ScalarAliasChain', '?f64'] {
 		id := t.make_array_new_call(flat.source_type_id(elem_type), len_expr, cap_expr)
 		call := a.nodes[int(id)]
@@ -24,7 +24,7 @@ fn test_array_new_selects_noscan_for_scalar_elements() {
 		assert a.child(&call, 1) == len_expr
 		assert a.child(&call, 2) == cap_expr
 		assert a.child_node(&call, 3).kind == .sizeof_expr
-		assert a.child_node(&call, 3).value == elem_type
+		assert a.child_node(&call, 3).source_value_id() == flat.source_type_id(elem_type)
 	}
 	assert t.used_fns['__new_array_noscan']
 	enum_type := types.Type(types.Enum{ name_id: flat.source_type_id('ScalarEnum') })
@@ -34,8 +34,8 @@ fn test_array_new_selects_noscan_for_scalar_elements() {
 fn test_array_new_keeps_pointer_bearing_and_unknown_elements_scanned() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
-	tc.type_aliases.set_id('PointerAlias', flat.source_type_id('&f64'))
-	tc.structs['PointerValue'] = [types.StructField{
+	tc.type_aliases.set_id(flat.source_type_id('PointerAlias'), flat.source_type_id('&f64'))
+	tc.structs[flat.source_type_id('PointerValue')] = [types.StructField{
 		name: 'pointer'
 		typ:  *tc.parse_type(flat.source_type_id('&f64'))
 	}]
@@ -55,7 +55,7 @@ fn test_array_new_keeps_pointer_bearing_and_unknown_elements_scanned() {
 		} else {
 			elem_type
 		}
-		assert a.child_node(&call, 1).value == expected_size_type
+		assert a.child_node(&call, 1).source_value_id() == flat.source_type_id(expected_size_type)
 		assert a.child(&call, 2) == len_expr
 		assert a.child(&call, 3) == cap_expr
 	}

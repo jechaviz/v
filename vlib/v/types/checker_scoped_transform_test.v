@@ -197,7 +197,15 @@ fn test_rebuild_scoped_transform_signatures_and_suffix_index_after_growth() {
 		assert !signature_map_storage_owned_by_scope(scope, specialized_rebuilt)
 		assert !signature_map_storage_owned_by_scope(scope, suffix_rebuilt)
 		unsafe { prealloc_scope_free_after(scope) }
+		assert !tc.transform_signatures_changed()
+		// Completed publication leaves ordinary signature registration unlogged.
+		tc.register_generated_fn_param_types('generated.ordinary', [Type(int_)])
+		assert tc.transform_signature_names_log.len == 0
+		assert tc.fn_param_types_for_name('generated.ordinary').len == 1
+		// A later transform publication must start a fresh log in live storage.
+		tc.ensure_private_transform_signatures()
 		tc.register_generated_fn_param_types('generated.after_scope', [Type(int_)])
+		assert tc.transform_signatures_changed()
 		assert tc.transform_signature_names_log == ['generated.after_scope']
 
 		for idx in [0, 2048, 4095] {
@@ -280,14 +288,14 @@ fn test_type_identity_is_shared_by_semantic_worker_views() {
 fn test_struct_fields_for_type_keeps_materialized_generic_fields_after_template_erasure() {
 	a := flat.FlatAst.new()
 	mut tc := TypeChecker.new(&a)
-	tc.structs['Box'] = [StructField{ name: 'template_only', typ: *tc.parse_type(flat.source_type_id('bool')) }]
-	tc.structs['Box[int]'] = [StructField{ name: 'value', typ: *tc.parse_type(flat.source_type_id('int')), is_mut: true }]
+	tc.structs[flat.source_type_id('Box')] = [StructField{ name: 'template_only', typ: *tc.parse_type(flat.source_type_id('bool')) }]
+	tc.structs[flat.source_type_id('Box[int]')] = [StructField{ name: 'value', typ: *tc.parse_type(flat.source_type_id('int')), is_mut: true }]
 	before := tc.struct_fields_for_type(flat.source_type_id('Box[int]'))
 	assert before.len == 1
 	assert before[0].name == 'value'
 	assert before[0].typ.name() == 'int'
 	assert before[0].is_mut
-	tc.structs.delete('Box')
+	tc.structs.delete(flat.source_type_id('Box'))
 	after := tc.struct_fields_for_type(flat.source_type_id('Box[int]'))
 	assert after.len == 1
 	assert after[0].name == 'value'

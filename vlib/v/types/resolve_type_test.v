@@ -2,6 +2,35 @@ module types
 
 import v.flat
 
+fn test_aliased_local_callback_return_type_precedes_named_function() {
+	mut a := flat.FlatAst.new()
+	callee := a.add_val(.ident, 'h')
+	children_start := a.begin_children()
+	a.add_child(callee)
+	call := a.add_node(flat.Node{
+		kind:           .call
+		children_start: children_start
+		children_count: 1
+	})
+	mut tc := TypeChecker.new(&a)
+	tc.cur_module = 'callbacks'
+	tc.fn_ret_types['h'] = builtin_string_type
+	callback := Type(FnType{ return_type: builtin_int_type })
+	alias := Type(Alias{ name_id: flat.source_type_id('callbacks.Handler'), base_type: callback })
+	for typ in [callback, alias, Type(Pointer{ base_type: callback }),
+		Type(Pointer{ base_type: alias }),
+		Type(Alias{ name_id: flat.source_type_id('callbacks.Nested'), base_type: alias })] {
+		tc.cur_scope.insert('h', typ)
+		assert tc.resolve_type(call) == builtin_int_type
+	}
+	for typ in [builtin_int_type, Type(Pointer{ base_type: builtin_int_type }),
+		Type(OptionType{ base_type: callback }),
+		Type(Alias{ name_id: flat.source_type_id('callbacks.Number'), base_type: builtin_int_type })] {
+		tc.cur_scope.insert('h', typ)
+		assert tc.resolve_type(call) == builtin_string_type
+	}
+}
+
 fn integer_widen_cast(mut a flat.FlatAst, typ string) flat.NodeId {
 	value := a.add_node(flat.Node{ kind: .int_literal, value: '1' })
 	children_start := a.begin_children()
@@ -134,7 +163,7 @@ fn test_infix_primitive_keeps_alias_operator_and_primitive_fallback() {
 	mut a := flat.FlatAst.new()
 	mut tc := TypeChecker.new(&a)
 	alias := Type(Alias{ name_id: flat.source_type_id('Count'), base_type: Type(u64_) })
-	tc.type_aliases.set_id('Count', flat.source_type_u64)
+	tc.type_aliases.set_id(flat.source_type_id('Count'), flat.source_type_u64)
 	tc.fn_ret_types['Count.+'] = alias
 	tc.fn_param_types['Count.+'] = [alias, alias]
 	signature := tc.infix_operator_signature(.plus, alias) or { panic('missing alias operator') }
@@ -151,8 +180,8 @@ fn test_infix_primitive_keeps_alias_operator_and_primitive_fallback() {
 fn test_infix_primitive_keeps_generic_struct_phantom_and_concrete_operators() {
 	mut a := flat.FlatAst.new()
 	mut tc := TypeChecker.new(&a)
-	tc.structs['Box'] = []StructField{}
-	tc.struct_generic_params['Box'] = ['T']
+	tc.structs[flat.source_type_id('Box')] = []StructField{}
+	tc.struct_generic_params[flat.source_type_id('Box')] = generic_param_ids(['T'])
 	tc.fn_ret_types['Box[T].+'] = Type(Struct{ name_id: flat.source_type_id('Box') })
 	tc.fn_ret_type_texts.set_id('Box[T].+', flat.source_type_id('Box[T]'))
 	tc.fn_param_types['Box[T].+'] = [
@@ -176,13 +205,13 @@ fn test_infix_primitive_keeps_generic_owner_metadata_candidates() {
 		mut tc := TypeChecker.new(&a)
 		tc.cur_module = 'dep'
 		tc.cur_file = '/tmp/primitive_infix.v'
-		tc.struct_generic_params[owner] = ['T']
-		tc.structs[owner] = []StructField{}
+		tc.struct_generic_params[flat.source_type_id(owner)] = generic_param_ids(['T'])
+		tc.structs[flat.source_type_id(owner)] = []StructField{}
 		if owner != 'u64' {
-			tc.structs['other.Number'] = []StructField{}
+			tc.structs[flat.source_type_id('other.Number')] = []StructField{}
 			tc.file_imports_by_file[tc.cur_file] = &FileImportInfo{
 				selective_imports: {
-					'u64': ['other.Number']
+					flat.source_type_u64: [flat.source_type_id('other.Number')]
 				}
 			}
 		}
@@ -201,9 +230,9 @@ fn test_infix_primitive_keeps_generic_alias_redirect_metadata() {
 		mut a := flat.FlatAst.new()
 		mut tc := TypeChecker.new(&a)
 		tc.cur_module = 'dep'
-		tc.type_aliases.set_id(alias_key, flat.source_type_id('Box[int]'))
-		tc.struct_generic_params['Box'] = ['T']
-		tc.structs['Box'] = []StructField{}
+		tc.type_aliases.set_id(flat.source_type_id(alias_key), flat.source_type_id('Box[int]'))
+		tc.struct_generic_params[flat.source_type_id('Box')] = generic_param_ids(['T'])
+		tc.structs[flat.source_type_id('Box')] = []StructField{}
 		tc.fn_ret_types['Box[T].+'] = Type(u64_)
 		tc.fn_param_types['Box[T].+'] = [Type(u64_), Type(u64_)]
 		if alias_key == 'dep.u64' {

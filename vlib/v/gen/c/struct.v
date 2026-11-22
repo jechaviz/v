@@ -7,6 +7,10 @@ import v.pref
 import v.types { unalias_type }
 import strings
 
+const struct_init_option_source_type = flat.source_type_id('__v_option')
+const struct_init_union_source_type = flat.source_type_id('union')
+const cgen_embed_file_data_source_type = flat.source_type_id('embed_file.EmbedFileData')
+
 struct PromotedStructInitField {
 	root       string
 	root_type  u32
@@ -33,7 +37,7 @@ fn c_field_name(name string) string {
 // V fields still use the normal identifier mangling, even through aliases.
 fn (g &FlatGen) field_c_name(owner &types.Type, field string) string {
 	base := cgen_unalias_unwrap_all_pointers(owner)
-	if base is types.Struct && base.name().starts_with('C.') {
+	if base is types.Struct && flat.source_type_query(base.source_type_id()).has(.c_prefix) {
 		return if field.starts_with('@') { field[1..] } else { field }
 	}
 	return g.cname(field)
@@ -42,7 +46,7 @@ fn (g &FlatGen) field_c_name(owner &types.Type, field string) string {
 // init_field_c_name resolves initializer owners so C members retain their spelling.
 fn (g &FlatGen) init_field_c_name(owner_id u32, field string) string {
 	base := cgen_unalias_unwrap_all_pointers(g.tc.parse_type(owner_id))
-	if base is types.Struct && base.name().starts_with('C.') {
+	if base is types.Struct && flat.source_type_query(base.source_type_id()).has(.c_prefix) {
 		return if field.starts_with('@') { field[1..] } else { field }
 	}
 	return c_field_name(field)
@@ -56,9 +60,7 @@ fn (g &FlatGen) init_field_c_name(owner_id u32, field string) string {
 // zeroed array/map metadata). Falls back to the given key for non-generic structs.
 fn (g &FlatGen) struct_init_fields_key(type_name_id u32, fallback_id u32) u32 {
 	if inst_source_id := g.generic_struct_init_instance_name(type_name_id) {
-		inst := flat.source_type_name(inst_source_id)
-
-		if inst in g.tc.structs {
+		if inst_source_id in g.tc.structs {
 			return inst_source_id
 		}
 	}
@@ -66,24 +68,24 @@ fn (g &FlatGen) struct_init_fields_key(type_name_id u32, fallback_id u32) u32 {
 	// fallback. Otherwise `sgl_like.Context = C.sgl_context` can borrow omitted
 	// defaults from an unrelated imported `gg.Context`.
 	if info := g.find_struct_decl(type_name_id) {
-		if info.full_name_text() in g.tc.structs {
+		if info.full_name in g.tc.structs {
 			// A main-module type is bare-keyed (`full_name == short`); keep the
 			// explicit `main.` qualifier so downstream field lookups resolve to it
 			// rather than a same-named imported struct.
-			if flat.source_type_name(type_name_id).starts_with('main.') && !flat.source_type_shape(info.full_name).has(.dotted) {
+			if flat.source_type_query(type_name_id).has(.main_prefix) && !flat.source_type_shape(info.full_name).has(.dotted) {
 				return type_name_id
 			}
 			return info.full_name
 		}
 	}
-	if flat.source_type_name(fallback_id) in g.tc.structs {
+	if fallback_id in g.tc.structs {
 		return fallback_id
 	}
 	if flat.source_type_shape(type_name_id).has(.bracketed) {
 		ct := g.tc.c_type(g.tc.parse_type(type_name_id))
-		for candidate, _ in g.tc.structs {
-			if g.tc.c_type(g.tc.parse_type(flat.source_type_id(candidate))) == ct {
-				return flat.source_type_id(candidate)
+		for registry_candidate_id, _ in g.tc.structs {
+			if g.tc.c_type(g.tc.parse_type(registry_candidate_id)) == ct {
+				return registry_candidate_id
 			}
 		}
 	}
@@ -91,8 +93,7 @@ fn (g &FlatGen) struct_init_fields_key(type_name_id u32, fallback_id u32) u32 {
 }
 
 fn (g &FlatGen) struct_init_lookup_type_name(type_name_id u32) u32 {
-	type_name := flat.source_type_name(type_name_id)
-	if type_name.contains('[') {
+	if flat.source_type_shape(type_name_id).has(.bracketed) {
 		return type_name_id
 	}
 	typ := g.tc.parse_type(type_name_id)
@@ -105,7 +106,7 @@ fn (g &FlatGen) struct_init_lookup_type_name(type_name_id u32) u32 {
 			// the bare short name: resolving that short name later in an imported
 			// module's codegen context can otherwise borrow a same-named imported
 			// struct (`struct Context { veb.Context }`).
-			if type_name.starts_with('main.') && !typ.name().contains('.') {
+			if flat.source_type_query(type_name_id).has(.main_prefix) && !flat.source_type_shape(typ.source_type_id()).has(.dotted) {
 				return type_name_id
 			}
 			return typ.source_type_id()
@@ -160,48 +161,37 @@ fn (mut g FlatGen) gen_struct_field_expr(value_id flat.NodeId, expected types.Ty
 }
 
 fn is_anonymous_struct_type_name(name_id u32) bool {
-	return flat.source_type_name(name_id).all_after_last('.').starts_with('AnonStruct_')
+	query := flat.source_type_query(flat.source_type_syntax(name_id).unqualified())
+	return query.has(.anon_struct_prefix) || query.has(.anon_union_prefix)
 }
 
 fn struct_init_has_main_type_lock(type_name string) bool {
-	mut offset := 0
-	for offset < type_name.len {
-		relative := type_name[offset..].index('main.') or { return false }
-		index := offset + relative
-		if index == 0 {
-			return true
-		}
-		previous := type_name[index - 1]
-		if !((previous >= `a` && previous <= `z`)
-			|| (previous >= `A` && previous <= `Z`)
-			|| (previous >= `0` && previous <= `9`) || previous == `_`
-			|| previous == `.`) {
-			return true
-		}
-		offset = index + 'main.'.len
-	}
-	return false
+	type_id := flat.source_type_id(type_name)
+	return flat.source_type_syntax(type_id).main_unlocked() != type_id
 }
 
 fn (mut g FlatGen) struct_init_effective_type_name(id flat.NodeId, node flat.Node) u32 {
-	if node.typ_text() == node.value && (flat.source_type_shape(node.typ).has(.option_type) || flat.source_type_shape(node.typ).has(.result_type)) {
-		// Lowered option/result literals carry their authoritative wrapper type on
-		// the synthetic node; they have no checker-side expression entry to refine it.
-		return node.typ
+	if node.typ == node.source_value_id() {
+		shape := flat.source_type_shape(node.typ)
+		if shape.has(.option_type) || shape.has(.result_type) {
+			// Lowered option/result literals carry their authoritative wrapper type on
+			// the synthetic node; they have no checker-side expression entry to refine it.
+			return node.typ
+		}
+		if shape.has(.bracketed) && shape.has(.dotted) {
+			// A specialized clone's explicit type annotation is newer than the
+			// checker's expression cache and can retain nested main-module locks.
+			return node.typ
+		}
 	}
-	if node.typ_text() == node.value && flat.source_type_shape(node.typ).has(.bracketed) && flat.source_type_shape(node.typ).has(.dotted) {
-		// A specialized clone's explicit type annotation is newer than the
-		// checker's expression cache and can retain nested main-module locks.
-		return node.typ
-	}
-	if struct_init_has_main_type_lock(node.value) {
+	if flat.source_type_syntax(node.source_value_id()).main_unlocked() != node.source_value_id() {
 		// Monomorphization pins a caller-owned program type with `main.` when the
 		// generic declaration's module has a same-named type. The lock can be nested
 		// in a container (`Box[map[Key]main.Context]`), and the expression type predates
 		// that clone, so it must not replace the explicit spelling.
-		return flat.source_type_id(node.value)
+		return node.source_value_id()
 	}
-	if node.value == 'struct' {
+	if node.source_value_id() == flat.source_type_id('struct') || node.source_value_id() == struct_init_union_source_type {
 		expected := types.unwrap_pointer(g.expected_expr_type)
 		if expected is types.Struct && is_anonymous_struct_type_name(expected.source_type_id()) {
 			return expected.source_type_id()
@@ -210,12 +200,12 @@ fn (mut g FlatGen) struct_init_effective_type_name(id flat.NodeId, node flat.Nod
 	// Selectively imported generic literals retain their short source spelling
 	// (`Box[int]{}`), while the checker records the authoritative qualified type
 	// (`geometry.Box[int]`) for this expression.
-	source_base := node.value.trim_left('&?!').all_before('[').all_after_last('.')
-	if source_base.len > 0 {
+	source_base := flat.source_type_syntax(flat.source_type_syntax(flat.source_type_syntax(node.source_value_id()).source_wrapper_base()).generic_base()).unqualified()
+	if source_base != 0 {
 		resolved := g.tc.expr_type(id) or { g.body_resolve_type(id) }
 		resolved_value := unalias_type(types.unwrap_pointer(resolved))
 		if resolved_value is types.Struct
-			&& resolved_value.name().all_before('[').all_after_last('.') == source_base {
+			&& flat.source_type_syntax(flat.source_type_syntax(resolved_value.source_type_id()).generic_base()).unqualified() == source_base {
 			return resolved.source_type_id()
 		}
 	}
@@ -223,9 +213,9 @@ fn (mut g FlatGen) struct_init_effective_type_name(id flat.NodeId, node flat.Nod
 	// The checker has already resolved the surrounding expected type, so retain
 	// its qualified name instead of letting cgen's global short-name fallback
 	// select an unrelated declaration (for example gg.Size vs ui.Size).
-	if node.value.len > 0 && !node.value.contains('.') {
+	if node.source_value_id() != 0 && !flat.source_type_shape(node.source_value_id()).has(.dotted) {
 		expected := g.value_unalias_type(types.unwrap_pointer(g.expected_expr_type))
-		if expected is types.Struct && expected.name().all_after_last('.') == node.value {
+		if expected is types.Struct && flat.source_type_syntax(expected.source_type_id()).unqualified() == node.source_value_id() {
 			return expected.source_type_id()
 		}
 	}
@@ -233,18 +223,18 @@ fn (mut g FlatGen) struct_init_effective_type_name(id flat.NodeId, node flat.Nod
 	// while the expected type already carries the canonical module selected by
 	// the checker. This is especially important for fallback literals in `or`
 	// blocks, whose transformed node may no longer have a cached expression type.
-	if node.value.len > 0 {
+	if node.source_value_id() != 0 {
 		expected := g.value_unalias_type(types.unwrap_pointer(g.expected_expr_type))
-		source_name := node.value.trim_left('&?!').all_after_last('.')
-		if expected is types.Struct && expected.name().all_after_last('.') == source_name {
-			return if node.value.starts_with('&') {
-				flat.source_type_id('&${expected.name()}')
+		source_name := flat.source_type_syntax(flat.source_type_syntax(node.source_value_id()).source_wrapper_base()).unqualified()
+		if expected is types.Struct && flat.source_type_syntax(expected.source_type_id()).unqualified() == source_name {
+			return if flat.source_type_shape(node.source_value_id()).has(.pointer) {
+				flat.source_type_composition_one(.pointer, expected.source_type_id())
 			} else {
 				expected.source_type_id()
 			}
 		}
 	}
-	return flat.source_type_id(node.value)
+	return node.source_value_id()
 }
 
 fn (mut g FlatGen) gen_pointer_value_struct_field(value_id flat.NodeId, expected types.Type) bool {
@@ -342,8 +332,7 @@ fn (mut g FlatGen) gen_struct_field_expr_for_field(value_id flat.NodeId, struct_
 }
 
 fn (mut g FlatGen) gen_embed_file_uncompressed_field(value_id flat.NodeId, struct_name_id u32, field_name string) bool {
-	struct_name := flat.source_type_name(struct_name_id)
-	if field_name != 'uncompressed' || struct_name != 'embed_file.EmbedFileData' {
+	if field_name != 'uncompressed' || struct_name_id != cgen_embed_file_data_source_type {
 		return false
 	}
 	mut data_id := value_id
@@ -424,6 +413,7 @@ fn (g &FlatGen) embed_payload_node_indexes() []i32 {
 fn (mut g FlatGen) gen_embed_file_blobs() {
 	mut defined := 0
 	mut seen := map[string]bool{}
+	linkage_attr := g.object_file_variable_linkage()
 	for i in g.embed_payload_node_indexes() {
 		node := unsafe { &g.a.nodes[i] }
 		if node.kind != .string_literal || !node.is_embed_payload() {
@@ -442,7 +432,7 @@ fn (mut g FlatGen) gen_embed_file_blobs() {
 			// `.incbin`; see embed_incbin_payloads. No size split is needed there:
 			// the C object size limit is about initializers, which that object
 			// does not have.
-			g.writeln('extern const unsigned char _v_embed_blob_${sym}[];')
+			g.writeln('${linkage_attr}extern const unsigned char _v_embed_blob_${sym}[];')
 			defined++
 			continue
 		}
@@ -457,7 +447,7 @@ fn (mut g FlatGen) gen_embed_file_blobs() {
 		// prefix per unit, and a `static` pointer would leave every unit but the
 		// one that runs `_vinit` holding its own null copy. gen_embed_blob_joined
 		// defines it, next to the `_vinit` that fills it.
-		g.writeln('extern u8* _v_embed_joined_${sym};')
+		g.writeln('${linkage_attr}extern u8* _v_embed_joined_${sym};')
 		defined++
 	}
 	if defined > 0 {
@@ -585,8 +575,9 @@ fn (mut g FlatGen) embed_payload_uses_incbin(sym string) bool {
 // gen_embed_blob_joined defines the buffers that _vinit fills, and is emitted
 // right before it so that the definition lands in the same translation unit.
 fn (mut g FlatGen) gen_embed_blob_joined() {
+	linkage_attr := g.object_file_variable_linkage()
 	for blob in g.chunked_embed_blobs() {
-		g.writeln('u8* _v_embed_joined_${blob.sym} = NULL;')
+		g.writeln('${linkage_attr}u8* _v_embed_joined_${blob.sym} = NULL;')
 	}
 }
 
@@ -799,7 +790,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	if g.struct_default_generic_params.len > 0 {
 		// A literal in a recovered generic struct default (`Box[T]{}`, `chan T{}`)
 		// names its type with that declaration's generic parameters.
-		node.value = g.generic_default_type_text(node.value)
+		node.set_source_value_id(g.generic_default_type_id(node.source_value_id()))
 		node.typ = g.generic_default_type_id(node.typ)
 		raw_init_value = g.generic_default_type_id(g.struct_init_effective_type_name(id, node))
 	} else {
@@ -807,23 +798,23 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	}
 	init_module := g.tc.cur_module
 	canonical_init_value := g.canonical_import_alias_type_text_in_file(raw_init_value, g.node_source_file(&node))
-	canonical_init_base := flat.source_type_name(canonical_init_value).trim_left('&?!').all_before('[')
+	canonical_init_base_id := flat.source_type_syntax(flat.source_type_syntax(canonical_init_value).source_wrapper_base()).generic_base()
 	// Transforms also use dotted synthetic names that resemble imported source
 	// types. Only apply a file's import alias when it resolves to a declaration.
 	init_value := if canonical_init_value != raw_init_value
-		&& (canonical_init_base in g.tc.structs
-			|| g.exact_known_import_type_text(flat.source_type_id(canonical_init_base)) != none) {
+		&& (canonical_init_base_id in g.tc.structs
+			|| g.exact_known_import_type_text(canonical_init_base_id) != none) {
 		canonical_init_value
 	} else {
 		raw_init_value
 	}
-	if flat.source_type_name(init_value).starts_with('chan ') {
+	if flat.source_type_shape(init_value).has(.channel_type) {
 		g.gen_channel_init(node)
 		return
 	}
 	// A generic `T{}` can specialize to `&Struct`. The literal must then escape
 	// on the heap; `(Struct*){...}` is neither valid C nor durable storage.
-	if flat.source_type_name(init_value).starts_with('&') {
+	if flat.source_type_shape(init_value).has(.pointer) {
 		pointer_type := g.tc.parse_type(init_value)
 		if pointer_type is types.Pointer && node.children_count == 0 {
 			base_type := unalias_type(pointer_type.base_type)
@@ -835,7 +826,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 			}
 		}
 		mut heap_node := node
-		heap_node.value = flat.source_type_name(init_value)[1..]
+		heap_node.set_source_value_id(flat.source_type_syntax(init_value).raw_base())
 		g.gen_heap_struct_init(heap_node)
 		return
 	}
@@ -859,7 +850,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 		expected_name := expected_init_type.source_type_id()
 		expected_ct := g.value_c_type(expected_init_type)
 		if init_value == expected_name || g.generic_struct_init_context_matches(init_value, expected_name)
-			|| (flat.source_type_name(init_value).contains('_')
+			|| (flat.source_type_syntax(init_value).underscored()
 				&& g.flattened_generic_struct_c_type_short_name(expected_ct) == flat.source_type_name(init_value)) {
 			// The same semantic nested generic can be materialized once with a
 			// qualified inner argument and once with its in-module shorthand. Emit
@@ -873,7 +864,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	} else {
 		g.struct_init_c_type_name(init_value)
 	}
-	if flat.source_type_name(init_value).contains('[') {
+	if flat.source_type_shape(init_value).has(.bracketed) {
 		if qualified_name := g.unique_qualified_struct_c_type(name) {
 			name = qualified_name
 		}
@@ -881,14 +872,15 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	// A bare generic struct literal (`Vec4{..}`) carries no type args; when the
 	// surrounding expected type fixes them (e.g. a `Vec4[f32]` return), emit the
 	// concrete instance name so it matches the materialized struct.
-	if !flat.source_type_name(init_value).contains('.') {
+	if !flat.source_type_shape(init_value).has(.dotted) {
 		if inst := g.generic_struct_init_instance_ct_for_node(node) {
 			name = inst
 		}
 	}
 	init_type := init_semantic_type
 	node_type := g.parse_node_type(&node)
-	is_optional_init := flat.source_type_name(init_value) == '__v_option' || init_type is types.OptionType
+	is_legacy_option_init := init_value == struct_init_option_source_type
+	is_optional_init := is_legacy_option_init || init_type is types.OptionType
 		|| init_type is types.ResultType
 	has_expected_optional := g.expected_expr_type is types.OptionType
 		|| g.expected_expr_type is types.ResultType || g.expected_expr_is_optional_struct()
@@ -911,9 +903,9 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	if is_optional_init && !(init_has_pointer_payload && !expected_has_pointer_payload)
 		&& (g.expected_expr_type is types.OptionType || g.expected_expr_type is types.ResultType) {
 		name = g.optional_type_name(g.expected_expr_type)
-	} else if flat.source_type_name(init_value) == '__v_option' && g.expected_expr_is_optional_struct() {
+	} else if is_legacy_option_init && g.expected_expr_is_optional_struct() {
 		name = g.value_c_type(g.expected_expr_type)
-	} else if flat.source_type_name(init_value) == '__v_option'
+	} else if is_legacy_option_init
 		&& (node_type is types.OptionType || node_type is types.ResultType) {
 		name = g.optional_type_name(node_type)
 	} else if is_optional_init && !is_wrapped_c_type(name) {
@@ -964,9 +956,9 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	} else {
 		g.struct_init_fields_key(lookup_source_name, lookup_source_name)
 	}
-	is_union_init := flat.source_type_name(init_value) in g.tc.unions || flat.source_type_name(lookup_source_name) in g.tc.unions
-		|| flat.source_type_name(lookup_name) in g.tc.unions
-	if flat.source_type_name(init_value).contains('[') {
+	is_union_init := init_value in g.tc.unions || lookup_source_name in g.tc.unions
+		|| lookup_name in g.tc.unions
+	if flat.source_type_shape(init_value).has(.bracketed) {
 		if qualified_name := g.unique_qualified_struct_c_type(name) {
 			name = qualified_name
 		}
@@ -982,7 +974,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 			return
 		}
 	}
-	if !g.static_c_initializer && !g.is_interface_type_name(flat.source_type_id(node.value))
+	if !g.static_c_initializer && !g.is_interface_type_name(node.source_value_id())
 		&& g.struct_init_has_fixed_array_field(node, lookup_name) {
 		g.gen_struct_init_with_fixed_array_fields(node, name, init_module)
 		return
@@ -990,12 +982,13 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	// A fixed array field of an interface cannot be initialized from another array
 	// in the compound literal: it is copied into a temporary afterwards.
 	interface_fixed_fields := if !g.static_c_initializer && !is_optional_init && !is_union_init
-		&& g.is_interface_type_name(flat.source_type_id(node.value)) {
+		&& g.is_interface_type_name(node.source_value_id()) {
 		g.interface_init_fixed_array_fields(node)
 	} else {
 		[]int{}
 	}
 	interface_fixed_tmp := if interface_fixed_fields.len > 0 { g.tmp_name() } else { '' }
+	cpp_start := g.sb.len
 	if interface_fixed_fields.len > 0 {
 		g.write('({${name} ${interface_fixed_tmp} = ')
 	}
@@ -1011,7 +1004,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	mut promoted_roots := []PromotedStructInitField{}
 	mut seen_promoted_roots := map[string]bool{}
 	mut has_field := false
-	if g.is_interface_type_name(flat.source_type_id(node.value)) {
+	if g.is_interface_type_name(node.source_value_id()) {
 		if !g.struct_init_has_named_field(node, '_typ') {
 			if tid := g.interface_init_typ_id(node) {
 				g.write('._typ = ${tid}')
@@ -1072,11 +1065,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 				g.gen_expr(value_id)
 			}
 		} else {
-			field_owner := if promoted.owner != 0 {
-				promoted.owner_text()
-			} else {
-				flat.source_type_name(lookup_name)
-			}
+			field_owner := if promoted.owner != 0 { promoted.owner } else { lookup_name }
 			field_type := if promoted.owner != 0 {
 				promoted.typ
 			} else {
@@ -1110,7 +1099,7 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 					if g.struct_field_value_is_plainly_incompatible(value_id, field_type) {
 						g.gen_default_value_for_type(field_type)
 					} else {
-						g.gen_struct_field_expr_for_field(value_id, flat.source_type_id(field_owner), field.value, field_type)
+						g.gen_struct_field_expr_for_field(value_id, field_owner, field.value, field_type)
 					}
 				} else if is_optional_init && field.typ != 0 {
 					g.gen_struct_field_expr_for_field(value_id, lookup_name, field.value, g.tc.parse_type(field.typ))
@@ -1158,12 +1147,12 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 	// Caller types can retain a main. lock while checked fields remain bare-keyed.
 	// Resolve their declaration before selecting metadata for implicit defaults.
 	resolved_defaults_key := if info := g.find_struct_decl(sname) {
-		info.full_name_text()
+		info.full_name
 	} else {
-		flat.source_type_name(sname)
+		sname
 	}
-	defaults_key := if flat.source_type_name(lookup_name) in g.tc.structs {
-		flat.source_type_name(lookup_name)
+	defaults_key := if lookup_name in g.tc.structs {
+		lookup_name
 	} else {
 		resolved_defaults_key
 	}
@@ -1188,12 +1177,11 @@ fn (mut g FlatGen) gen_struct_init(id flat.NodeId) {
 		for i in interface_fixed_fields {
 			field := g.a.child_node(&node, i)
 			cfield := g.init_field_c_name(lookup_name, field.value)
-			g.write(' memcpy(${interface_fixed_tmp}.${cfield}, ')
-			g.gen_fixed_array_copy_source(g.a.child(field, 0), g.tc.parse_type(field.typ))
-			g.write(', sizeof(${interface_fixed_tmp}.${cfield}));')
+			g.write_fixed_field_copy('${interface_fixed_tmp}.${cfield}', g.a.child(field, 0), g.tc.parse_type(field.typ))
 		}
 		g.write(' ${interface_fixed_tmp};})')
 	}
+	g.cpp_order_struct_initializer(cpp_start, name, lookup_name)
 }
 
 // interface_init_fixed_array_fields returns the positions of the fields of an
@@ -1263,9 +1251,7 @@ fn (mut g FlatGen) gen_zeroed_union_init(node flat.Node, name string, lookup_nam
 		cfield := g.init_field_c_name(lookup_name_id, field_name)
 		value_id := g.a.child(field, 0)
 		if _ := array_fixed_type(field_type) {
-			g.write(' memcpy(${tmp}.${cfield}, ')
-			g.gen_fixed_array_copy_source(value_id, field_type)
-			g.write(', sizeof(${tmp}.${cfield}));')
+			g.write_fixed_field_copy('${tmp}.${cfield}', value_id, field_type)
 		} else {
 			g.write(' ${tmp}.${cfield} = ')
 			g.gen_struct_field_expr_for_field(value_id, lookup_name_id, field_name, field_type)
@@ -1273,7 +1259,7 @@ fn (mut g FlatGen) gen_zeroed_union_init(node flat.Node, name string, lookup_nam
 		}
 	}
 	if heap {
-		if align := g.struct_decl_alignment_for_init_names(flat.source_type_id(node.value), lookup_name_id) {
+		if align := g.struct_decl_alignment_for_init_names(node.source_value_id(), lookup_name_id) {
 			align_arg := struct_decl_alignment_memdup_arg(align, name)
 			g.write(' v3_aligned_memdup(&${tmp}, sizeof(${name}), ${align_arg}); })')
 		} else {
@@ -1294,26 +1280,28 @@ fn (g &FlatGen) unique_qualified_struct_c_type(short_ct string) ?string {
 		|| short_ct.starts_with('union ') {
 		return none
 	}
+	mut short_ct_id := u32(0)
 	if !isnil(g.unique_struct_ct_cache) {
+		short_ct_id = flat.source_type_id(short_ct)
 		mut cache := g.unique_struct_ct_cache
-		if cached := cache.get(short_ct) {
-			if cached.len == 0 {
+		if cached := cache.get_id(short_ct_id) {
+			if cached == 0 {
 				return none
 			}
-			return cached
+			return flat.source_type_name(cached)
 		}
 	}
 	matches := g.qualified_struct_c_types(short_ct)
 	if matches.len == 1 && matches[0] != short_ct {
 		if !isnil(g.unique_struct_ct_cache) {
 			mut cache := g.unique_struct_ct_cache
-			cache.put(short_ct, matches[0])
+			cache.put_id(short_ct_id, flat.source_type_id(matches[0]))
 		}
 		return matches[0]
 	}
 	if !isnil(g.unique_struct_ct_cache) {
 		mut cache := g.unique_struct_ct_cache
-		cache.put(short_ct, '')
+		cache.put_id(short_ct_id, 0)
 	}
 	return none
 }
@@ -1326,7 +1314,8 @@ fn (g &FlatGen) qualified_struct_c_types(short_ct string) []string {
 		return g.qualified_struct_c_types_by_suffix.value(short_ct)
 	}
 	mut matches := []string{}
-	for type_name, _ in g.tc.structs {
+	for registry_type_name_id, _ in g.tc.structs {
+		type_name := flat.source_type_name(registry_type_name_id)
 		candidate_ct := g.struct_cname(type_name)
 		if candidate_ct != short_ct && !candidate_ct.ends_with('__${short_ct}') {
 			continue
@@ -1340,7 +1329,8 @@ fn (g &FlatGen) qualified_struct_c_types(short_ct string) []string {
 
 fn (mut g FlatGen) precompute_qualified_struct_c_types() {
 	mut by_suffix := map[string][]string{}
-	for type_name, _ in g.tc.structs {
+	for registry_type_name_id, _ in g.tc.structs {
+		type_name := flat.source_type_name(registry_type_name_id)
 		candidate_ct := g.struct_cname(type_name)
 		mut suffix := candidate_ct
 		for {
@@ -1382,9 +1372,11 @@ fn (g &FlatGen) qualified_interface_c_types(short_ct string) []string {
 		return []string{}
 	}
 	mut matches := []string{}
-	for type_name, _ in g.tc.interface_names {
+	qualified_suffix := '__${short_ct}'
+	for registry_type_name_id, _ in g.tc.interface_names {
+		type_name := flat.source_type_name(registry_type_name_id)
 		candidate_ct := g.cname(type_name)
-		if candidate_ct != short_ct && !candidate_ct.ends_with('__${short_ct}') {
+		if candidate_ct != short_ct && !candidate_ct.ends_with(qualified_suffix) {
 			continue
 		}
 		if candidate_ct !in matches {
@@ -1401,13 +1393,9 @@ fn (g &FlatGen) stale_ambiguous_qualified_interface_c_type(short_ct string) bool
 
 fn (g &FlatGen) generic_struct_init_context_matches(init_name_id u32, expected_name_id u32) bool {
 	init_base_source_id, init_args_source_ids, init_ok := g.shared_generic_app_parts(init_name_id)
-	init_base := flat.source_type_name(init_base_source_id)
-
 	expected_base_source_id, expected_args_source_ids, expected_ok := g.shared_generic_app_parts(expected_name_id)
-	expected_base := flat.source_type_name(expected_base_source_id)
-
 	if !init_ok || !expected_ok || init_args_source_ids.len != expected_args_source_ids.len
-		|| init_base.all_after_last('.') != expected_base.all_after_last('.') {
+		|| flat.source_type_syntax(init_base_source_id).unqualified() != flat.source_type_syntax(expected_base_source_id).unqualified() {
 		return false
 	}
 	for i, init_arg_source_id in init_args_source_ids {
@@ -1568,6 +1556,7 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields(node flat.Node, name 
 // compound literal). When `heap`, the temp is `memdup`'d and a pointer returned,
 // for `&Struct{...}` initializers.
 fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, name string, init_module string, heap bool) {
+	cpp_start := g.sb.len
 	tmp := g.tmp_name()
 	if heap {
 		g.write('(${name}*)')
@@ -1579,7 +1568,7 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, 
 	lookup_source_name := if inst_source_id := g.generic_struct_init_instance_name_for_node(node) {
 		inst_source_id
 	} else {
-		flat.source_type_id(node.value)
+		node.source_value_id()
 	}
 	lookup_name := g.struct_init_fields_key(lookup_source_name, lookup_source_name)
 	mut allowed_fields := map[string]bool{}
@@ -1691,12 +1680,12 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, 
 	mut deferred_fixed_defaults := []DeferredFixedArrayDefault{}
 	has_field = g.gen_struct_default_fields_deferring_fixed_arrays(sname, mut set_fields, has_field, true, mut deferred_fixed_defaults)
 	resolved_defaults_key := if info := g.find_struct_decl(sname) {
-		info.full_name_text()
+		info.full_name
 	} else {
-		flat.source_type_name(sname)
+		sname
 	}
-	defaults_key := if flat.source_type_name(lookup_name) in g.tc.structs {
-		flat.source_type_name(lookup_name)
+	defaults_key := if lookup_name in g.tc.structs {
+		lookup_name
 	} else {
 		resolved_defaults_key
 	}
@@ -1714,9 +1703,7 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, 
 	g.write('};')
 	for i in 0 .. fixed_fields.len {
 		cfield := g.init_field_c_name(lookup_name, fixed_fields[i])
-		g.write(' memcpy(${tmp}.${cfield}, ')
-		g.gen_fixed_array_copy_source(fixed_values[i], fixed_field_types[i])
-		g.write(', sizeof(${tmp}.${cfield}));')
+		g.write_fixed_field_copy('${tmp}.${cfield}', fixed_values[i], fixed_field_types[i])
 	}
 	for d in deferred_fixed_defaults {
 		// The default expression was written in the struct's own module (and, for a
@@ -1724,9 +1711,7 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, 
 		// for the names it may mention.
 		old_ctx := g.enter_struct_default_source(d.source)
 		cfield := g.init_field_c_name(lookup_name, d.name)
-		g.write(' memcpy(${tmp}.${cfield}, ')
-		g.gen_fixed_array_copy_source(d.value, d.typ)
-		g.write(', sizeof(${tmp}.${cfield}));')
+		g.write_fixed_field_copy('${tmp}.${cfield}', d.value, d.typ)
 		g.restore_struct_default_context(old_ctx)
 	}
 	if fields := g.struct_fields_for_type(lookup_name) {
@@ -1748,7 +1733,7 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, 
 	}
 	if heap {
 		mut seen := map[u32]bool{}
-		if align := g.struct_decl_alignment_for_init_names(flat.source_type_id(node.value), flat.source_type_id(name)) {
+		if align := g.struct_decl_alignment_for_init_names(node.source_value_id(), flat.source_type_id(name)) {
 			align_arg := struct_decl_alignment_memdup_arg(align, name)
 			g.write(' v3_aligned_memdup(&${tmp}, sizeof(${name}), ${align_arg});})')
 		} else if g.tc.requires_aligned_allocation(g.tc.parse_type(lookup_name)) || g.global_fixed_array_type_has_aligned_struct(g.tc.parse_type(lookup_name), mut seen) {
@@ -1759,19 +1744,41 @@ fn (mut g FlatGen) gen_struct_init_with_fixed_array_fields_impl(node flat.Node, 
 	} else {
 		g.write(' ${tmp};})')
 	}
+	g.cpp_order_struct_initializer(cpp_start, name, lookup_name)
 }
 
 // gen_fixed_array_copy_source emits a `memcpy` source for assigning into a fixed
 // array. A raw array literal becomes a typed compound literal (a valid expression
 // that decays to a pointer); a dynamic array value copies from its `.data` buffer;
 // other fixed-array expressions (variables, fields, unwrapped calls) decay as-is.
+// write_fixed_field_copy copies `value_id` into the fixed array `dst` of a struct being
+// initialized. A string literal (`c'abc'` for a char array) can be shorter than the
+// array: copy its bytes, terminator included, like a C string initializer; the rest of
+// the zeroed array stays zero. Copying the whole array read past the literal.
+fn (mut g FlatGen) write_fixed_field_copy(dst string, value_id flat.NodeId, typ types.Type) {
+	orig := g.sb
+	orig_line_start := g.line_start
+	g.sb = strings.new_builder(64)
+	g.line_start = false
+	g.gen_fixed_array_copy_source(value_id, typ)
+	source := g.sb.str()
+	g.sb = orig
+	g.line_start = orig_line_start
+	g.write(' memcpy(${dst}, ${source}, ')
+	if source.len >= 2 && source[0] == `"` && source[source.len - 1] == `"` {
+		g.write('sizeof(${source}) < sizeof(${dst}) ? sizeof(${source}) : sizeof(${dst}));')
+	} else {
+		g.write('sizeof(${dst}));')
+	}
+}
+
 fn (mut g FlatGen) gen_fixed_array_copy_source(value_id flat.NodeId, field_type types.Type) {
 	val_node := g.a.node(value_id)
 	if val_node.kind in [.array_init, .array_literal, .struct_init] {
 		if fixed := array_fixed_type(field_type) {
 			literal := g.fixed_array_compound_literal_expr(value_id, fixed)
 			if trimmed_space(literal).len > 0 {
-				g.write(literal)
+				g.write(g.cpp_copy_source(literal))
 				return
 			}
 			g.gen_fixed_array_data_arg(value_id, fixed)
@@ -1826,7 +1833,7 @@ fn (mut g FlatGen) gen_fixed_array_copy_source(value_id flat.NodeId, field_type 
 	if val_node.kind == .prefix && val_node.op == .mul && val_node.children_count > 0 {
 		child_id := g.a.child(val_node, 0)
 		child := g.a.node(child_id)
-		if child.kind == .cast_expr && child.value.starts_with('&') {
+		if child.kind == .cast_expr && child.value_text().starts_with('&') {
 			if _ := array_fixed_type(field_type) {
 				g.gen_expr(g.a.child(child, 0))
 				return
@@ -1865,47 +1872,46 @@ fn (g &FlatGen) lowered_struct_init_sum_name(node flat.Node) u32 {
 		first := g.a.child_node(&node, 0)
 		if first.value == 'typ' {
 			canonical := g.resolve_sum_name(node.typ)
-			if g.tc.sum_types.contains(flat.source_type_name(canonical)) { return canonical }
+			if g.tc.sum_types.contains(canonical) { return canonical }
 		}
 	}
-	return g.resolve_source_sum_name(flat.source_type_id(node.value), g.node_source_file(&node))
+	return g.resolve_source_sum_name(node.source_value_id(), g.node_source_file(&node))
 }
 
 fn (g &FlatGen) struct_init_is_lowered_sum_literal(node flat.Node) bool {
-	if node.children_count != 2 || node.value.len == 0 {
+	if node.children_count != 2 || node.source_value_id() == 0 {
 		return false
 	}
 	first := g.a.child_node(&node, 0)
 	if first.value != 'typ' {
 		return false
 	}
-	resolved := flat.source_type_name(g.lowered_struct_init_sum_name(node))
-	if g.tc.sum_types.contains(resolved) {
+	if g.tc.sum_types.contains(g.lowered_struct_init_sum_name(node)) {
 		return true
 	}
-	return flat.source_type_name(g.lowered_sum_init_name(node)) in g.tc.sum_types.ids
+	return g.lowered_sum_init_name(node) in g.tc.sum_types.ids
 }
 
 fn (g &FlatGen) lowered_sum_init_name(node flat.Node) u32 {
 	for candidate in [node.typ, g.expected_expr_type.source_type_id()] {
 		resolved := g.resolve_sum_name(candidate)
-		if g.tc.sum_types.contains(flat.source_type_name(resolved)) { return resolved }
+		if g.tc.sum_types.contains(resolved) { return resolved }
 		if flat.source_type_shape(candidate).has(.bracketed) {
 			ct := g.tc.c_type(g.tc.parse_type(candidate))
-			for sum_name, _ in g.tc.sum_types.ids {
-				if g.tc.c_type(g.interface_concrete_type(flat.source_type_id(sum_name))) == ct {
-					return flat.source_type_id(sum_name)
+			for registry_sum_name_id, _ in g.tc.sum_types.ids {
+				if g.tc.c_type(g.interface_concrete_type(registry_sum_name_id)) == ct {
+					return registry_sum_name_id
 				}
 			}
 		}
 	}
-	resolved_source := g.resolve_source_sum_name(flat.source_type_id(node.value), g.node_source_file(&node))
-	if g.tc.sum_types.contains(flat.source_type_name(resolved_source)) { return resolved_source }
-	if node.value.contains('[') {
-		ct := g.tc.c_type(g.tc.parse_type(flat.source_type_id(node.value)))
-		for sum_name, _ in g.tc.sum_types.ids {
-			if g.tc.c_type(g.interface_concrete_type(flat.source_type_id(sum_name))) == ct {
-				return flat.source_type_id(sum_name)
+	resolved_source := g.resolve_source_sum_name(node.source_value_id(), g.node_source_file(&node))
+	if g.tc.sum_types.contains(resolved_source) { return resolved_source }
+	if flat.source_type_shape(node.source_value_id()).has(.bracketed) {
+		ct := g.tc.c_type(g.tc.parse_type(node.source_value_id()))
+		for registry_sum_name_id, _ in g.tc.sum_types.ids {
+			if g.tc.c_type(g.interface_concrete_type(registry_sum_name_id)) == ct {
+				return registry_sum_name_id
 			}
 		}
 	}
@@ -1926,7 +1932,7 @@ fn (g &FlatGen) lowered_sum_c_field_name(sum_name_id u32, field &flat.Node) stri
 
 // gen_channel_init emits channel init output for c.
 fn (mut g FlatGen) gen_channel_init(node flat.Node) {
-	elem_type := g.tc.parse_type(flat.source_type_id(node.value[5..]))
+	elem_type := g.tc.parse_type(flat.source_type_id(node.value_text()[5..]))
 	elem_ct := g.value_sizeof_target(elem_type)
 	g.write('sync__new_channel_st((u32)(')
 	if cap_id := channel_init_field(node, g.a, 'cap') {
@@ -1950,21 +1956,22 @@ fn channel_init_field(node flat.Node, a &flat.FlatAst, name string) ?flat.NodeId
 
 // gen_heap_struct_init emits heap struct init output for c.
 fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
-	canonical_value := flat.source_type_name(g.canonical_import_alias_type_text_in_file(flat.source_type_id(node.value), g.node_source_file(&node)))
-	canonical_base := canonical_value.trim_left('&?!').all_before('[')
-	if canonical_value != node.value && g.exact_known_import_type_text(flat.source_type_id(canonical_base)) != none {
+	cpp_start := g.sb.len
+	canonical_value_id := g.canonical_import_alias_type_text_in_file(node.source_value_id(), g.node_source_file(&node))
+	canonical_base := flat.source_type_syntax(flat.source_type_syntax(canonical_value_id).source_wrapper_base()).generic_base()
+	if canonical_value_id != node.source_value_id() && g.exact_known_import_type_text(canonical_base) != none {
 		mut canonical_node := node
-		canonical_node.value = canonical_value
+		canonical_node.set_source_value_id(canonical_value_id)
 		g.gen_heap_struct_init(canonical_node)
 		return
 	}
 	init_module := g.tc.cur_module
-	parsed_init_type := g.tc.parse_type(flat.source_type_id(node.value))
+	parsed_init_type := g.tc.parse_type(node.source_value_id())
 	clean_init_type := unalias_type(types.unwrap_all_pointers(parsed_init_type))
 	mut name := if clean_init_type is types.Struct {
 		g.struct_init_value_c_type(clean_init_type)
 	} else {
-		g.struct_init_c_type_name(flat.source_type_id(node.value))
+		g.struct_init_c_type_name(node.source_value_id())
 	}
 	if clean_init_type is types.ArrayFixed && node.children_count == 0 {
 		initializer := g.empty_fixed_array_initializer_string(clean_init_type)
@@ -1981,18 +1988,18 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 	if inst := g.generic_struct_init_instance_ct_for_node(node) {
 		name = inst
 	}
-	sum_name := g.resolve_sum_name(flat.source_type_id(node.value))
-	is_sum_literal := g.tc.sum_types.contains(flat.source_type_name(sum_name))
+	sum_name := g.resolve_sum_name(node.source_value_id())
+	is_sum_literal := g.tc.sum_types.contains(sum_name)
 	// A bare generic literal stores its fields under the concrete instance key (`Box[int]`);
 	// the bare `node.value` (`Box`) entry is removed by monomorphization, so resolve the
 	// instance for the fixed-array-field test, field-type lookups, and omitted-default emission.
 	lookup_source_name := if inst_source_id := g.generic_struct_init_instance_name_for_node(node) {
 		inst_source_id
 	} else {
-		flat.source_type_id(node.value)
+		node.source_value_id()
 	}
 	lookup_name := g.struct_init_fields_key(lookup_source_name, lookup_source_name)
-	is_union_init := node.value in g.tc.unions || flat.source_type_name(lookup_name) in g.tc.unions
+	is_union_init := node.source_value_id() in g.tc.unions || lookup_name in g.tc.unions
 	if is_union_init {
 		mut seen := map[u32]bool{}
 		if g.type_contains_interface_storage(parsed_init_type, mut seen) {
@@ -2000,14 +2007,14 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 			return
 		}
 	}
-	if !is_sum_literal && !g.is_interface_type_name(flat.source_type_id(node.value))
+	if !is_sum_literal && !g.is_interface_type_name(node.source_value_id())
 		&& g.struct_init_has_fixed_array_field(node, lookup_name) {
 		// Fixed-array fields can't be set in the `&(T){...}` compound literal; build
 		// via a temp + memcpy and memdup the result.
 		g.gen_struct_init_with_fixed_array_fields_impl(node, name, init_module, true)
 		return
 	}
-	interface_fixed_fields := if !is_sum_literal && g.is_interface_type_name(flat.source_type_id(node.value)) {
+	interface_fixed_fields := if !is_sum_literal && g.is_interface_type_name(node.source_value_id()) {
 		g.interface_init_fixed_array_fields(node)
 	} else {
 		[]int{}
@@ -2018,7 +2025,7 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 	}
 	mut align_arg := ''
 	mut seen_aligned := map[u32]bool{}
-	if align := g.struct_decl_alignment_for_init_names(flat.source_type_id(node.value), lookup_name) {
+	if align := g.struct_decl_alignment_for_init_names(node.source_value_id(), lookup_name) {
 		align_arg = struct_decl_alignment_memdup_arg(align, name)
 		if interface_fixed_fields.len == 0 {
 			g.write('(${name}*)v3_aligned_memdup(&(${name}){')
@@ -2044,7 +2051,7 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 	mut promoted_roots := []PromotedStructInitField{}
 	mut seen_promoted_roots := map[string]bool{}
 	mut has_field := false
-	if g.is_interface_type_name(flat.source_type_id(node.value)) {
+	if g.is_interface_type_name(node.source_value_id()) {
 		if !g.struct_init_has_named_field(node, '_typ') {
 			if tid := g.interface_init_typ_id(node) {
 				g.write('._typ = ${tid}')
@@ -2110,11 +2117,7 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 			has_field = true
 			continue
 		}
-		field_owner := if promoted.owner != 0 {
-			promoted.owner_text()
-		} else {
-			flat.source_type_name(lookup_name)
-		}
+		field_owner := if promoted.owner != 0 { promoted.owner } else { lookup_name }
 		field_type := if promoted.owner != 0 {
 			promoted.typ
 		} else {
@@ -2141,7 +2144,7 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 				if g.struct_field_value_is_plainly_incompatible(value_id, field_type) {
 					g.gen_default_value_for_type(field_type)
 				} else {
-					g.gen_struct_field_expr_for_field(value_id, flat.source_type_id(field_owner), field.value, field_type)
+					g.gen_struct_field_expr_for_field(value_id, field_owner, field.value, field_type)
 				}
 			} else {
 				g.gen_expr(value_id)
@@ -2181,12 +2184,12 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 	}
 	has_field = g.gen_struct_default_fields(sname, mut set_fields, has_field)
 	resolved_defaults_key := if info := g.find_struct_decl(sname) {
-		info.full_name_text()
+		info.full_name
 	} else {
-		flat.source_type_name(sname)
+		sname
 	}
-	defaults_key := if flat.source_type_name(lookup_name) in g.tc.structs {
-		flat.source_type_name(lookup_name)
+	defaults_key := if lookup_name in g.tc.structs {
+		lookup_name
 	} else {
 		resolved_defaults_key
 	}
@@ -2210,9 +2213,7 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 		for i in interface_fixed_fields {
 			field := g.a.child_node(&node, i)
 			cfield := g.init_field_c_name(lookup_name, field.value)
-			g.write(' memcpy(${interface_fixed_tmp}.${cfield}, ')
-			g.gen_fixed_array_copy_source(g.a.child(field, 0), g.tc.parse_type(field.typ))
-			g.write(', sizeof(${interface_fixed_tmp}.${cfield}));')
+			g.write_fixed_field_copy('${interface_fixed_tmp}.${cfield}', g.a.child(field, 0), g.tc.parse_type(field.typ))
 		}
 		if align_arg.len > 0 {
 			g.write(' (${name}*)v3_aligned_memdup(&${interface_fixed_tmp}, sizeof(${name}), ${align_arg});})')
@@ -2224,6 +2225,7 @@ fn (mut g FlatGen) gen_heap_struct_init(node flat.Node) {
 	} else {
 		g.write('}, sizeof(${name}))')
 	}
+	g.cpp_order_struct_initializer(cpp_start, name, lookup_name)
 }
 
 fn (g &FlatGen) struct_init_has_named_field(node flat.Node, name string) bool {
@@ -2370,184 +2372,135 @@ fn (g &FlatGen) struct_default_canonical_generic_args(args_ids []u32) []u32 {
 	return canonical
 }
 
-fn (g &FlatGen) struct_default_canonical_type_text(
-	typ_id u32,
-	module_name string,
-	file string
-) u32 {
-	source := flat.source_type_name(typ_id)
-	result := g.struct_default_canonical_type_text_uncached(source, module_name, file)
-	return if result == source { typ_id } else { flat.source_type_id(result) }
+// shared_type_wrapper_composition preserves the legacy source wrapper precedence.
+fn shared_type_wrapper_composition(shape flat.SourceTypeShape) ?flat.SourceTypeComposition {
+	if shape.has(.pointer) { return .pointer }
+	if shape.has(.mutable_type) { return .mutable_parameter }
+	if shape.has(.option_type) { return .option }
+	if shape.has(.result_type) { return .result }
+	if shape.has(.variadic) { return .variadic_parameter }
+	if shape.has(.shared_type) { return .shared_type }
+	if shape.has(.atomic_type) { return .atomic_type }
+	if shape.has(.channel_type) { return .channel }
+	if shape.has(.thread_type) { return .thread }
+	if shape.has(.array_type) { return .array }
+	return none
 }
 
-// struct_default_canonical_type_text_uncached renders spelling bytes within the numeric query boundary.
-fn (g &FlatGen) struct_default_canonical_type_text_uncached(
-	typ string,
-	module_name string,
-	file string
-) string {
-	clean := trimmed_space(typ)
-	if clean.len == 0 {
-		return typ
+fn (g &FlatGen) struct_default_canonical_type_text(typ_id u32, module_name string, file string) u32 {
+	clean := flat.source_type_syntax(typ_id).trimmed()
+	if clean == 0 { return typ_id }
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	if kind := shared_type_wrapper_composition(shape) {
+		return flat.source_type_composition_one(kind, g.struct_default_canonical_type_text(syntax.raw_base(), module_name, file))
 	}
-	if clean.starts_with('&') {
-		return '&' + g.struct_default_canonical_type_text_uncached(clean[1..], module_name, file)
-	}
-	if clean.starts_with('mut ') {
-		return 'mut ' + g.struct_default_canonical_type_text_uncached(clean[4..], module_name, file)
-	}
-	if clean.starts_with('?') {
-		return '?' + g.struct_default_canonical_type_text_uncached(clean[1..], module_name, file)
-	}
-	if clean.starts_with('!') {
-		return '!' + g.struct_default_canonical_type_text_uncached(clean[1..], module_name, file)
-	}
-	if clean.starts_with('...') {
-		return '...' + g.struct_default_canonical_type_text_uncached(clean[3..], module_name, file)
-	}
-	if clean.starts_with('shared ') {
-		return 'shared ' + g.struct_default_canonical_type_text_uncached(clean[7..], module_name, file)
-	}
-	if clean.starts_with('atomic ') {
-		return 'atomic ' + g.struct_default_canonical_type_text_uncached(clean[7..], module_name, file)
-	}
-	if clean.starts_with('chan ') {
-		return 'chan ' + g.struct_default_canonical_type_text_uncached(clean[5..], module_name, file)
-	}
-	if clean.starts_with('thread ') {
-		return 'thread ' + g.struct_default_canonical_type_text_uncached(clean[7..], module_name, file)
-	}
-	if clean.starts_with('[]') {
-		return '[]' + g.struct_default_canonical_type_text_uncached(clean[2..], module_name, file)
-	}
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		return g.struct_default_canonical_fn_type_text(clean, module_name, file)
-	}
-	if clean.starts_with('map[') {
-		bracket_end := shared_generic_matching_bracket(clean, 3)
-		if bracket_end < clean.len {
-			key := g.struct_default_canonical_type_text_uncached(clean[4..bracket_end], module_name,
-				file)
-			val := g.struct_default_canonical_type_text_uncached(clean[bracket_end + 1..],
-				module_name, file)
-			return 'map[${key}]${val}'
+	if shape.has(.function_compact) || shape.has(.function_spaced) {
+		if !syntax.function_closed() { return clean }
+		mut parts := []u32{cap: syntax.cgen_function_params().len + 1}
+		for part in syntax.cgen_function_params() {
+			if part == 0 { continue }
+			parts << g.struct_default_canonical_fn_param_text(part, module_name, file)
 		}
-	}
-	if clean.starts_with('[') {
-		bracket_end := shared_generic_matching_bracket(clean, 0)
-		if bracket_end < clean.len {
-			tail := g.struct_default_canonical_type_text_uncached(clean[bracket_end + 1..], module_name,
-				file)
-			return clean[..bracket_end + 1] + tail
+		if syntax.function_result() != 0 {
+			parts << g.struct_default_canonical_type_text(syntax.function_result(), module_name, file)
 		}
-	}
-	if clean.starts_with('(') && clean.ends_with(')') && clean.contains(',') {
-		mut parts := []string{}
-		for part in shared_split_generic_args(clean[1..clean.len - 1]) {
-			parts << g.struct_default_canonical_type_text_uncached(part, module_name, file)
+		kind := if syntax.function_result() != 0 {
+			if shape.has(.function_spaced) {
+				flat.SourceTypeComposition.function_type_spaced
+			} else {
+				flat.SourceTypeComposition.function_type
+			}
+		} else {
+			if shape.has(.function_spaced) {
+				flat.SourceTypeComposition.void_function_type_spaced
+			} else {
+				flat.SourceTypeComposition.void_function_type
+			}
 		}
-		return '(' + parts.join(', ') + ')'
+		return flat.source_type_composition(kind, parts)
 	}
-	base, args, ok := parse_shared_generic_app_parts(clean)
-	if ok {
-		mut canonical_args := []string{cap: args.len}
-		for arg in args {
-			canonical_args << g.struct_default_canonical_type_text_uncached(arg, module_name, file)
+	if shape.has(.map_type) && syntax.bracket_closed() {
+		return flat.source_type_composition_two(.map,
+			g.struct_default_canonical_type_text(syntax.bracket_raw_inner(), module_name, file),
+			g.struct_default_canonical_type_text(syntax.raw_base(), module_name, file))
+	}
+	if shape.has(.leading_bracket) && syntax.bracket_closed() {
+		return flat.source_type_composition_two(.fixed_array, syntax.bracket_raw_inner(),
+			g.struct_default_canonical_type_text(syntax.raw_base(), module_name, file))
+	}
+	if syntax.tuple_like() && syntax.tuple_contains_comma() {
+		mut parts := []u32{cap: syntax.tuple_components().len}
+		for part in syntax.tuple_components() {
+			parts << g.struct_default_canonical_type_text(part, module_name, file)
 		}
-		canonical_base := g.struct_default_canonical_type_text_uncached(base, module_name, file)
-		return '${canonical_base}[${canonical_args.join(', ')}]'
+		return flat.source_type_composition(.multi_return, parts)
+	}
+	if syntax.cgen_app_valid() {
+		mut parts := []u32{cap: syntax.cgen_app_args().len + 1}
+		parts << g.struct_default_canonical_type_text(syntax.cgen_app_base(), module_name, file)
+		for arg in syntax.cgen_app_args() {
+			parts << g.struct_default_canonical_type_text(arg, module_name, file)
+		}
+		return flat.source_type_composition(.generic, parts)
 	}
 	return g.struct_default_canonical_leaf_type_text(clean, module_name, file)
 }
 
-fn (g &FlatGen) struct_default_canonical_fn_type_text(
-	typ string,
-	module_name string,
-	file string
-) string {
-	open := typ.index_u8(`(`)
-	if open < 0 {
-		return typ
+fn (g &FlatGen) struct_default_canonical_fn_param_text(param_id u32, module_name string, file string) u32 {
+	clean := flat.source_type_syntax(param_id).trimmed()
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	if shape.has(.mutable_type) {
+		return flat.source_type_composition_one(.mutable_parameter,
+			g.struct_default_canonical_fn_param_text(syntax.raw_base(), module_name, file))
 	}
-	close := codegen_matching_paren(typ, open)
-	if close <= open || close >= typ.len {
-		return typ
+	if shape.has(.function_compact) || shape.has(.function_spaced) {
+		return g.struct_default_canonical_type_text(clean, module_name, file)
 	}
-	mut param_parts := []string{}
-	for part in shared_split_generic_args(typ[open + 1..close]) {
-		if trimmed_space(part).len == 0 {
-			continue
-		}
-		param_parts << g.struct_default_canonical_fn_param_text(part, module_name, file)
+	if syntax.top_space_valid() && syntax.top_space_tail() != 0 {
+		return flat.source_type_composition_two(.named_parameter, syntax.top_space_head(),
+			g.struct_default_canonical_type_text(syntax.top_space_tail(), module_name, file))
 	}
-	mut resolved := typ[..open + 1] + param_parts.join(', ') + ')'
-	ret := trimmed_space(typ[close + 1..])
-	if ret.len > 0 {
-		resolved += ' ' + g.struct_default_canonical_type_text_uncached(ret, module_name, file)
-	}
-	return resolved
+	return g.struct_default_canonical_type_text(clean, module_name, file)
 }
 
-fn (g &FlatGen) struct_default_canonical_fn_param_text(
-	param string,
-	module_name string,
-	file string
-) string {
-	clean := trimmed_space(param)
-	if clean.starts_with('mut ') {
-		return 'mut ' + g.struct_default_canonical_fn_param_text(clean[4..], module_name, file)
+fn (g &FlatGen) struct_default_canonical_leaf_type_text(name_id u32, module_name string, file string) u32 {
+	clean_id := g.canonical_import_alias_type_text_in_file(name_id, file)
+	shape := flat.source_type_shape(clean_id)
+	if shape.has(.dotted) || module_name.len == 0 || module_name == 'builtin'
+		|| types.is_builtin_type_name_id(clean_id) {
+		return clean_id
 	}
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		return flat.source_type_name(g.struct_default_canonical_type_text(flat.source_type_id(clean), module_name, file))
+	// Declaration indexes still use declaration-name text.
+	clean := flat.source_type_name(clean_id)
+	mut imported := u32(0)
+	for candidate_id in g.tc.file_selective_import_ids(file, clean_id) or { []u32{} } {
+		if !g.struct_default_type_id_known(candidate_id) { continue }
+		if imported != 0 && imported != candidate_id { return clean_id }
+		imported = candidate_id
 	}
-	space := typeof_display_top_level_space_index(clean)
-	if space > 0 {
-		head := trimmed_space(clean[..space])
-		tail := trimmed_space(clean[space + 1..])
-		if tail.len > 0 {
-			return '${head} ${flat.source_type_name(g.struct_default_canonical_type_text(flat.source_type_id(tail), module_name, file))}'
-		}
-	}
-	return flat.source_type_name(g.struct_default_canonical_type_text(flat.source_type_id(clean), module_name, file))
-}
-
-fn (g &FlatGen) struct_default_canonical_leaf_type_text(
-	name string,
-	module_name string,
-	file string
-) string {
-	clean := flat.source_type_name(g.canonical_import_alias_type_text_in_file(flat.source_type_id(name), file))
-	if clean.contains('.') || module_name.len == 0 || module_name == 'builtin'
-		|| types.is_builtin_type_name(clean) {
-		return clean
-	}
-	mut imported := ''
-	for candidate in g.file_selective_import_candidates(file, clean) or { []string{} } {
-		if !g.struct_default_type_key_known(candidate) {
-			continue
-		}
-		if imported.len > 0 && imported != candidate {
-			return clean
-		}
-		imported = candidate
-	}
-	if imported.len > 0 {
-		return imported
-	}
+	if imported != 0 { return imported }
 	lookup := qualify_name_in_module(module_name, clean)
 	if g.struct_default_type_key_known(lookup) {
 		if module_name == 'main' {
-			return 'main.${clean}'
+			return flat.source_type_composition_two(.qualified, flat.source_type_id('main'), clean_id)
 		}
-		return lookup
+		return flat.source_type_id(lookup)
 	}
-	return clean
+	return clean_id
 }
 
 fn (g &FlatGen) struct_default_type_key_known(name string) bool {
-	return name in g.tc.structs || g.tc.type_aliases.contains(name) || name in g.tc.interface_names
-		|| g.tc.sum_types.contains(name) || name in g.tc.enum_names || name in g.tc.flag_enums
-		|| name in g.struct_decl_infos
+	name_id := flat.source_type_existing_id(name) or { return false }
+	return g.struct_default_type_id_known(name_id)
+}
+
+// struct_default_type_id_known reports whether a spelling ID names a declared type.
+fn (g &FlatGen) struct_default_type_id_known(name_id u32) bool {
+	return name_id in g.tc.structs || g.tc.type_aliases.contains(name_id) || name_id in g.tc.interface_names
+		|| g.tc.sum_types.contains(name_id) || name_id in g.tc.enum_names || name_id in g.tc.flag_enums
+		|| name_id in g.struct_decl_infos
 }
 
 fn promoted_struct_init_has_descendant(set_fields map[string]bool, designator string) bool {
@@ -2590,7 +2543,7 @@ fn (mut g FlatGen) gen_promoted_struct_literal_default(value_id flat.NodeId, typ
 	if value.kind != .struct_init {
 		return has_field
 	}
-	lookup_name := g.struct_init_fields_key(g.struct_init_lookup_type_name(g.generic_default_type_id(flat.source_type_id(value.value))), type_name_id)
+	lookup_name := g.struct_init_fields_key(g.struct_init_lookup_type_name(g.generic_default_type_id(value.source_value_id())), type_name_id)
 	mut has := has_field
 	for i in 0 .. value.children_count {
 		field := g.a.child_node(value, i)
@@ -2629,7 +2582,6 @@ fn (mut g FlatGen) gen_promoted_struct_literal_default(value_id flat.NodeId, typ
 // initialized embedded struct. Nested designators keep the promoted expressions in
 // source order while avoiding a second initializer for the whole embedded field.
 fn (mut g FlatGen) gen_promoted_struct_defaults(type_name_id u32, designator_prefix string, mut promoted_set_fields map[string]bool, has_field bool) bool {
-	type_name := flat.source_type_name(type_name_id)
 	mut has := has_field
 	lookup_name := g.struct_init_fields_key(type_name_id, type_name_id)
 	mut explicitly_defaulted := map[string]bool{}
@@ -2664,15 +2616,15 @@ fn (mut g FlatGen) gen_promoted_struct_defaults(type_name_id u32, designator_pre
 		}
 		g.restore_struct_default_context(old_ctx)
 	}
-	defaults_key := if flat.source_type_name(lookup_name) in g.tc.structs {
-		flat.source_type_name(lookup_name)
+	defaults_type_id := if lookup_name in g.tc.structs {
+		lookup_name
 	} else {
-		type_name
+		type_name_id
 	}
-	if defaults_key !in g.tc.structs {
+	if defaults_type_id !in g.tc.structs {
 		return has
 	}
-	for field in g.tc.structs[defaults_key] {
+	for field in g.tc.structs[defaults_type_id] {
 		field_designator := '${designator_prefix}.${c_field_name(field.name)}'
 		if field_designator in promoted_set_fields || field.name in explicitly_defaulted {
 			continue
@@ -2684,7 +2636,7 @@ fn (mut g FlatGen) gen_promoted_struct_defaults(type_name_id u32, designator_pre
 			}
 			continue
 		}
-		has = g.gen_unset_struct_field_default(flat.source_type_id(defaults_key), field.name, field.typ, field_designator, has)
+		has = g.gen_unset_struct_field_default(defaults_type_id, field.name, field.typ, field_designator, has)
 	}
 	return has
 }
@@ -2709,17 +2661,19 @@ fn (mut g FlatGen) struct_default_field_type_text(
 	// A qualified name (including a `main.` generic argument canonicalized on the
 	// caller's side) is exact. A bare name must keep resolving in the declaring
 	// module first, or a same-named type of `main` would shadow it.
-	if field_type.contains('.') {
+	if flat.source_type_shape(field_type_id).has(.dotted) {
 		if exact := g.exact_known_import_type_text(field_type_id) {
 			return exact
 		}
 	}
-	if field_type_id != 0 && !field_type.contains('.') && info.module.len > 0 && info.module != 'main'
+	if field_type_id != 0 && !flat.source_type_shape(field_type_id).has(.dotted) && info.module.len > 0 && info.module != 'main'
 		&& info.module != 'builtin' {
 		qtyp := '${info.module}.${field_type}'
-		if qtyp in g.tc.enum_names || qtyp in g.tc.structs || g.tc.sum_types.contains(qtyp)
-			|| qtyp in g.tc.interface_names {
-			return *g.tc.parse_type(flat.source_type_id(qtyp))
+		if qtyp_id := flat.source_type_existing_id(qtyp) {
+			if qtyp_id in g.tc.enum_names || qtyp_id in g.tc.structs || g.tc.sum_types.contains(qtyp_id)
+				|| qtyp_id in g.tc.interface_names {
+				return *g.tc.parse_type(qtyp_id)
+			}
 		}
 	}
 	return *g.tc.parse_type(field_type_id)
@@ -2731,8 +2685,8 @@ fn (mut g FlatGen) struct_default_field_type_text(
 fn (g &FlatGen) generic_default_type_text(type_text string) string {
 	if g.struct_default_generic_params.len > 0
 		&& g.struct_default_generic_params.len == g.struct_default_generic_args.ids.len {
-		return substitute_shared_generic_type_text_uncached(type_text, g.struct_default_generic_params,
-			g.struct_default_generic_args.ids)
+		return flat.source_type_name(substitute_shared_generic_type_text(flat.source_type_id(type_text), g.struct_default_generic_params,
+			g.struct_default_generic_args.ids))
 	}
 	return type_text
 }
@@ -2864,19 +2818,24 @@ fn (mut g FlatGen) gen_default_value_for_clean_type(clean_typ types.Type) {
 			return
 		}
 		sum_name_id := g.resolve_sum_name(clean_typ.source_type_id())
-		variants := g.tc.sum_types.type_ids(flat.source_type_name(sum_name_id)) or { []u32{} }
+		variants := g.tc.sum_types.type_ids(sum_name_id) or { []u32{} }
 		if variants.len > 0 {
 			variant := variants[0]
 			variant_type := unalias_type(g.tc.parse_type(variant))
 			ct := g.value_c_type(clean_typ)
 			variant_field := string(sum_field_name(flat.source_type_name(variant)))
+			g.write(g.sum_initializer_prefix(sum_name_id, ct, g.sum_type_index(sum_name_id, variant), variant_field, false))
 			if variant_type is types.Pointer {
-				g.write('(${ct}){.typ = ${g.sum_type_index(sum_name_id, variant)}, .${variant_field} = NULL}')
+				g.write('NULL')
+				g.write(g.sum_initializer_suffix(false))
 				return
 			}
-			g.write('(${ct}){.typ = ${g.sum_type_index(sum_name_id, variant)}, .${variant_field} = ')
-			g.gen_default_value_for_type(variant_type)
-			g.write('}')
+			if variant_type is types.ArrayFixed {
+				g.write(g.empty_fixed_array_initializer_string(variant_type))
+			} else {
+				g.gen_default_value_for_type(variant_type)
+			}
+			g.write(g.sum_initializer_suffix(false))
 			return
 		}
 	}
@@ -2887,31 +2846,35 @@ fn (mut g FlatGen) gen_default_value_for_clean_type(clean_typ types.Type) {
 		return
 	}
 	if clean_typ is types.Struct
-		&& (!clean_typ.name().starts_with('C.') || g.struct_needs_default_init(clean_typ.source_type_id())) {
+		&& (!flat.source_type_query(clean_typ.source_type_id()).has(.c_prefix) || g.struct_needs_default_init(clean_typ.source_type_id())) {
 		ct := g.tc.c_type(raw_typ)
+		cpp_start := g.sb.len
 		g.write('(${ct}){')
 		mut set_fields := map[string]bool{}
 		mut has_field := g.gen_struct_default_fields(clean_typ.source_type_id(), mut set_fields, false)
-		mut sname := g.tc.qualify_name(clean_typ.name())
-		if clean_typ.name() in g.tc.structs {
-			sname = clean_typ.name()
+		type_name_id := clean_typ.source_type_id()
+		sname_id := if type_name_id in g.tc.structs {
+			type_name_id
+		} else {
+			g.tc.qualify_type_name(type_name_id)
 		}
-		if sname in g.tc.structs {
-			for f in g.tc.structs[sname] {
+		if sname_id in g.tc.structs {
+			for f in g.tc.structs[sname_id] {
 				if f.name in set_fields {
 					continue
 				}
-				has_field = g.gen_unset_struct_field_default(flat.source_type_id(sname), f.name, f.typ, g.cname(f.name), has_field)
+				has_field = g.gen_unset_struct_field_default(sname_id, f.name, f.typ, g.cname(f.name), has_field)
 			}
 		}
 		if !has_field {
-			g.write(if g.struct_type_is_empty(flat.source_type_id(sname)) {
+			g.write(if g.struct_type_is_empty(sname_id) {
 				'E_STRUCT'
 			} else {
 				'0'
 			})
 		}
 		g.write('}')
+		g.cpp_order_struct_initializer(cpp_start, ct, sname_id)
 		return
 	}
 	ct := g.value_c_type(clean_typ)
@@ -2954,8 +2917,12 @@ fn (g &FlatGen) enum_nonzero_default_expr(typ types.Type) ?string {
 		return none
 	}
 	if !isnil(g.tc) {
-		enum_name := flat.source_type_name(type_name_id).trim_string_left('main.')
-		if value := g.tc.comptime_enum_decl_first_value(flat.source_type_id(enum_name)) {
+		enum_name := if flat.source_type_query(type_name_id).has(.main_prefix) {
+			flat.source_type_syntax(type_name_id).main_base()
+		} else {
+			type_name_id
+		}
+		if value := g.tc.comptime_enum_decl_first_value(enum_name) {
 			if value == 0 {
 				return none
 			}
@@ -2999,7 +2966,7 @@ fn (g &FlatGen) type_has_enum_default(typ types.Type, mut visited map[u32]bool) 
 	}
 	if clean is types.Struct {
 		type_id := clean.source_type_id()
-		if clean.name().starts_with('C.') || visited[type_id] {
+		if flat.source_type_query(clean.source_type_id()).has(.c_prefix) || visited[type_id] {
 			return false
 		}
 		visited[type_id] = true
@@ -3019,11 +2986,12 @@ fn (g &FlatGen) type_has_enum_default(typ types.Type, mut visited map[u32]bool) 
 
 fn (g &FlatGen) enum_type_name_is_flag(type_name_id u32) bool {
 	type_name := flat.source_type_name(type_name_id)
-	if type_name in g.tc.flag_enums || g.tc.qualify_name(type_name) in g.tc.flag_enums {
+	if type_name_id in g.tc.flag_enums || g.tc.qualify_type_name(type_name_id) in g.tc.flag_enums {
 		return true
 	}
-	if !type_name.contains('.') {
-		for candidate, _ in g.tc.flag_enums {
+	if !flat.source_type_shape(type_name_id).has(.dotted) {
+		for registry_candidate_id, _ in g.tc.flag_enums {
+			candidate := flat.source_type_name(registry_candidate_id)
 			if candidate.all_after_last('.') == type_name {
 				return true
 			}
@@ -3034,20 +3002,23 @@ fn (g &FlatGen) enum_type_name_is_flag(type_name_id u32) bool {
 
 fn (g &FlatGen) enum_fields_for_type(type_name_id u32) ?[]string {
 	type_name := flat.source_type_name(type_name_id)
-	if fields := g.tc.enum_fields[type_name] {
+	if fields := g.tc.enum_fields[type_name_id] {
 		return fields
 	}
-	if !type_name.contains('.') && g.tc.cur_module.len > 0 && g.tc.cur_module != 'main'
+	if !flat.source_type_shape(type_name_id).has(.dotted) && g.tc.cur_module.len > 0 && g.tc.cur_module != 'main'
 		&& g.tc.cur_module != 'builtin' {
 		qname := '${g.tc.cur_module}.${type_name}'
-		if fields := g.tc.enum_fields[qname] {
-			return fields
+		if qname_id := flat.source_type_existing_id(qname) {
+			if fields := g.tc.enum_fields[qname_id] {
+				return fields
+			}
 		}
 	}
-	if !type_name.contains('.') {
+	if !flat.source_type_shape(type_name_id).has(.dotted) {
 		mut found := []string{}
 		mut ok := false
-		for ename, fields in g.tc.enum_fields {
+		for registry_ename_id, fields in g.tc.enum_fields {
+			ename := flat.source_type_name(registry_ename_id)
 			if ename.all_after_last('.') != type_name {
 				continue
 			}
@@ -3188,17 +3159,19 @@ fn (mut g FlatGen) gen_params_struct_arg(typ types.Type, node flat.Node, field_s
 			set_fields[field.value] = true
 			has_field = true
 		}
-		mut sname := g.tc.qualify_name(typ.name())
-		if typ.name() in g.tc.structs {
-			sname = typ.name()
+		type_name_id := typ.source_type_id()
+		sname_id := if type_name_id in g.tc.structs {
+			type_name_id
+		} else {
+			g.tc.qualify_type_name(type_name_id)
 		}
 		has_field = g.gen_struct_default_fields(typ.source_type_id(), mut set_fields, has_field)
-		if sname in g.tc.structs {
-			for f in g.tc.structs[sname] {
+		if sname_id in g.tc.structs {
+			for f in g.tc.structs[sname_id] {
 				if f.name in set_fields {
 					continue
 				}
-				has_field = g.gen_unset_struct_field_default(flat.source_type_id(sname), f.name, f.typ, g.cname(f.name), has_field)
+				has_field = g.gen_unset_struct_field_default(sname_id, f.name, f.typ, g.cname(f.name), has_field)
 			}
 		}
 		g.write('}')
@@ -3209,8 +3182,7 @@ fn (mut g FlatGen) gen_params_struct_arg(typ types.Type, node flat.Node, field_s
 
 // is_scalar_zero_init_type reports whether is scalar zero init type applies in c.
 fn (g &FlatGen) is_scalar_zero_init_type(type_name_id u32, c_type string) bool {
-	type_name := flat.source_type_name(type_name_id)
-	if type_name in g.tc.structs || g.tc.qualify_name(type_name) in g.tc.structs {
+	if type_name_id in g.tc.structs || g.tc.qualify_type_name(type_name_id) in g.tc.structs {
 		return false
 	}
 	if _ := g.find_struct_decl(type_name_id) {
@@ -3225,7 +3197,7 @@ fn (g &FlatGen) is_scalar_c_type(c_type string) bool {
 		return true
 	}
 	return c_type in ['bool', 'char', 'byte', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64',
-		'int', 'isize', 'usize', 'size_t', 'ptrdiff_t', 'float', 'double', 'voidptr',
+		'int', 'isize', 'uint', 'size_t', 'ptrdiff_t', 'float', 'double', 'voidptr',
 		types.portable_int_c_type]
 }
 
@@ -3318,10 +3290,13 @@ fn (g &FlatGen) scalar_zero_init(c_type string) string {
 
 // StructDeclInfo stores struct decl info metadata used by c.
 struct StructDeclInfo {
-	node          flat.Node
-	node_id       int
-	module        string
-	file          string
+	node    flat.Node
+	node_id int
+	module  string
+	file    string
+	// Native ownership follows the original V declaration, while file keeps the
+	// parsed header's import context for expressions such as field defaults.
+	original_file string
 	full_name     u32
 	shared_fields []flat.NodeId
 }
@@ -3359,71 +3334,19 @@ struct SharedTypeInfo {
 }
 
 fn shared_inner_type_text(raw_id u32) ?u32 {
-	shape := flat.source_type_shape(raw_id)
-	if !shape.has(.padded) && !shape.has(.shared_type) {
-		return none
-	}
-	return shared_inner_type_text_bytes(trimmed_space(flat.source_type_name(raw_id)))
-}
-
-fn shared_inner_type_text_bytes(clean string) ?u32 {
-	if clean.starts_with('shared ') {
-		return flat.source_type_id(trimmed_space(clean[7..]))
-	}
-	return none
+	clean := flat.source_type_syntax(raw_id).trimmed()
+	if !flat.source_type_shape(clean).has(.shared_type) { return none }
+	return flat.source_type_syntax(flat.source_type_syntax(clean).raw_base()).trimmed()
 }
 
 fn shared_array_inner_type_text(raw_id u32) ?u32 {
-	shape := flat.source_type_shape(raw_id)
-	if !shape.has(.padded) && !shape.has(.array_type) && !shape.has(.pointer) {
-		return none
-	}
-	text := flat.source_type_name(raw_id)
-	if !type_text_may_be_shared_array(text) {
-		return none
-	}
-	mut clean := trimmed_space(text)
-	for clean.starts_with('&') {
-		clean = trimmed_space(clean[1..])
-	}
-	if !clean.starts_with('[]') {
-		return none
-	}
-	return shared_inner_type_text_bytes(trimmed_space(clean[2..]))
-}
-
-// type_text_may_be_shared_array scans `&... []shared ` in place. It rejects
-// every text that shared_array_inner_type_text rejects, without its copies.
-@[direct_array_access]
-fn type_text_may_be_shared_array(text string) bool {
-	mut i := 0
-	for {
-		for i < text.len && text[i] in [` `, `\n`, `\t`, `\v`, `\f`, `\r`] {
-			i++
-		}
-		if i < text.len && text[i] == `&` {
-			i++
-			continue
-		}
-		break
-	}
-	if i + 1 >= text.len || text[i] != `[` || text[i + 1] != `]` {
-		return false
-	}
-	i += 2
-	for i < text.len && text[i] in [` `, `\n`, `\t`, `\v`, `\f`, `\r`] {
-		i++
-	}
-	return i + 7 <= text.len && text[i] == `s` && text[i + 1] == `h` && text[i + 2] == `a`
-		&& text[i + 3] == `r` && text[i + 4] == `e` && text[i + 5] == `d` && text[i + 6] == ` `
+	clean := flat.source_type_syntax(raw_id).pointer_base()
+	if !flat.source_type_shape(clean).has(.array_type) { return none }
+	return shared_inner_type_text(flat.source_type_syntax(clean).raw_base())
 }
 
 fn shared_array_raw_is_ptr(raw_id u32) bool {
-	shape := flat.source_type_shape(raw_id)
-	if !shape.has(.padded) {
-		return shape.has(.pointer)
-	}
-	return trimmed_space(flat.source_type_name(raw_id)).starts_with('&')
+	return flat.source_type_shape(flat.source_type_syntax(raw_id).trimmed()).has(.pointer)
 }
 
 fn (g &FlatGen) shared_alias_pointer_type_from_text(raw_id u32) ?types.Type {
@@ -3432,41 +3355,30 @@ fn (g &FlatGen) shared_alias_pointer_type_from_text(raw_id u32) ?types.Type {
 		&& !shape.has(.padded) && !shape.has(.pointer) && !shape.has(.shared_type) {
 		return none
 	}
-	clean := trimmed_space(flat.source_type_name(raw_id))
-	if clean.len == 0 || clean.starts_with('?') || clean.starts_with('!') {
+	clean_id := flat.source_type_syntax(raw_id).trimmed()
+	clean_shape := flat.source_type_shape(clean_id)
+	if clean_id == 0 || clean_shape.has(.option_type) || clean_shape.has(.result_type) {
 		return none
 	}
-	if clean.starts_with('&') {
-		inner := g.shared_alias_pointer_type_from_text(flat.source_type_id(clean[1..])) or { return none }
-		return types.Type(types.Pointer{
-			base_type: types.new_type_reference(types.Type(inner))
-		})
+	if clean_shape.has(.pointer) {
+		inner := g.shared_alias_pointer_type_from_text(flat.source_type_syntax(clean_id).raw_base()) or { return none }
+		return types.Type(types.Pointer{ base_type: types.new_type_reference(types.Type(inner)) })
 	}
-	if inner := shared_inner_type_text_bytes(clean) {
-		return types.Type(types.Pointer{
-			base_type: g.tc.parse_type(inner)
-		})
+	if inner := shared_inner_type_text(clean_id) {
+		return types.Type(types.Pointer{ base_type: g.tc.parse_type(inner) })
 	}
-	if g.shared_alias_index_ready && g.shared_alias_pointer_shorts.len == 0 {
-		return none
-	}
-	for candidate in [clean, g.tc.qualify_name(clean)] {
-		if target_source_id := g.tc.type_aliases.type_id(candidate) {
+	if g.shared_alias_index_ready && g.shared_alias_pointer_shorts.len == 0 { return none }
+	for candidate_id in [clean_id, g.tc.qualify_type_name(clean_id)] {
+		if target_source_id := g.tc.type_aliases.type_id(candidate_id) {
 			if inner := shared_inner_type_text(target_source_id) {
-				return types.Type(types.Pointer{
-					base_type: g.tc.parse_type(inner)
-				})
+				return types.Type(types.Pointer{ base_type: g.tc.parse_type(inner) })
 			}
 		}
 	}
-	if !clean.contains('.') {
-		if found := g.shared_alias_pointer_shorts[clean] {
-			if found == 0 {
-				return none
-			}
-			return types.Type(types.Pointer{
-				base_type: g.tc.parse_type(found)
-			})
+	if !clean_shape.has(.dotted) {
+		if found := g.shared_alias_pointer_shorts[clean_id] {
+			if found == 0 { return none }
+			return types.Type(types.Pointer{ base_type: g.tc.parse_type(found) })
 		}
 	}
 	return none
@@ -3474,9 +3386,13 @@ fn (g &FlatGen) shared_alias_pointer_type_from_text(raw_id u32) ?types.Type {
 
 fn (mut g FlatGen) precompute_shared_alias_pointer_shorts() {
 	g.shared_alias_index_ready = true
-	for name, target_id in g.tc.type_aliases.ids {
+	for registry_name_id, target_id in g.tc.type_aliases.ids {
 		inner := shared_inner_type_text(target_id) or { continue }
-		short := name.all_after_last('.')
+		short := if flat.source_type_shape(registry_name_id).has(.dotted) {
+			flat.source_type_syntax(registry_name_id).unqualified()
+		} else {
+			registry_name_id
+		}
 		if existing := g.shared_alias_pointer_shorts[short] {
 			if existing != inner {
 				g.shared_alias_pointer_shorts[short] = 0
@@ -3528,9 +3444,10 @@ fn (g &FlatGen) shared_generic_app_parts(typ_id u32) (u32, []u32, bool) {
 			}
 		}
 	}
-	base, args, ok := parse_shared_generic_app_parts(flat.source_type_name(typ_id))
-	base_id := flat.source_type_id(base)
-	args_ids := flat.TypeTextList.from_names(args).ids
+	syntax := flat.source_type_syntax(typ_id)
+	base_id := syntax.cgen_raw_app_base()
+	args_ids := syntax.cgen_raw_app_args().clone()
+	ok := syntax.cgen_raw_app_valid()
 	if !isnil(g.generic_app_cache) {
 		mut cache := g.generic_app_cache
 		cache.entries[typ_id] = GenericAppInfo{
@@ -3542,19 +3459,24 @@ fn (g &FlatGen) shared_generic_app_parts(typ_id u32) (u32, []u32, bool) {
 	return base_id, args_ids, ok
 }
 
+fn parse_shared_generic_app_parts_id(typ_id u32) (u32, []u32, bool) {
+	shape := flat.source_type_shape(typ_id)
+	if !shape.has(.bracketed) || shape.has(.leading_bracket)
+		|| shape.has(.function_compact) || shape.has(.function_spaced) {
+		return 0, []u32{}, false
+	}
+	syntax := flat.source_type_syntax(typ_id)
+	return syntax.cgen_raw_app_base(), syntax.cgen_raw_app_args(), syntax.cgen_raw_app_valid()
+}
+
 fn parse_shared_generic_app_parts(typ string) (string, []string, bool) {
-	if typ.starts_with('fn(') || typ.starts_with('fn (') {
+	// The parts need the bracketed shape, which requires a `[`; skip interning
+	// every plain spelling only to learn that.
+	if !typ.contains_u8(`[`) {
 		return '', []string{}, false
 	}
-	bracket := typ.index_u8(`[`)
-	if bracket <= 0 {
-		return '', []string{}, false
-	}
-	bracket_end := shared_generic_matching_bracket(typ, bracket)
-	if bracket_end <= bracket || bracket_end >= typ.len {
-		return '', []string{}, false
-	}
-	return typ[..bracket], shared_split_generic_args(typ[bracket + 1..bracket_end]), true
+	base, args, ok := parse_shared_generic_app_parts_id(flat.source_type_id(typ))
+	return flat.source_type_name(base), flat.TypeTextList{ ids: args }.names(), ok
 }
 
 fn shared_generic_matching_bracket(s string, start int) int {
@@ -3573,387 +3495,219 @@ fn shared_generic_matching_bracket(s string, start int) int {
 }
 
 fn shared_split_generic_args(s string) []string {
-	mut parts := []string{}
-	mut bracket_depth := 0
-	mut paren_depth := 0
-	mut start := 0
-	for i in 0 .. s.len {
-		match s[i] {
-			`[` {
-				bracket_depth++
-			}
-			`]` {
-				bracket_depth--
-			}
-			`(` {
-				paren_depth++
-			}
-			`)` {
-				paren_depth--
-			}
-			`,` {
-				if bracket_depth == 0 && paren_depth == 0 {
-					parts << trimmed_space(s[start..i])
-					start = i + 1
-				}
-			}
-			else {}
-		}
-	}
-	parts << trimmed_space(s[start..])
-	return parts
+	return flat.TypeTextList{ ids: flat.source_type_syntax(flat.source_type_id(s)).cgen_parts() }.names()
 }
 
-// substitute_shared_generic_type_text specializes a source spelling within its numeric boundary.
+// substitute_shared_generic_type_text retains the source ID of exact generic arguments.
 fn substitute_shared_generic_type_text(typ_id u32, params []string, args []u32) u32 {
-	source := flat.source_type_name(typ_id)
-	result := substitute_shared_generic_type_text_uncached(source, params, args)
-	return if result == source { typ_id } else { flat.source_type_id(result) }
+	if args.len == 0 { return typ_id }
+	return substitute_shared_generic_type_id(typ_id, flat.TypeTextList.from_names(params).ids, args)
 }
 
-fn substitute_shared_generic_type_text_uncached(typ string, params []string, args []u32) string {
-	clean := trimmed_space(typ)
-	if clean.len == 0 || args.len == 0 {
-		return typ
-	}
+fn substitute_shared_generic_type_id(typ_id u32, params []u32, args []u32) u32 {
+	clean := flat.source_type_syntax(typ_id).trimmed()
+	if clean == 0 { return typ_id }
 	for i, param in params {
-		if clean == param {
-			if i < args.len {
-				return flat.source_type_name(args[i])
+		if clean == param { return if i < args.len { args[i] } else { clean } }
+	}
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	if kind := shared_type_wrapper_composition(shape) {
+		return flat.source_type_composition_one(kind, substitute_shared_generic_type_id(syntax.raw_base(), params, args))
+	}
+	if shape.has(.function_compact) || shape.has(.function_spaced) {
+		if !syntax.function_closed() { return clean }
+		mut parts := []u32{cap: syntax.cgen_function_params().len + 1}
+		for part in syntax.cgen_function_params() {
+			if part == 0 { continue }
+			parts << substitute_shared_generic_fn_param_id(part, params, args)
+		}
+		if syntax.function_result() != 0 {
+			parts << substitute_shared_generic_type_id(syntax.function_result(), params, args)
+		}
+		kind := if syntax.function_result() != 0 {
+			if shape.has(.function_spaced) {
+				flat.SourceTypeComposition.function_type_spaced
+			} else {
+				flat.SourceTypeComposition.function_type
 			}
-			return clean
+		} else {
+			if shape.has(.function_spaced) {
+				flat.SourceTypeComposition.void_function_type_spaced
+			} else {
+				flat.SourceTypeComposition.void_function_type
+			}
 		}
+		return flat.source_type_composition(kind, parts)
 	}
-	if clean.starts_with('&') {
-		return '&' + substitute_shared_generic_type_text_uncached(clean[1..], params, args)
+	if shape.has(.map_type) && syntax.bracket_closed() {
+		return flat.source_type_composition_two(.map,
+			substitute_shared_generic_type_id(syntax.bracket_raw_inner(), params, args),
+			substitute_shared_generic_type_id(syntax.raw_base(), params, args))
 	}
-	if clean.starts_with('mut ') {
-		return 'mut ' + substitute_shared_generic_type_text_uncached(clean[4..], params, args)
+	if shape.has(.leading_bracket) && syntax.bracket_closed() {
+		return flat.source_type_composition_two(.fixed_array, syntax.bracket_raw_inner(),
+			substitute_shared_generic_type_id(syntax.raw_base(), params, args))
 	}
-	if clean.starts_with('?') {
-		return '?' + substitute_shared_generic_type_text_uncached(clean[1..], params, args)
-	}
-	if clean.starts_with('!') {
-		return '!' + substitute_shared_generic_type_text_uncached(clean[1..], params, args)
-	}
-	if clean.starts_with('...') {
-		return '...' + substitute_shared_generic_type_text_uncached(clean[3..], params, args)
-	}
-	if clean.starts_with('shared ') {
-		return 'shared ' + substitute_shared_generic_type_text_uncached(clean[7..], params, args)
-	}
-	if clean.starts_with('atomic ') {
-		return 'atomic ' + substitute_shared_generic_type_text_uncached(clean[7..], params, args)
-	}
-	if clean.starts_with('chan ') {
-		return 'chan ' + substitute_shared_generic_type_text_uncached(clean[5..], params, args)
-	}
-	if clean.starts_with('thread ') {
-		return 'thread ' + substitute_shared_generic_type_text_uncached(clean[7..], params, args)
-	}
-	if clean.starts_with('[]') {
-		return '[]' + substitute_shared_generic_type_text_uncached(clean[2..], params, args)
-	}
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		return substitute_shared_generic_fn_type_text_uncached(clean, params, args)
-	}
-	if clean.starts_with('map[') {
-		bracket_end := shared_generic_matching_bracket(clean, 3)
-		if bracket_end < clean.len {
-			key := substitute_shared_generic_type_text_uncached(clean[4..bracket_end], params, args)
-			val := substitute_shared_generic_type_text_uncached(clean[bracket_end + 1..], params, args)
-			return 'map[${key}]${val}'
+	if syntax.tuple_like() && syntax.tuple_contains_comma() {
+		mut parts := []u32{cap: syntax.tuple_components().len}
+		for part in syntax.tuple_components() {
+			parts << substitute_shared_generic_type_id(part, params, args)
 		}
+		return flat.source_type_composition(.multi_return, parts)
 	}
-	if clean.starts_with('[') {
-		bracket_end := shared_generic_matching_bracket(clean, 0)
-		if bracket_end < clean.len {
-			return clean[..bracket_end + 1] + substitute_shared_generic_type_text_uncached(clean[bracket_end + 1..], params, args)
+	if syntax.cgen_app_valid() {
+		mut parts := []u32{cap: syntax.cgen_app_args().len + 1}
+		parts << syntax.cgen_app_base()
+		for arg in syntax.cgen_app_args() {
+			parts << substitute_shared_generic_type_id(arg, params, args)
 		}
-	}
-	if clean.starts_with('(') && clean.ends_with(')') && clean.contains(',') {
-		mut parts := []string{}
-		for part in shared_split_generic_args(clean[1..clean.len - 1]) {
-			parts << substitute_shared_generic_type_text_uncached(part, params, args)
-		}
-		return '(' + parts.join(', ') + ')'
-	}
-	base, nested_args, ok := parse_shared_generic_app_parts(clean)
-	if ok {
-		mut resolved_args := []string{}
-		for arg in nested_args {
-			resolved_args << substitute_shared_generic_type_text_uncached(arg, params, args)
-		}
-		return '${base}[${resolved_args.join(', ')}]'
+		return flat.source_type_composition(.generic, parts)
 	}
 	return clean
 }
 
-fn substitute_shared_generic_fn_type_text_uncached(typ string, params []string, args []u32) string {
-	open := typ.index_u8(`(`)
-	if open < 0 {
-		return typ
+fn substitute_shared_generic_fn_param_id(param_id u32, params []u32, args []u32) u32 {
+	clean := flat.source_type_syntax(param_id).trimmed()
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	if shape.has(.mutable_type) {
+		return flat.source_type_composition_one(.mutable_parameter,
+			substitute_shared_generic_fn_param_id(syntax.raw_base(), params, args))
 	}
-	close := codegen_matching_paren(typ, open)
-	if close <= open || close >= typ.len {
-		return typ
+	if shape.has(.function_compact) || shape.has(.function_spaced) {
+		return substitute_shared_generic_type_id(clean, params, args)
 	}
-	mut param_parts := []string{}
-	for part in shared_split_generic_args(typ[open + 1..close]) {
-		if trimmed_space(part).len == 0 {
-			continue
-		}
-		param_parts << substitute_shared_generic_fn_param_text_uncached(part, params, args)
+	if syntax.top_space_valid() && syntax.top_space_tail() != 0 {
+		return flat.source_type_composition_two(.named_parameter, syntax.top_space_head(),
+			substitute_shared_generic_type_id(syntax.top_space_tail(), params, args))
 	}
-	mut resolved := typ[..open + 1] + param_parts.join(', ') + ')'
-	ret := trimmed_space(typ[close + 1..])
-	if ret.len > 0 {
-		resolved += ' ' + substitute_shared_generic_type_text_uncached(ret, params, args)
-	}
-	return resolved
-}
-
-fn substitute_shared_generic_fn_param_text_uncached(param string, params []string, args []u32) string {
-	clean := trimmed_space(param)
-	if clean.starts_with('mut ') {
-		return 'mut ' + substitute_shared_generic_fn_param_text_uncached(clean[4..], params, args)
-	}
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		return substitute_shared_generic_type_text_uncached(clean, params, args)
-	}
-	space := typeof_display_top_level_space_index(clean)
-	if space > 0 {
-		head := trimmed_space(clean[..space])
-		tail := trimmed_space(clean[space + 1..])
-		if tail.len > 0 {
-			return '${head} ${substitute_shared_generic_type_text_uncached(tail, params, args)}'
-		}
-	}
-	return substitute_shared_generic_type_text_uncached(clean, params, args)
+	return substitute_shared_generic_type_id(clean, params, args)
 }
 
 fn shared_type_text_uses_generic_params(typ_id u32, params []string) bool {
-	return shared_type_text_uses_generic_params_uncached(flat.source_type_name(typ_id), params)
+	if params.len == 0 { return false }
+	return shared_type_id_uses_generic_params(typ_id, flat.TypeTextList.from_names(params).ids)
 }
 
-fn shared_type_text_uses_generic_params_uncached(typ string, params []string) bool {
-	if params.len == 0 {
+fn shared_type_id_uses_generic_params(typ_id u32, params []u32) bool {
+	clean := flat.source_type_syntax(typ_id).trimmed()
+	if clean == 0 { return false }
+	for param in params { if clean == param { return true } }
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	if _ := shared_type_wrapper_composition(shape) {
+		return shared_type_id_uses_generic_params(syntax.raw_base(), params)
+	}
+	if shape.has(.map_type) && syntax.bracket_closed() {
+		return shared_type_id_uses_generic_params(syntax.bracket_raw_inner(), params)
+			|| shared_type_id_uses_generic_params(syntax.raw_base(), params)
+	}
+	if shape.has(.leading_bracket) && syntax.bracket_closed() {
+		return shared_type_id_uses_generic_params(syntax.raw_base(), params)
+	}
+	if syntax.tuple_like() {
+		for part in syntax.tuple_components() {
+			if shared_type_id_uses_generic_params(part, params) { return true }
+		}
 		return false
 	}
-	clean := trimmed_space(typ)
-	if clean.len == 0 {
-		return false
-	}
-	for param in params {
-		if clean == param {
-			return true
-		}
-	}
-	if clean.starts_with('&') {
-		return shared_type_text_uses_generic_params_uncached(clean[1..], params)
-	}
-	if clean.starts_with('mut ') {
-		return shared_type_text_uses_generic_params_uncached(clean[4..], params)
-	}
-	if clean.starts_with('?') || clean.starts_with('!') {
-		return shared_type_text_uses_generic_params_uncached(clean[1..], params)
-	}
-	if clean.starts_with('...') {
-		return shared_type_text_uses_generic_params_uncached(clean[3..], params)
-	}
-	if clean.starts_with('shared ') {
-		return shared_type_text_uses_generic_params_uncached(clean[7..], params)
-	}
-	if clean.starts_with('atomic ') {
-		return shared_type_text_uses_generic_params_uncached(clean[7..], params)
-	}
-	if clean.starts_with('chan ') {
-		return shared_type_text_uses_generic_params_uncached(clean[5..], params)
-	}
-	if clean.starts_with('thread ') {
-		return shared_type_text_uses_generic_params_uncached(clean[7..], params)
-	}
-	if clean.starts_with('[]') {
-		return shared_type_text_uses_generic_params_uncached(clean[2..], params)
-	}
-	if clean.starts_with('map[') {
-		bracket_end := shared_generic_matching_bracket(clean, 3)
-		if bracket_end < clean.len {
-			return shared_type_text_uses_generic_params_uncached(clean[4..bracket_end], params)
-				|| shared_type_text_uses_generic_params_uncached(clean[bracket_end + 1..], params)
-		}
-	}
-	if clean.starts_with('[') {
-		bracket_end := shared_generic_matching_bracket(clean, 0)
-		if bracket_end < clean.len {
-			return shared_type_text_uses_generic_params_uncached(clean[bracket_end + 1..], params)
-		}
-	}
-	if clean.starts_with('(') && clean.ends_with(')') {
-		for part in shared_split_generic_args(clean[1..clean.len - 1]) {
-			if shared_type_text_uses_generic_params_uncached(part, params) {
+	if (shape.has(.function_compact) || shape.has(.function_spaced)) && syntax.function_closed() {
+		for part in syntax.cgen_function_params() {
+			if shared_type_id_uses_generic_params(shared_fn_param_type_id(part), params) {
 				return true
 			}
 		}
-		return false
+		return shared_type_id_uses_generic_params(syntax.function_result(), params)
 	}
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		params_start := clean.index_u8(`(`) + 1
-		mut depth := 1
-		mut params_end := params_start
-		for params_end < clean.len {
-			if clean[params_end] == `(` {
-				depth++
-			} else if clean[params_end] == `)` {
-				depth--
-				if depth == 0 {
-					break
-				}
-			}
-			params_end++
-		}
-		if params_end < clean.len {
-			for part in shared_split_generic_args(clean[params_start..params_end]) {
-				if shared_type_text_uses_generic_params_uncached(shared_fn_param_type_text(part), params) {
-					return true
-				}
-			}
-			return shared_type_text_uses_generic_params_uncached(clean[params_end + 1..], params)
-		}
-	}
-	base, args, ok := parse_shared_generic_app_parts(clean)
-	if ok {
-		if shared_type_text_uses_generic_params_uncached(base, params) {
-			return true
-		}
-		for arg in args {
-			if shared_type_text_uses_generic_params_uncached(arg, params) {
-				return true
-			}
+	if syntax.cgen_app_valid() {
+		if shared_type_id_uses_generic_params(syntax.cgen_app_base(), params) { return true }
+		for arg in syntax.cgen_app_args() {
+			if shared_type_id_uses_generic_params(arg, params) { return true }
 		}
 	}
 	return false
 }
 
-fn shared_fn_param_type_text(param string) string {
-	clean := trimmed_space(param)
-	if clean.starts_with('mut ') {
-		return shared_fn_param_type_text(clean[4..])
-	}
-	if clean.starts_with('fn(') || clean.starts_with('fn (') {
-		return clean
-	}
-	space := typeof_display_top_level_space_index(clean)
-	if space > 0 {
-		tail := trimmed_space(clean[space + 1..])
-		if tail.len > 0 {
-			return tail
-		}
-	}
+fn shared_fn_param_type_id(param_id u32) u32 {
+	clean := flat.source_type_syntax(param_id).trimmed()
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	if shape.has(.mutable_type) { return shared_fn_param_type_id(syntax.raw_base()) }
+	if shape.has(.function_compact) || shape.has(.function_spaced) { return clean }
+	if syntax.top_space_valid() && syntax.top_space_tail() != 0 { return syntax.top_space_tail() }
 	return clean
 }
 
-fn (g &FlatGen) shared_qualify_type_text(typ_id u32, module_name string) u32 {
-	source := flat.source_type_name(typ_id)
-	result := g.shared_qualify_type_text_uncached(source, module_name)
-	return if result == source { typ_id } else { flat.source_type_id(result) }
+fn shared_fn_param_type_text(param string) string {
+	return flat.source_type_name(shared_fn_param_type_id(flat.source_type_id(param)))
 }
 
-// shared_qualify_type_text_uncached renders spelling bytes within the numeric query boundary.
-fn (g &FlatGen) shared_qualify_type_text_uncached(typ string, module_name string) string {
-	clean := trimmed_space(typ)
-	if clean.len == 0 {
-		return typ
-	}
-	if clean.starts_with('&') {
-		return '&' + g.shared_qualify_type_text_uncached(clean[1..], module_name)
-	}
-	if clean.starts_with('mut ') {
-		return 'mut ' + g.shared_qualify_type_text_uncached(clean[4..], module_name)
-	}
-	if clean.starts_with('?') {
-		return '?' + g.shared_qualify_type_text_uncached(clean[1..], module_name)
-	}
-	if clean.starts_with('!') {
-		return '!' + g.shared_qualify_type_text_uncached(clean[1..], module_name)
-	}
-	if clean.starts_with('...') {
-		return '...' + g.shared_qualify_type_text_uncached(clean[3..], module_name)
-	}
-	if clean.starts_with('shared ') {
-		return 'shared ' + g.shared_qualify_type_text_uncached(clean[7..], module_name)
-	}
-	if clean.starts_with('[]') {
-		return '[]' + g.shared_qualify_type_text_uncached(clean[2..], module_name)
-	}
-	if clean.starts_with('map[') {
-		bracket_end := shared_generic_matching_bracket(clean, 3)
-		if bracket_end < clean.len {
-			key := g.shared_qualify_type_text_uncached(clean[4..bracket_end], module_name)
-			val := g.shared_qualify_type_text_uncached(clean[bracket_end + 1..], module_name)
-			return 'map[${key}]${val}'
+fn (g &FlatGen) shared_qualify_type_text(typ_id u32, module_name string) u32 {
+	clean := flat.source_type_syntax(typ_id).trimmed()
+	if clean == 0 { return typ_id }
+	shape := flat.source_type_shape(clean)
+	syntax := flat.source_type_syntax(clean)
+	// Qualification historically strips only these wrappers, leaving channels,
+	// threads, atomics and function types to declaration lookup.
+	if !shape.has(.atomic_type) && !shape.has(.channel_type) && !shape.has(.thread_type) {
+		if kind := shared_type_wrapper_composition(shape) {
+			return flat.source_type_composition_one(kind, g.shared_qualify_type_text(syntax.raw_base(), module_name))
 		}
 	}
-	if clean.starts_with('[') {
-		bracket_end := shared_generic_matching_bracket(clean, 0)
-		if bracket_end < clean.len {
-			return clean[..bracket_end + 1] + g.shared_qualify_type_text_uncached(clean[bracket_end + 1..], module_name)
-		}
+	if shape.has(.map_type) && syntax.bracket_closed() {
+		return flat.source_type_composition_two(.map,
+			g.shared_qualify_type_text(syntax.bracket_raw_inner(), module_name),
+			g.shared_qualify_type_text(syntax.raw_base(), module_name))
 	}
-	base, args, ok := parse_shared_generic_app_parts(clean)
-	if ok {
-		mut qualified_args := []string{}
-		for arg in args {
-			qualified_args << g.shared_qualify_type_text_uncached(arg, module_name)
-		}
-		return '${g.shared_qualify_leaf_type_text(base, module_name)}[${qualified_args.join(', ')}]'
+	if shape.has(.leading_bracket) && syntax.bracket_closed() {
+		return flat.source_type_composition_two(.fixed_array, syntax.bracket_raw_inner(),
+			g.shared_qualify_type_text(syntax.raw_base(), module_name))
+	}
+	if syntax.cgen_app_valid() {
+		mut parts := []u32{cap: syntax.cgen_app_args().len + 1}
+		parts << g.shared_qualify_leaf_type_text(syntax.cgen_app_base(), module_name)
+		for arg in syntax.cgen_app_args() { parts << g.shared_qualify_type_text(arg, module_name) }
+		return flat.source_type_composition(.generic, parts)
 	}
 	return g.shared_qualify_leaf_type_text(clean, module_name)
 }
 
-fn (g &FlatGen) shared_qualify_leaf_type_text(name string, module_name string) string {
-	if module_name.len == 0 || module_name == 'main' || module_name == 'builtin' {
-		return name
-	}
-	mut clean := name
-	if name.contains('.') {
-		if name in g.tc.structs || g.tc.type_aliases.contains(name) || name in g.tc.interface_names
-			|| g.tc.sum_types.contains(name) || name in g.tc.enum_names || name in g.tc.flag_enums {
-			return name
+fn (g &FlatGen) shared_qualify_leaf_type_text(name_id u32, module_name string) u32 {
+	if module_name.len == 0 || module_name == 'main' || module_name == 'builtin' { return name_id }
+	mut clean_id := name_id
+	if flat.source_type_shape(name_id).has(.dotted) {
+		if name_id in g.tc.structs || g.tc.type_aliases.contains(name_id) || name_id in g.tc.interface_names
+			|| g.tc.sum_types.contains(name_id) || name_id in g.tc.enum_names || name_id in g.tc.flag_enums {
+			return name_id
 		}
-		prefix := '${module_name}.'
-		if !name.starts_with(prefix) {
-			return name
-		}
-		clean = name[prefix.len..]
+		clean_id = flat.source_type_qualified_suffix(name_id, flat.source_type_id(module_name)) or { return name_id }
 	}
-	mut imported := ''
-	for candidate in g.file_selective_import_candidates(g.tc.cur_file, clean) or { []string{} } {
-		if candidate !in g.tc.structs && !g.tc.type_aliases.contains(candidate) && candidate !in g.tc.interface_names && !g.tc.sum_types.contains(candidate) && candidate !in g.tc.enum_names && candidate !in g.tc.flag_enums {
+	clean := flat.source_type_name(clean_id)
+	mut imported := u32(0)
+	for candidate_id in g.tc.file_selective_import_ids(g.tc.cur_file, clean_id) or { []u32{} } {
+		if candidate_id !in g.tc.structs && !g.tc.type_aliases.contains(candidate_id) && candidate_id !in g.tc.interface_names
+			&& !g.tc.sum_types.contains(candidate_id) && candidate_id !in g.tc.enum_names && candidate_id !in g.tc.flag_enums {
 			continue
 		}
-		if imported.len > 0 && imported != candidate {
-			return name
+		if imported != 0 && imported != candidate_id { return name_id }
+		imported = candidate_id
+	}
+	if imported != 0 { return imported }
+	if candidate_id := flat.source_type_existing_id('${module_name}.${clean}') {
+		if candidate_id in g.tc.structs || g.tc.type_aliases.contains(candidate_id) || candidate_id in g.tc.interface_names
+			|| g.tc.sum_types.contains(candidate_id) || candidate_id in g.tc.enum_names || candidate_id in g.tc.flag_enums {
+			return candidate_id
 		}
-		imported = candidate
 	}
-	if imported.len > 0 {
-		return imported
-	}
-	candidate := '${module_name}.${clean}'
-	if candidate in g.tc.structs || g.tc.type_aliases.contains(candidate)
-		|| candidate in g.tc.interface_names || g.tc.sum_types.contains(candidate)
-		|| candidate in g.tc.enum_names || candidate in g.tc.flag_enums {
-		return candidate
-	}
-	return name
+	return name_id
 }
 
 fn shared_generic_base_matches_decl(base_id u32, info StructDeclInfo) bool {
 	if base_id == info.full_name {
 		return true
 	}
-	return !flat.source_type_shape(info.full_name).has(.dotted) && base_id == flat.source_type_id(info.node.value)
+	return !flat.source_type_shape(info.full_name).has(.dotted) && base_id == info.node.source_value_id()
 }
 
 fn (mut g FlatGen) collect_shared_type_names() {
@@ -3962,7 +3716,7 @@ fn (mut g FlatGen) collect_shared_type_names() {
 	old_module := g.tc.cur_module
 	for _, info in g.struct_decl_infos {
 		g.tc.cur_module = info.module
-		if info.node.generic_params().len > 0 || info.node.typ_text().contains('generic') {
+		if info.node.generic_params().len > 0 || flat.source_type_query(info.node.typ).has(.generic_word) {
 			g.collect_generic_shared_type_names(info)
 			continue
 		}
@@ -3989,10 +3743,13 @@ fn (mut g FlatGen) collect_local_shared_type_names() {
 		}
 		return
 	}
-	for i in g.type_metadata_nodes() {
+	metadata_nodes := g.type_metadata_nodes()
+	for metadata_pos in 0 .. metadata_nodes.len {
+		// `metadata_pos` is in range; read the id without a bounds check.
+		i := unsafe { metadata_nodes[metadata_pos] }
 		// Most metadata nodes are calls, struct inits and params; skip them before
 		// copying the node.
-		kind := g.a.nodes[i].kind
+		kind := g.a.node(flat.NodeId(i)).kind
 		if kind != .module_decl && kind != .global_decl && kind != .fn_decl
 			&& kind != .decl_assign {
 			continue
@@ -4181,8 +3938,8 @@ fn (mut g FlatGen) collect_generic_shared_type_names(info StructDeclInfo) {
 	if !struct_decl_has_shared_fields(g.a, info.node) {
 		return
 	}
-	for type_name, _ in g.tc.structs {
-		base_source_id, args_source_ids, ok := g.shared_generic_app_parts(flat.source_type_id(type_name))
+	for registry_type_name_id, _ in g.tc.structs {
+		base_source_id, args_source_ids, ok := g.shared_generic_app_parts(registry_type_name_id)
 
 		if !ok || !shared_generic_base_matches_decl(base_source_id, info) {
 			continue
@@ -4240,10 +3997,10 @@ fn (g &FlatGen) sorted_shared_wrapper_names() []string {
 // the same wrapper.
 fn (mut g FlatGen) shared_inner_type(inner u32) types.Type {
 	typ := g.tc.parse_type(inner)
-	if typ is types.Struct && typ.name() !in g.tc.structs {
+	if typ is types.Struct && typ.source_type_id() !in g.tc.structs {
 		old_file := g.tc.cur_file
 		g.tc.cur_file = ''
-		resolved := g.tc.parse_type(flat.source_type_id(typ.name()))
+		resolved := g.tc.parse_type(typ.source_type_id())
 		g.tc.cur_file = old_file
 		if resolved !is types.Unknown && resolved !is types.Void {
 			return *resolved
@@ -4583,8 +4340,8 @@ fn (mut g FlatGen) atomic_selector_type(id flat.NodeId) ?types.Type {
 	for i in 0 .. info.node.children_count {
 		field := g.a.child_node(&info.node, i)
 		if field.kind == .field_decl && field.value == node.value
-			&& field.typ_text().trim_space().starts_with('atomic ') {
-			return *g.tc.parse_type(flat.source_type_id(field.typ_text().trim_space()[7..]))
+			&& flat.source_type_shape(flat.source_type_syntax(field.typ).trimmed()).has(.atomic_type) {
+			return *g.tc.parse_type(flat.source_type_syntax(flat.source_type_syntax(field.typ).trimmed()).raw_base())
 		}
 	}
 	return none
@@ -4595,7 +4352,7 @@ fn (g &FlatGen) atomic_helper_suffix(typ &types.Type) string {
 	return match ct {
 		'i8', 'u8', 'byte', 'bool', 'char' { 'byte' }
 		'i16', 'u16' { 'u16' }
-		'i64', 'u64', 'isize', 'usize' { 'u64' }
+		'i64', 'u64', 'isize', 'uint' { 'u64' }
 		// Portable C defines the `_w` helpers for the C compiler's `int` width.
 		types.portable_int_c_type { pointer_width_suffix }
 		else { 'u32' }
@@ -4822,7 +4579,7 @@ fn (mut g FlatGen) gen_shared_interface_field_expr(value_id flat.NodeId, expecte
 	}
 	iface_ct := g.tc.c_type(types.Type(iface))
 	g.write('(${info.wrapper}*)__dup${info.wrapper}(&(${info.wrapper}){.mtx = {0}, .mtx_ptr = &${storage}->mtx, .val = (${iface_ct}){._typ = ${type_id}, ._object = &${storage}->val')
-	for field in g.tc.interface_fields[iface.name()] or { []types.StructField{} } {
+	for field in g.tc.interface_fields[iface.source_type_id()] or { []types.StructField{} } {
 		if interface_field_type_contains_self_by_value(field.typ, iface.source_type_id()) {
 			continue
 		}
@@ -4867,15 +4624,15 @@ fn (g &FlatGen) generic_struct_init_instance_ct(type_name_id u32) ?string {
 
 fn (g &FlatGen) struct_init_value_c_type(typ &types.Type) string {
 	clean := unalias_type(types.unwrap_all_pointers(typ))
-	if clean is types.Struct && !clean.name().starts_with('C.') {
+	if clean is types.Struct && !flat.source_type_query(clean.source_type_id()).has(.c_prefix) {
 		// A bare (unqualified) struct name that is not itself a registered struct is
 		// the short form of a type reached through a selective import (`import cli
 		// { Command }`, then `Command{...}`). Resolve it to the declaring module's
 		// qualified name so the C declaration type matches the struct initializer
 		// (`cli__Command`), not a bare `Command`.
-		if !clean.name().contains('.') && clean.name() !in g.tc.structs {
+		if !flat.source_type_shape(clean.source_type_id()).has(.dotted) && clean.source_type_id() !in g.tc.structs {
 			if info := g.find_struct_decl(clean.source_type_id()) {
-				if !info.full_name_text().starts_with('C.') && info.full_name_text() != clean.name() {
+				if !flat.source_type_query(info.full_name).has(.c_prefix) && info.full_name != clean.source_type_id() {
 					return g.struct_cname(info.full_name_text())
 				}
 			}
@@ -4885,7 +4642,7 @@ fn (g &FlatGen) struct_init_value_c_type(typ &types.Type) string {
 		return g.struct_cname(clean.name())
 	}
 	if info := g.find_struct_decl(typ.source_type_id()) {
-		return if info.full_name_text().starts_with('C.') {
+		return if flat.source_type_query(info.full_name).has(.c_prefix) {
 			g.struct_cname(info.full_name_text())
 		} else {
 			g.cname(info.full_name_text())
@@ -4902,21 +4659,23 @@ fn (g &FlatGen) generic_struct_init_instance_ct_for_node(node flat.Node) ?string
 		candidate := g.parse_node_type(&node)
 		base := unalias_type(types.unwrap_all_pointers(candidate))
 		if base !is types.Array && base !is types.ArrayFixed {
-			name := base.name()
-			if name.contains('[') {
-				if ct := g.concrete_generic_struct_init_ct(flat.source_type_id(name)) {
-					if name.all_before('[').all_after_last('.') == node.value.all_after_last('.')
-						|| g.flattened_generic_struct_c_type_short_name(ct) == node.value {
+			name_id := base.source_type_id()
+			base_short := flat.source_type_syntax(flat.source_type_syntax(name_id).generic_base()).unqualified()
+			node_short := flat.source_type_syntax(node.source_value_id()).unqualified()
+			if flat.source_type_shape(name_id).has(.bracketed) {
+				if ct := g.concrete_generic_struct_init_ct(name_id) {
+					if base_short == node_short
+						|| g.flattened_generic_struct_c_type_short_name(ct) == node.value_text() {
 						return ct
 					}
 				}
-				if name.all_before('[').all_after_last('.') == node.value.all_after_last('.') {
+				if base_short == node_short {
 					return g.struct_init_value_c_type(base)
 				}
 			}
 		}
 	}
-	return g.generic_struct_init_instance_ct(flat.source_type_id(node.value))
+	return g.generic_struct_init_instance_ct(node.source_value_id())
 }
 
 fn (g &FlatGen) generic_struct_init_instance_name_for_node(node flat.Node) ?u32 {
@@ -4924,14 +4683,15 @@ fn (g &FlatGen) generic_struct_init_instance_name_for_node(node flat.Node) ?u32 
 		candidate := g.parse_node_type(&node)
 		base := unalias_type(types.unwrap_all_pointers(candidate))
 		if base !is types.Array && base !is types.ArrayFixed {
-			name := base.name()
-			if name.contains('[')
-				&& name.all_before('[').all_after_last('.') == node.value.all_after_last('.') {
-				return base.source_type_id()
+			base_id := base.source_type_id()
+			base_syntax := flat.source_type_syntax(base_id)
+			if flat.source_type_shape(base_id).has(.bracketed)
+				&& flat.source_type_syntax(base_syntax.generic_base()).unqualified() == flat.source_type_syntax(node.source_value_id()).unqualified() {
+				return base_id
 			}
 		}
 	}
-	return g.generic_struct_init_instance_name(flat.source_type_id(node.value))
+	return g.generic_struct_init_instance_name(node.source_value_id())
 }
 
 // generic_struct_init_instance_name is the concrete-instance V type name (`Box[int]`)
@@ -4947,14 +4707,13 @@ fn (g &FlatGen) generic_struct_init_instance_name(type_name_id u32) ?u32 {
 // Returns none when the literal is already specialized, the base is not a generic struct,
 // or the expected type is not a matching concrete instance.
 fn (g &FlatGen) generic_struct_init_instance_type(type_name_id u32) ?types.Type {
-	type_name := flat.source_type_name(type_name_id)
 	if g.skip_generics {
 		return none
 	}
-	if type_name.contains('[') {
+	if flat.source_type_shape(type_name_id).has(.bracketed) {
 		return none
 	}
-	short := type_name.all_after_last('.')
+	short_id := flat.source_type_syntax(type_name_id).unqualified()
 	// Prefer the explicit expected type; fall back to the enclosing function's return
 	// type ONLY for a literal in return position (a bare generic literal there carries
 	// no expected_expr_type) — otherwise a `Box{...}` in a local decl / argument whose
@@ -4980,12 +4739,10 @@ fn (g &FlatGen) generic_struct_init_instance_type(type_name_id u32) ?types.Type 
 		if base_cand is types.ArrayFixed || base_cand is types.Array {
 			continue
 		}
-		cand_name := base_cand.name()
-		if !cand_name.contains('[') {
-			continue
-		}
-		cand_base := cand_name.all_before('[')
-		if cand_base.len == 0 || cand_base.all_after_last('.') != short {
+		cand_id := base_cand.source_type_id()
+		if !flat.source_type_shape(cand_id).has(.bracketed) { continue }
+		cand_base_id := flat.source_type_syntax(cand_id).generic_base()
+		if cand_base_id == 0 || flat.source_type_syntax(cand_base_id).unqualified() != short_id {
 			continue
 		}
 		return *base_cand
@@ -5014,13 +4771,13 @@ fn (mut g FlatGen) struct_init_c_type_name(type_name_id u32) string {
 			return ct
 		}
 		if info := g.find_struct_decl(init_type_name_source_id) {
-			return if info.full_name_text().starts_with('C.') {
+			return if flat.source_type_query(info.full_name).has(.c_prefix) {
 				g.struct_cname(info.full_name_text())
 			} else {
 				g.cname(info.full_name_text())
 			}
 		}
-		if typ is types.Struct && !typ.name().starts_with('C.') {
+		if typ is types.Struct && !flat.source_type_query(typ.source_type_id()).has(.c_prefix) {
 			return g.cname(typ.name())
 		}
 		return g.tc.c_type(typ)
@@ -5034,7 +4791,7 @@ fn (mut g FlatGen) struct_init_c_type_name(type_name_id u32) string {
 	info := g.find_struct_decl(init_type_name_source_id) or {
 		return g.tc.c_type(g.tc.parse_type(init_type_name_source_id))
 	}
-	if info.full_name_text().starts_with('C.') {
+	if flat.source_type_query(info.full_name).has(.c_prefix) {
 		return g.tc.c_type(g.tc.parse_type(info.full_name))
 	}
 	return g.struct_cname(info.full_name_text())
@@ -5042,27 +4799,28 @@ fn (mut g FlatGen) struct_init_c_type_name(type_name_id u32) string {
 
 fn (g &FlatGen) concrete_generic_struct_init_ct(type_name_id u32) ?string {
 	base_source_id, args_source_ids, ok := g.shared_generic_app_parts(type_name_id)
-	base := flat.source_type_name(base_source_id)
-	args := flat.TypeTextList{ ids: args_source_ids }.names()
 	if !ok || args_source_ids.len == 0 {
 		return none
 	}
-	wanted_suffix := generic_receiver_type_suffixes(args)
+	wanted_suffix := generic_receiver_type_suffixes(args_source_ids)
+	wanted_suffix_key := wanted_suffix.replace('_', '')
+	wanted_base := flat.source_type_syntax(base_source_id).unqualified()
 	mut matches := []string{}
 	mut base_matches := []string{}
-	for candidate in g.tc.structs.keys() {
-		candidate_base_source_id, candidate_args_source_ids, candidate_ok := g.shared_generic_app_parts(flat.source_type_id(candidate))
-		candidate_base := flat.source_type_name(candidate_base_source_id)
-		candidate_args := flat.TypeTextList{ ids: candidate_args_source_ids }.names()
+	// Iterate the registry in place (same order as keys()) and resolve a name
+	// only for the generic applications that can match.
+	for registry_candidate_id, _ in g.tc.structs {
+		candidate_base_source_id, candidate_args_source_ids, candidate_ok := g.shared_generic_app_parts(registry_candidate_id)
 		if !candidate_ok || candidate_args_source_ids.len != args_source_ids.len
-			|| candidate_base.all_after_last('.') != base.all_after_last('.') {
+			|| flat.source_type_syntax(candidate_base_source_id).unqualified() != wanted_base {
 			continue
 		}
+		candidate := flat.source_type_name(registry_candidate_id)
 		ct := g.struct_cname(candidate)
 		if ct !in base_matches {
 			base_matches << ct
 		}
-		if generic_receiver_type_suffixes(candidate_args).replace('_', '') != wanted_suffix.replace('_', '') {
+		if generic_receiver_type_suffixes(candidate_args_source_ids).replace('_', '') != wanted_suffix_key {
 			continue
 		}
 		if ct !in matches {
@@ -5078,17 +4836,50 @@ fn (g &FlatGen) concrete_generic_struct_init_ct(type_name_id u32) ?string {
 	return none
 }
 
+const cgen_compact_generic_open = flat.source_type_id('[')
+const cgen_compact_generic_close = flat.source_type_id(']')
+const cgen_compact_generic_separator = flat.source_type_id(',')
+
+// cgen_compact_generic_type_id retains the compact comma spelling of legacy Cgen helpers.
+fn cgen_compact_generic_type_id(base u32, args []u32) u32 {
+	mut parts := [base, cgen_compact_generic_open]
+	for index, arg in args {
+		if index > 0 { parts << cgen_compact_generic_separator }
+		parts << arg
+	}
+	parts << cgen_compact_generic_close
+	return flat.source_type_composition(.concat, parts)
+}
+
 fn (g &FlatGen) struct_init_import_alias_type_name(type_name_id u32) u32 {
-	type_name := flat.source_type_name(type_name_id)
+	// The rewrite depends on the spelling and the current file's imports, which a
+	// body memo keeps fixed.
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.alias_type_names.len == 0 {
+		return g.struct_init_import_alias_type_name_uncached(type_name_id)
+	}
+	slot := int(((u64(type_name_id) * u64(0x9e3779b1)) >> 7) & u64(body_alias_type_name_slots - 1))
+	entry := unsafe { &memo.alias_type_names[slot] }
+	if entry.generation == memo.name_generation && entry.type_id == type_name_id {
+		return entry.value
+	}
+	result := g.struct_init_import_alias_type_name_uncached(type_name_id)
+	memo.alias_type_names[slot] = BodyAliasTypeNameQuery{
+		type_id:    type_name_id
+		generation: memo.name_generation
+		value:      result
+	}
+	return result
+}
+
+fn (g &FlatGen) struct_init_import_alias_type_name_uncached(type_name_id u32) u32 {
 	base_source_id, args_source_ids, is_generic := g.shared_generic_app_parts(type_name_id)
-	base := flat.source_type_name(base_source_id)
-	args := flat.TypeTextList{ ids: args_source_ids }.names()
-	if is_generic && args_source_ids.len > 0 && !base.contains('.') {
-		mut resolved := []string{}
+	if is_generic && args_source_ids.len > 0 && !flat.source_type_shape(base_source_id).has(.dotted) {
+		mut resolved := []u32{}
 		if g.tc.cur_file.len > 0 {
-			if candidates := g.file_selective_import_candidates(g.tc.cur_file, base) {
+			if candidates := g.tc.file_selective_import_ids(g.tc.cur_file, base_source_id) {
 				for candidate in candidates {
-					if candidate.len > 0 && candidate !in resolved {
+					if candidate != 0 && candidate !in resolved {
 						resolved << candidate
 					}
 				}
@@ -5098,50 +4889,42 @@ fn (g &FlatGen) struct_init_import_alias_type_name(type_name_id u32) u32 {
 			// Specialized function bodies can be emitted after the top-level file
 			// cursor has moved. Recover a selective type import only when its short
 			// name has one unambiguous target across the checked files.
-			suffix := '\n${base}'
-			for key, candidates in g.tc.file_selective_imports {
-				if !key.ends_with(suffix) {
-					continue
-				}
+			for _, info in g.tc.selective_import_files {
+				candidates := info.selective_imports[base_source_id] or { continue }
 				for candidate in candidates {
-					if candidate.len > 0 && candidate !in resolved {
+					if candidate != 0 && candidate !in resolved {
 						resolved << candidate
 					}
 				}
 			}
 		}
 		if resolved.len == 1 {
-			return flat.source_type_id('${resolved[0]}[${args.join(',')}]')
+			return cgen_compact_generic_type_id(resolved[0], args_source_ids)
 		}
 	}
-	if !type_name.contains('.') {
+	if !flat.source_type_shape(type_name_id).has(.dotted) {
 		return type_name_id
 	}
-	if type_name in g.struct_decl_infos || type_name in g.tc.structs {
+	if type_name_id in g.struct_decl_infos || type_name_id in g.tc.structs {
 		return type_name_id
 	}
-	alias := type_name.all_before('.')
-	suffix := type_name.all_after('.')
-	if alias.len == 0 || suffix.len == 0 {
+	syntax := flat.source_type_syntax(type_name_id)
+	if syntax.first_dot_prefix() == 0 || syntax.first_dot_suffix() == 0 {
 		return type_name_id
 	}
-	if mod := g.import_alias_module(alias) {
-		return flat.source_type_id('${mod}.${suffix}')
+	if mod := g.import_alias_module(flat.source_type_name(syntax.first_dot_prefix())) {
+		return flat.source_type_composition_two(.qualified, flat.source_type_id(mod), syntax.first_dot_suffix())
 	}
 	return type_name_id
 }
 
 fn (g &FlatGen) generic_struct_init_app_ct_from_context(type_name_id u32) ?string {
-	type_name := flat.source_type_name(type_name_id)
-	clean := trimmed_space(type_name)
-	base_source_id, args_source_ids, ok := g.shared_generic_app_parts(flat.source_type_id(clean))
-	base := flat.source_type_name(base_source_id)
-	args := flat.TypeTextList{ ids: args_source_ids }.names()
+	base_source_id, args_source_ids, ok := g.shared_generic_app_parts(flat.source_type_syntax(type_name_id).trimmed())
 	if !ok || args_source_ids.len == 0 {
 		return none
 	}
-	base_short := base.all_after_last('.')
-	arg_suffix := generic_receiver_type_suffixes(args)
+	base_short_id := flat.source_type_syntax(base_source_id).unqualified()
+	arg_suffix := generic_receiver_type_suffixes(args_source_ids)
 	for candidate in [g.expected_expr_type, g.cur_fn_ret] {
 		candidate_type0 := types.unwrap_pointer(candidate)
 		candidate_type := if candidate_type0 is types.OptionType {
@@ -5154,22 +4937,21 @@ fn (g &FlatGen) generic_struct_init_app_ct_from_context(type_name_id u32) ?strin
 		if candidate_type is types.Void || candidate_type is types.Unknown {
 			continue
 		}
-		candidate_name := candidate_type.name()
-		candidate_base_source_id, candidate_args_source_ids, candidate_ok := g.shared_generic_app_parts(flat.source_type_id(candidate_name))
-		candidate_base := flat.source_type_name(candidate_base_source_id)
-		candidate_args := flat.TypeTextList{ ids: candidate_args_source_ids }.names()
+		candidate_base_source_id, candidate_args_source_ids, candidate_ok := g.shared_generic_app_parts(candidate_type.source_type_id())
 		if !candidate_ok || candidate_args_source_ids.len != args_source_ids.len {
 			continue
 		}
-		if candidate_base.all_after_last('.') != base_short {
+		if flat.source_type_syntax(candidate_base_source_id).unqualified() != base_short_id {
 			continue
 		}
-		if generic_receiver_type_suffixes(candidate_args) == arg_suffix {
+		if generic_receiver_type_suffixes(candidate_args_source_ids) == arg_suffix {
 			context_ct := g.tc.c_type(candidate_type)
+			mut context_ct_id := u32(0)
 			if !isnil(g.generic_struct_context_ct_cache) {
+				context_ct_id = flat.source_type_id(context_ct)
 				mut cache := g.generic_struct_context_ct_cache
-				if cached := cache.get(context_ct) {
-					return cached
+				if cached := cache.get_id(context_ct_id) {
+					return flat.source_type_name(cached)
 				}
 			}
 			mut matches := []string{}
@@ -5185,7 +4967,7 @@ fn (g &FlatGen) generic_struct_init_app_ct_from_context(type_name_id u32) ?strin
 			result := if matches.len == 1 { matches[0] } else { context_ct }
 			if !isnil(g.generic_struct_context_ct_cache) {
 				mut cache := g.generic_struct_context_ct_cache
-				cache.put(context_ct, result)
+				cache.put_id(context_ct_id, flat.source_type_id(result))
 			}
 			return result
 		}
@@ -5194,18 +4976,18 @@ fn (g &FlatGen) generic_struct_init_app_ct_from_context(type_name_id u32) ?strin
 }
 
 fn (g &FlatGen) flattened_generic_struct_init_ct_from_context(type_name_id u32) ?string {
-	type_name := flat.source_type_name(type_name_id)
-	clean := trimmed_space(type_name)
-	if clean.len == 0 || clean.contains('[') || !clean.contains('_') {
+	clean_id := flat.source_type_syntax(type_name_id).trimmed()
+	if clean_id == 0 || flat.source_type_shape(clean_id).has(.bracketed)
+		|| !flat.source_type_syntax(clean_id).underscored() {
 		return none
 	}
+	clean := flat.source_type_name(clean_id)
 	for candidate in [g.expected_expr_type, g.cur_fn_ret] {
 		base := types.unwrap_pointer(candidate)
 		if base is types.Void || base is types.Unknown {
 			continue
 		}
-		candidate_name := base.name()
-		if !candidate_name.contains('[') {
+		if !flat.source_type_shape(base.source_type_id()).has(.bracketed) {
 			continue
 		}
 		ct := g.tc.c_type(base)
@@ -5217,23 +4999,22 @@ fn (g &FlatGen) flattened_generic_struct_init_ct_from_context(type_name_id u32) 
 }
 
 fn (g &FlatGen) flattened_generic_struct_init_ct(type_name_id u32) ?string {
-	type_name := flat.source_type_name(type_name_id)
-	clean := trimmed_space(type_name)
-	if clean.len == 0 || clean.contains('[') || !clean.contains('_') {
+	clean_id := flat.source_type_syntax(type_name_id).trimmed()
+	if clean_id == 0 || flat.source_type_shape(clean_id).has(.bracketed)
+		|| !flat.source_type_syntax(clean_id).underscored() {
 		return none
 	}
+	clean := flat.source_type_name(clean_id)
 	mut matches := []string{}
-	for struct_name, _ in g.tc.structs {
-		base_source_id, args_source_ids, ok := g.shared_generic_app_parts(flat.source_type_id(struct_name))
-		base := flat.source_type_name(base_source_id)
-		args := flat.TypeTextList{ ids: args_source_ids }.names()
+	for registry_struct_name_id, _ in g.tc.structs {
+		base_source_id, args_source_ids, ok := g.shared_generic_app_parts(registry_struct_name_id)
 		if !ok || args_source_ids.len == 0 {
 			continue
 		}
-		short_base := base.all_after_last('.')
-		ct := g.tc.c_type(g.tc.parse_type(flat.source_type_id(struct_name)))
+		short_base := flat.source_type_name(flat.source_type_syntax(base_source_id).unqualified())
+		ct := g.tc.c_type(g.tc.parse_type(registry_struct_name_id))
 		candidates := [
-			'${short_base}_${generic_receiver_type_suffixes(args)}',
+			'${short_base}_${generic_receiver_type_suffixes(args_source_ids)}',
 			g.flattened_generic_struct_c_type_short_name(ct),
 		]
 		if clean !in candidates {
@@ -5270,10 +5051,12 @@ fn (g &FlatGen) same_module_flattened_generic_struct_ct(clean string) ?string {
 }
 
 fn (g &FlatGen) flattened_generic_struct_c_type_short_name(ct string) string {
+	mut ct_id := u32(0)
 	if !isnil(g.flattened_generic_name_cache) {
+		ct_id = flat.source_type_id(ct)
 		mut cache := g.flattened_generic_name_cache
-		if cached := cache.get(ct) {
-			return cached
+		if cached := cache.get_id(ct_id) {
+			return flat.source_type_name(cached)
 		}
 	}
 	clean := trimmed_space(ct)
@@ -5298,29 +5081,59 @@ fn (g &FlatGen) flattened_generic_struct_c_type_short_name(ct string) string {
 	result := out.bytestr()
 	if !isnil(g.flattened_generic_name_cache) {
 		mut cache := g.flattened_generic_name_cache
-		cache.put(ct, result)
+		cache.put_id(ct_id, flat.source_type_id(result))
 	}
 	return result
 }
 
 // find_struct_decl resolves find struct decl information for c.
 fn (g &FlatGen) find_struct_decl(type_name_id u32) ?StructDeclInfo {
-	type_name := flat.source_type_name(type_name_id)
+	// The declaration of a spelling depends on the current file's imports and the
+	// current module, which a body memo keeps fixed.
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.struct_decls.len == 0 {
+		return g.find_struct_decl_uncached(type_name_id)
+	}
+	slot := int(((u64(type_name_id) * u64(0x9e3779b1)) >> 7) & u64(body_struct_decl_query_slots - 1))
+	entry := unsafe { &memo.struct_decls[slot] }
+	if entry.generation == memo.name_generation && entry.type_id == type_name_id {
+		if entry.found {
+			return entry.info
+		}
+		return none
+	}
+	info := g.find_struct_decl_uncached(type_name_id) or {
+		memo.struct_decls[slot] = BodyStructDeclQuery{
+			type_id:    type_name_id
+			generation: memo.name_generation
+		}
+		return none
+	}
+	memo.struct_decls[slot] = BodyStructDeclQuery{
+		type_id:    type_name_id
+		generation: memo.name_generation
+		found:      true
+		info:       info
+	}
+	return info
+}
+
+fn (g &FlatGen) find_struct_decl_uncached(type_name_id u32) ?StructDeclInfo {
 	// A bare name belongs to the file that wrote it: `import model { Context }`
 	// must select `model.Context` here even when another imported module declares
 	// a same-named struct, or that homonym's declarations (fields, defaults)
 	// leak into this file's literals. Checked before the per-module cache below,
 	// because two files of one module can import different homonyms.
-	if !type_name.contains('.') && g.tc.cur_file.len > 0 {
-		for candidate in g.file_selective_import_candidates(g.tc.cur_file, type_name) or {
-			[]string{}
+	if !flat.source_type_shape(type_name_id).has(.dotted) && g.tc.cur_file.len > 0 {
+		for candidate_id in g.tc.file_selective_import_ids(g.tc.cur_file, type_name_id) or {
+			[]u32{}
 		} {
-			if info := g.struct_decl_infos[candidate] {
+			if info := g.struct_decl_infos[candidate_id] {
 				return info
 			}
 			// The selected name can be a type alias to a struct
 			// (`import iam { Alias }`, `type Alias = Real`).
-			if alias_target_source_id := g.struct_type_alias_target(flat.source_type_id(candidate)) {
+			if alias_target_source_id := g.struct_type_alias_target(candidate_id) {
 				if info := g.find_struct_decl_preferred(alias_target_source_id) {
 					return info
 				}
@@ -5363,43 +5176,43 @@ mut:
 @[heap]
 struct TypeNameShortIndex {
 mut:
-	shorts       map[string]bool
-	alias_shorts map[string]bool
-	enum_shorts  map[string]bool
+	shorts       map[u32]bool
+	alias_shorts map[u32]bool
+	enum_shorts  map[u32]bool
 }
 
-fn add_type_name_short(mut shorts map[string]bool, name string) {
-	if name.contains('[') {
+fn add_type_name_short(mut shorts map[u32]bool, name_id u32) {
+	if flat.source_type_shape(name_id).has(.bracketed) {
 		return
 	}
-	short := c_short_name_view(name)
-	if short !in shorts {
-		shorts[short] = true
+	short_id := flat.source_type_syntax(name_id).unqualified()
+	if short_id !in shorts {
+		shorts[short_id] = true
 	}
 }
 
 fn new_type_name_short_index(tc &types.TypeChecker) &TypeNameShortIndex {
 	mut index := &TypeNameShortIndex{}
-	for name, _ in tc.structs {
-		add_type_name_short(mut index.shorts, name)
+	for registry_name_id, _ in tc.structs {
+		add_type_name_short(mut index.shorts, registry_name_id)
 	}
-	for name, _ in tc.type_aliases.ids {
-		add_type_name_short(mut index.shorts, name)
-		add_type_name_short(mut index.alias_shorts, name)
-		add_type_name_short(mut index.enum_shorts, name)
+	for registry_name_id, _ in tc.type_aliases.ids {
+		add_type_name_short(mut index.shorts, registry_name_id)
+		add_type_name_short(mut index.alias_shorts, registry_name_id)
+		add_type_name_short(mut index.enum_shorts, registry_name_id)
 	}
-	for name, _ in tc.enum_names {
-		add_type_name_short(mut index.shorts, name)
-		add_type_name_short(mut index.enum_shorts, name)
+	for registry_name_id, _ in tc.enum_names {
+		add_type_name_short(mut index.shorts, registry_name_id)
+		add_type_name_short(mut index.enum_shorts, registry_name_id)
 	}
-	for name, _ in tc.flag_enums {
-		add_type_name_short(mut index.enum_shorts, name)
+	for registry_name_id, _ in tc.flag_enums {
+		add_type_name_short(mut index.enum_shorts, registry_name_id)
 	}
-	for name, _ in tc.sum_types.ids {
-		add_type_name_short(mut index.shorts, name)
+	for registry_name_id, _ in tc.sum_types.ids {
+		add_type_name_short(mut index.shorts, registry_name_id)
 	}
-	for name, _ in tc.interface_names {
-		add_type_name_short(mut index.shorts, name)
+	for registry_name_id, _ in tc.interface_names {
+		add_type_name_short(mut index.shorts, registry_name_id)
 	}
 	return index
 }
@@ -5408,20 +5221,42 @@ fn new_type_name_short_index(tc &types.TypeChecker) &TypeNameShortIndex {
 // component of `name`.
 @[inline]
 fn (g &FlatGen) name_may_be_type_alias(name string) bool {
-	if isnil(g.type_name_short_index) || name.contains('[') {
-		return true
+	return g.type_id_may_be_alias(flat.source_type_id(name))
+}
+
+// type_id_may_be_alias checks the cached final source type component.
+@[inline]
+fn (g &FlatGen) type_id_may_be_alias(name_id u32) bool {
+	if isnil(g.type_name_short_index) { return true }
+	shape := flat.source_type_shape(name_id)
+	if shape.has(.bracketed) { return true }
+	short_id := if shape.has(.dotted) {
+		flat.source_type_syntax(name_id).unqualified()
+	} else {
+		name_id
 	}
-	return c_short_name_view(name) in g.type_name_short_index.alias_shorts
+	return short_id in g.type_name_short_index.alias_shorts
 }
 
 // name_may_reach_enum is false when neither an enum nor a type alias can have
 // the last name component of `name`.
 @[inline]
 fn (g &FlatGen) name_may_reach_enum(name string) bool {
-	if isnil(g.type_name_short_index) || name.contains('[') {
-		return true
+	return g.type_id_may_reach_enum(flat.source_type_id(name))
+}
+
+// type_id_may_reach_enum checks the cached final source type component.
+@[inline]
+fn (g &FlatGen) type_id_may_reach_enum(name_id u32) bool {
+	if isnil(g.type_name_short_index) { return true }
+	shape := flat.source_type_shape(name_id)
+	if shape.has(.bracketed) { return true }
+	short_id := if shape.has(.dotted) {
+		flat.source_type_syntax(name_id).unqualified()
+	} else {
+		name_id
 	}
-	return c_short_name_view(name) in g.type_name_short_index.enum_shorts
+	return short_id in g.type_name_short_index.enum_shorts
 }
 
 // ident_may_name_type is false when `name` (as written, or as the checker
@@ -5429,22 +5264,35 @@ fn (g &FlatGen) name_may_reach_enum(name string) bool {
 // interface.
 @[inline]
 fn (g &FlatGen) ident_may_name_type(name string) bool {
-	if isnil(g.type_name_short_index) || name.contains('[') {
-		return true
+	if isnil(g.type_name_short_index) { return true }
+	// The short index holds interned ids, so a spelling that was never interned only
+	// matches through its bracket or its unqualified suffix.
+	name_id := flat.source_type_existing_id(name) or {
+		if name.contains('[') { return true }
+		if !name.contains('.') { return false }
+		short_id := flat.source_type_existing_id(name.all_after_last('.')) or { return false }
+		return short_id in g.type_name_short_index.shorts
 	}
-	return c_short_name_view(name) in g.type_name_short_index.shorts
+	shape := flat.source_type_shape(name_id)
+	if shape.has(.bracketed) { return true }
+	short_id := if shape.has(.dotted) {
+		flat.source_type_syntax(name_id).unqualified()
+	} else {
+		name_id
+	}
+	return short_id in g.type_name_short_index.shorts
 }
 
 // struct_field_list_key identifies a field list by its storage and length.
 @[inline]
 fn struct_field_list_key(fields []types.StructField) u64 {
-	// usize keeps a 32-bit address zero-extended, clear of the length bits.
-	return u64(usize(voidptr(fields.data))) | (u64(fields.len) << 48)
+	// uint keeps a 32-bit address zero-extended, clear of the length bits.
+	return u64(uint(voidptr(fields.data))) | (u64(fields.len) << 48)
 }
 
 // new_struct_field_index_base indexes the checked field lists that
 // struct_field_type_cached would otherwise index once per worker batch.
-fn new_struct_field_index_base(structs map[string][]types.StructField) &StructFieldIndexBase {
+fn new_struct_field_index_base(structs map[u32][]types.StructField) &StructFieldIndexBase {
 	mut base := &StructFieldIndexBase{}
 	for _, fields in structs {
 		if fields.len < 32 || fields.len >= 65536 {
@@ -5488,7 +5336,8 @@ mut:
 }
 
 fn (mut cache StructDeclPrefCache) select_module(module_name string) {
-	if cache.module == module_name {
+	if cache.module.len == module_name.len
+		&& (unsafe { cache.module.str == module_name.str } || cache.module == module_name) {
 		return
 	}
 	cache.module = module_name
@@ -5526,31 +5375,30 @@ fn (g &FlatGen) find_struct_decl_preferred(type_name_id u32) ?StructDeclInfo {
 }
 
 fn (g &FlatGen) find_struct_decl_preferred_uncached(type_name_id u32) ?StructDeclInfo {
-	type_name := flat.source_type_name(type_name_id)
-	has_dot := type_name.contains('.')
-	short_name := if has_dot { c_short_name_view(type_name) } else { type_name }
-	preferred_name := if !has_dot && g.tc.cur_module.len > 0 && g.tc.cur_module != 'main'
+	has_dot := flat.source_type_shape(type_name_id).has(.dotted)
+	short_name_id := flat.source_type_syntax(type_name_id).unqualified()
+	preferred_name_id := if !has_dot && g.tc.cur_module.len > 0 && g.tc.cur_module != 'main'
 		&& g.tc.cur_module != 'builtin' {
-		'${g.tc.cur_module}.${type_name}'
+		flat.source_type_existing_id('${g.tc.cur_module}.${flat.source_type_name(type_name_id)}') or { return none }
 	} else {
-		type_name
+		type_name_id
 	}
-	if info := g.struct_decl_infos[preferred_name] {
-		if info.node.value == short_name {
+	if info := g.struct_decl_infos[preferred_name_id] {
+		if info.node.source_value_id() == short_name_id {
 			return info
 		}
 	}
 	if has_dot {
-		if info := g.struct_decl_infos[type_name] {
+		if info := g.struct_decl_infos[type_name_id] {
 			return info
 		}
 	}
 	// A program (`main`) type is bare-keyed (`full_name == short`) in the decl
 	// tables; resolve an explicit `main.X` reference to it, and only to a genuinely
 	// main-module declaration, so it never binds a same-named imported struct.
-	if type_name.starts_with('main.') {
-		if info := g.struct_decl_infos[short_name] {
-			if info.node.value == short_name && info.module in ['', 'main'] {
+	if flat.source_type_query(type_name_id).has(.main_prefix) {
+		if info := g.struct_decl_infos[short_name_id] {
+			if info.node.source_value_id() == short_name_id && info.module in ['', 'main'] {
 				return info
 			}
 		}
@@ -5559,11 +5407,10 @@ fn (g &FlatGen) find_struct_decl_preferred_uncached(type_name_id u32) ?StructDec
 }
 
 fn (g &FlatGen) find_struct_decl_fallback(type_name_id u32) ?StructDeclInfo {
-	type_name := flat.source_type_name(type_name_id)
-	if type_name.contains('.') {
+	if flat.source_type_shape(type_name_id).has(.dotted) {
 		return none
 	}
-	if info := g.struct_decl_short_infos[type_name] {
+	if info := g.struct_decl_short_infos[type_name_id] {
 		return info
 	}
 	return none
@@ -5645,14 +5492,14 @@ fn (g &FlatGen) struct_decl_alignment_c_type(type_name_id u32, fallback string) 
 	}
 	// Main-module declarations are bare-keyed in the semantic tables, while C
 	// emits their typedefs with the `main__` namespace.
-	if !flat.source_type_name(resolved_name).contains('.') && flat.source_type_name(resolved_name) in g.tc.structs {
-		decl_module := g.tc.struct_modules[flat.source_type_name(resolved_name)] or { '' }
+	if !flat.source_type_shape(resolved_name).has(.dotted) && resolved_name in g.tc.structs {
+		decl_module := g.tc.struct_modules[resolved_name] or { '' }
 		if decl_module in ['', 'main'] {
 			return 'main__${g.cname(flat.source_type_name(resolved_name))}'
 		}
 	}
 	if info := g.find_struct_decl(resolved_name) {
-		if !flat.source_type_name(resolved_name).contains('.') && info.module in ['', 'main'] {
+		if !flat.source_type_shape(resolved_name).has(.dotted) && info.module in ['', 'main'] {
 			return 'main__${g.cname(flat.source_type_name(resolved_name))}'
 		}
 	}
@@ -5660,7 +5507,7 @@ fn (g &FlatGen) struct_decl_alignment_c_type(type_name_id u32, fallback string) 
 }
 
 fn (g &FlatGen) tinyc_stack_value_alignment(typ &types.Type, c_type string) ?string {
-	if g.ccompiler != 'tinyc' && !g.ccompiler.to_lower().contains('tcc') {
+	if !g.tcc_program_unit && g.ccompiler != 'tinyc' && !g.ccompiler.to_lower().contains('tcc') {
 		return none
 	}
 	if typ is types.Pointer {
@@ -5670,11 +5517,17 @@ fn (g &FlatGen) tinyc_stack_value_alignment(typ &types.Type, c_type string) ?str
 	if clean !is types.Struct {
 		return none
 	}
-	for name in [typ.name(), clean.name(), c_type] {
-		if name.len == 0 {
+	for name_id in [typ.source_type_id(), clean.source_type_id()] {
+		if name_id == 0 {
 			continue
 		}
-		if align := g.struct_decl_alignment_for_name(flat.source_type_id(name)) {
+		if align := g.struct_decl_alignment_for_name(name_id) {
+			align_ct := g.struct_decl_alignment_c_type(clean.source_type_id(), c_type)
+			return struct_decl_alignment_memdup_arg(align, align_ct)
+		}
+	}
+	if c_type.len > 0 {
+		if align := g.struct_decl_alignment_for_name(flat.source_type_id(c_type)) {
 			align_ct := g.struct_decl_alignment_c_type(clean.source_type_id(), c_type)
 			return struct_decl_alignment_memdup_arg(align, align_ct)
 		}
@@ -5683,30 +5536,29 @@ fn (g &FlatGen) tinyc_stack_value_alignment(typ &types.Type, c_type string) ?str
 }
 
 fn (g &FlatGen) struct_type_alias_target(type_name_id u32) ?u32 {
-	type_name := flat.source_type_name(type_name_id)
 	// A generic specialization pins a caller-owned alias as `main.Alias`. Resolve
 	// its base semantically before the active imported module can requalify the
 	// alias target (`Context`) to its own same-named struct (`veb.Context`).
-	if type_name.starts_with('main.') && !type_name['main.'.len..].contains('.') {
+	if flat.source_type_query(type_name_id).has(.main_prefix) && !flat.source_type_shape(flat.source_type_syntax(type_name_id).first_dot_suffix()).has(.dotted) {
 		parsed := g.tc.parse_resolution_type(type_name_id)
 		base := types.Type(*unalias_type(types.unwrap_all_pointers(parsed)))
 		if base is types.Struct {
-			if !base.name().contains('.') && g.tc.struct_modules[base.name()] or { '' } in ['',
+			if !flat.source_type_shape(base.source_type_id()).has(.dotted) && g.tc.struct_modules[base.source_type_id()] or { '' } in ['',
 				'main'] {
-				return flat.source_type_id('main.${base.name()}')
+				return flat.source_type_composition_two(.qualified, flat.source_type_id('main'), base.source_type_id())
 			}
 			return base.source_type_id()
 		}
 	}
 	// Both lookups below name an alias with the same last component.
-	if !g.name_may_be_type_alias(type_name) {
+	if !g.type_id_may_be_alias(type_name_id) {
 		return none
 	}
-	qname := g.tc.qualify_name(type_name)
-	if target_source_id := g.tc.type_aliases.type_id(qname) {
+	qualified_qname_id := g.tc.qualify_type_name(type_name_id)
+	if target_source_id := g.tc.type_aliases.type_id(qualified_qname_id) {
 		return target_source_id
 	}
-	if target_source_id := g.tc.type_aliases.type_id(type_name) {
+	if target_source_id := g.tc.type_aliases.type_id(type_name_id) {
 		return target_source_id
 	}
 	return none
@@ -5717,20 +5569,19 @@ fn (g &FlatGen) struct_type_alias_target(type_name_id u32) ?u32 {
 // spelling could select a same-named struct in the imported generic's module.
 fn (g &FlatGen) struct_init_default_owner(type_name_id u32) u32 {
 	resolved_id := g.struct_init_resolved_decl_name(type_name_id)
-	if flat.source_type_name(type_name_id).starts_with('main.') && !flat.source_type_shape(resolved_id).has(.dotted) {
+	if flat.source_type_query(type_name_id).has(.main_prefix) && !flat.source_type_shape(resolved_id).has(.dotted) {
 		return type_name_id
 	}
 	return resolved_id
 }
 
 fn (g &FlatGen) struct_init_resolved_decl_name(type_name_id u32) u32 {
-	type_name := flat.source_type_name(type_name_id)
 	if info := g.find_struct_decl(type_name_id) {
 		return info.full_name
 	}
-	qname := g.tc.qualify_name(type_name)
-	if qname in g.tc.structs {
-		return flat.source_type_id(qname)
+	qualified_qname_id := g.tc.qualify_type_name(type_name_id)
+	if qualified_qname_id in g.tc.structs {
+		return qualified_qname_id
 	}
 	return type_name_id
 }
@@ -5822,6 +5673,11 @@ fn (g &FlatGen) struct_field_type_cached(type_name_id u32, field_name string) ?t
 }
 
 fn (g &FlatGen) struct_field_c_abi_fn_ptr_type(type_name_id u32, field_name string) ?string {
+	// Every answer below comes from the checker's table of C ABI callback
+	// fields, which most programs leave empty.
+	if g.tc.struct_field_c_abi_fns.len == 0 {
+		return none
+	}
 	type_name := flat.source_type_name(type_name_id)
 	if info := g.find_struct_decl(type_name_id) {
 		if typ := g.tc.struct_field_c_abi_fn_ptr_type(info.full_name, field_name) {
@@ -5831,17 +5687,18 @@ fn (g &FlatGen) struct_field_c_abi_fn_ptr_type(type_name_id u32, field_name stri
 	if typ := g.tc.struct_field_c_abi_fn_ptr_type(type_name_id, field_name) {
 		return typ
 	}
-	if !type_name.contains('.') {
-		qname := g.tc.qualify_name(type_name)
+	if !flat.source_type_shape(type_name_id).has(.dotted) {
+		qualified_qname_id := g.tc.qualify_type_name(type_name_id)
+		qname := flat.source_type_name(qualified_qname_id)
 		if qname != type_name {
-			if typ := g.tc.struct_field_c_abi_fn_ptr_type(flat.source_type_id(qname), field_name) {
+			if typ := g.tc.struct_field_c_abi_fn_ptr_type(qualified_qname_id, field_name) {
 				return typ
 			}
 		}
 	}
 	if field_name.starts_with('@') {
 		owner := cgen_unalias_unwrap_all_pointers(g.tc.parse_type(type_name_id))
-		if owner is types.Struct && owner.name().starts_with('C.') {
+		if owner is types.Struct && flat.source_type_query(owner.source_type_id()).has(.c_prefix) {
 			for candidate in [field_name, field_name[1..]] {
 				if typ := g.tc.struct_field_c_abi_fn_ptr_type(owner.source_type_id(), candidate) {
 					return typ
@@ -5857,15 +5714,48 @@ fn (g &FlatGen) struct_field_c_abi_fn_ptr_type(type_name_id u32, field_name stri
 // per-selector embedded-field resolution doesn't rescan (and re-c_name) every field of
 // the receiver struct on every field access — a major cgen cost after #27538.
 fn (mut g FlatGen) precompute_embedded_fields() {
-	for type_name, fields in g.tc.structs {
-		mut emb := []types.StructField{}
+	if g.finish_embedded_fields_lane() {
+		return
+	}
+	for registry_type_name_id, fields in g.tc.structs {
+		g.embedded_fields_by_type[registry_type_name_id] = g.embedded_fields_of(fields)
+	}
+}
+
+fn (g &FlatGen) embedded_fields_of(fields []types.StructField) []types.StructField {
+	mut emb := []types.StructField{}
+	for field in fields {
+		if g.embedded_field_type_name(field) != 0 {
+			emb << field
+		}
+	}
+	return emb
+}
+
+// embedded_fields_without_context is precompute_embedded_fields for the structs
+// whose answer does not depend on the checker's current file and module, which
+// a helper thread does not have. A callback field may be an embedded callback
+// alias that embedded_field_type_name resolves in that context: structs with
+// one get an empty list here and are returned for the caller to redo.
+fn (g &FlatGen) embedded_fields_without_context() (map[u32][]types.StructField, []u32) {
+	mut by_type := map[u32][]types.StructField{}
+	mut deferred := []u32{}
+	for registry_type_name_id, fields in g.tc.structs {
+		mut needs_context := false
 		for field in fields {
-			if g.embedded_field_type_name(field) != 0 {
-				emb << field
+			if types.unwrap_pointer(field.typ) is types.FnType {
+				needs_context = true
+				break
 			}
 		}
-		g.embedded_fields_by_type[flat.source_type_id(type_name)] = emb
+		if needs_context {
+			deferred << registry_type_name_id
+			by_type[registry_type_name_id] = []types.StructField{}
+		} else {
+			by_type[registry_type_name_id] = g.embedded_fields_of(fields)
+		}
 	}
+	return by_type, deferred
 }
 
 // struct_embedded_fields returns the embedded fields of a type (mirrors
@@ -5875,9 +5765,8 @@ fn (g &FlatGen) struct_embedded_fields(type_name_id u32) []types.StructField {
 	if emb := g.embedded_fields_by_type[type_name_id] {
 		return emb
 	}
-	type_name := flat.source_type_name(type_name_id)
-	qname := g.tc.qualify_name(type_name)
-	if emb := g.embedded_fields_by_type[flat.source_type_id(qname)] {
+	qualified_qname_id := g.tc.qualify_type_name(type_name_id)
+	if emb := g.embedded_fields_by_type[qualified_qname_id] {
 		return emb
 	}
 	if info := g.find_struct_decl(type_name_id) {
@@ -5885,9 +5774,8 @@ fn (g &FlatGen) struct_embedded_fields(type_name_id u32) []types.StructField {
 			return emb
 		}
 	}
-	if type_name.contains('.') {
-		short_name := type_name.all_after_last('.')
-		if emb := g.embedded_fields_by_type[flat.source_type_id(short_name)] {
+	if flat.source_type_shape(type_name_id).has(.dotted) {
+		if emb := g.embedded_fields_by_type[flat.source_type_syntax(type_name_id).unqualified()] {
 			return emb
 		}
 	}
@@ -5973,32 +5861,32 @@ fn (g &FlatGen) struct_fields_for_type_uncached(type_name_id u32) ?[]types.Struc
 	type_name := flat.source_type_name(type_name_id)
 	// An interface has its own runtime fields. A main-module struct with
 	// the same short name must not filter `_typ` and `_object` out of its box.
-	if type_name in g.tc.interface_names {
+	if type_name_id in g.tc.interface_names {
 		return none
 	}
 	if info := g.find_struct_decl(type_name_id) {
-		if fields := g.tc.structs[info.full_name_text()] {
+		if fields := g.tc.structs[info.full_name] {
 			return fields
 		}
 	}
-	if type_name.contains('.') {
-		if fields := g.tc.structs[type_name] {
+	if flat.source_type_shape(type_name_id).has(.dotted) {
+		if fields := g.tc.structs[type_name_id] {
 			return fields
 		}
 	} else {
-		qname := g.tc.qualify_name(type_name)
+		qualified_qname_id := g.tc.qualify_type_name(type_name_id)
+		qname := flat.source_type_name(qualified_qname_id)
 		if qname != type_name {
-			if fields := g.tc.structs[qname] {
+			if fields := g.tc.structs[qualified_qname_id] {
 				return fields
 			}
 		}
 	}
-	if fields := g.tc.structs[type_name] {
+	if fields := g.tc.structs[type_name_id] {
 		return fields
 	}
-	if type_name.contains('.') {
-		short_name := type_name.all_after_last('.')
-		if fields := g.tc.structs[short_name] {
+	if flat.source_type_shape(type_name_id).has(.dotted) {
+		if fields := g.tc.structs[flat.source_type_syntax(type_name_id).unqualified()] {
 			return fields
 		}
 	}
@@ -6018,36 +5906,34 @@ fn (g &FlatGen) embedded_field_type_name(field types.StructField) u32 {
 	// alias name so promoted methods on the alias receive the embedded callback,
 	// rather than the outer struct.
 	if clean_type is types.FnType {
-		for candidate in [field.name, g.tc.qualify_name(field.name)] {
-			if !g.tc.type_aliases.contains(candidate) {
+		embedded_name_id := flat.source_type_id(field.name)
+		for candidate_id in [embedded_name_id, g.tc.qualify_type_name(embedded_name_id)] {
+			if !g.tc.type_aliases.contains(candidate_id) {
 				continue
 			}
-			alias_type := g.tc.parse_type(flat.source_type_id(candidate))
+			alias_type := g.tc.parse_type(candidate_id)
 			if alias_type is types.Alias && alias_type.base_type is types.FnType {
-				return flat.source_type_id(candidate)
+				return candidate_id
 			}
 		}
 	}
-	field_type_name := clean_type.name()
-	if field_type_name.len == 0 {
+	field_type_id := clean_type.source_type_id()
+	if field_type_id == 0 {
 		return 0
 	}
-	mut names := [field_type_name]
-	base_name := types.generic_base_name(field_type_name)
-	if base_name != field_type_name {
+	mut names := [field_type_id]
+	base_name := types.generic_base_type_id(field_type_id)
+	if base_name != field_type_id {
 		names << base_name
 	}
-	short_field := if field.name.contains('.') {
-		field.name.all_after_last('.')
-	} else {
-		field.name
-	}
-	short_field_base := types.generic_base_name(short_field)
+	field_name_id := flat.source_type_id(field.name)
+	short_field := flat.source_type_syntax(field_name_id).unqualified()
+	short_field_base := types.generic_base_type_id(short_field)
 	for name in names {
-		short_type := if name.contains('.') { name.all_after_last('.') } else { name }
-		if field.name == name || short_field == short_type || short_field_base == short_type
-			|| embedded_field_c_names_match(field.name, name) {
-			return clean_type.source_type_id()
+		short_type := flat.source_type_syntax(name).unqualified()
+		if field_name_id == name || short_field == short_type || short_field_base == short_type
+			|| embedded_field_c_names_match(field.name, flat.source_type_name(name)) {
+			return field_type_id
 		}
 	}
 	return 0
@@ -6081,6 +5967,11 @@ fn (g &FlatGen) embedded_field_for_promoted_field(type_name_id u32, field_name s
 // which resolves unambiguously) as set, so the flattened-defaults pass does not
 // re-emit them after the whole embed was initialized via `Embed: value`.
 fn (g &FlatGen) mark_embedded_promoted_fields_set(embed_type_name_id u32, owner_type_id u32, mut set_fields map[string]bool) {
+	mut seen := map[u32]bool{}
+	g.mark_embedded_promoted_fields_set_inner(embed_type_name_id, owner_type_id, mut set_fields, mut seen)
+}
+
+fn (g &FlatGen) mark_embedded_promoted_fields_set_inner(embed_type_name_id u32, owner_type_id u32, mut set_fields map[string]bool, mut seen map[u32]bool) {
 	embed_type_name := flat.source_type_name(embed_type_name_id)
 
 	if embed_type_name_id == 0 {
@@ -6089,6 +5980,8 @@ fn (g &FlatGen) mark_embedded_promoted_fields_set(embed_type_name_id u32, owner_
 	set_fields[embed_type_name] = true
 	set_fields[c_field_name(embed_type_name)] = true
 	info := g.find_struct_decl(embed_type_name_id) or { return }
+	if seen[info.full_name] { return }
+	seen[info.full_name] = true
 	for i in 0 .. info.node.children_count {
 		field := g.a.child_node(&info.node, i)
 		if field.kind != .field_decl || field.value.len == 0 {
@@ -6097,7 +5990,7 @@ fn (g &FlatGen) mark_embedded_promoted_fields_set(embed_type_name_id u32, owner_
 		// A direct field on the owner with the same name shadows this promoted field:
 		// it is a distinct field the embed initializer does not set, so leave it to
 		// default/zero initialization instead of marking it set.
-		if field.value != field.typ_text() && owner_type_id != 0
+		if field.source_value_id() != field.typ && owner_type_id != 0
 			&& g.struct_has_direct_named_field(owner_type_id, field.value) {
 			continue
 		}
@@ -6105,8 +5998,11 @@ fn (g &FlatGen) mark_embedded_promoted_fields_set(embed_type_name_id u32, owner_
 		set_fields[c_field_name(field.value)] = true
 		// A nested embedded field_decl has value == typ; recurse into it, keeping the
 		// original owner so its direct fields still win over deeper promoted names.
-		if field.value == field.typ_text() {
-			g.mark_embedded_promoted_fields_set(flat.source_type_id(field.value), owner_type_id, mut set_fields)
+		if field.source_value_id() == field.typ {
+			// A raw embedded name is relative to this declaration, not the caller.
+			embedded := g.canonical_import_alias_type_in_file(field.typ, info.file)
+			g.mark_embedded_promoted_fields_set_inner(embedded.source_type_id(), owner_type_id,
+				mut set_fields, mut seen)
 		}
 	}
 }
@@ -6119,18 +6015,15 @@ fn (g &FlatGen) mark_embedded_promoted_fields_set(embed_type_name_id u32, owner_
 // value == typ == the embed type name.
 fn (g &FlatGen) embedded_field_for_embed_key(type_name_id u32, key string) ?types.StructField {
 	info := g.find_struct_decl(type_name_id) or { return none }
+	key_id := flat.source_type_id(key)
+	key_short_id := flat.source_type_syntax(key_id).unqualified()
 	for i in 0 .. info.node.children_count {
 		field := g.a.child_node(&info.node, i)
-		if field.kind != .field_decl || field.value.len == 0 || field.value != field.typ_text() {
+		if field.kind != .field_decl || field.value.len == 0 || field.source_value_id() != field.typ {
 			continue
 		}
-		short := if field.value.contains('.') {
-			field.value.all_after_last('.')
-		} else {
-			field.value
-		}
-		key_short := if key.contains('.') { key.all_after_last('.') } else { key }
-		if field.value == key || short == key_short {
+		field_id := field.source_value_id()
+		if field_id == key_id || flat.source_type_syntax(field_id).unqualified() == key_short_id {
 			return types.StructField{
 				name: field.value
 				typ:  g.tc.parse_type(field.typ)
@@ -6157,7 +6050,7 @@ fn (g &FlatGen) promoted_struct_init_field(type_name_id u32, field_name string) 
 		return none
 	}
 	field_type := g.struct_field_type(owner, field_name) or {
-		if flat.source_type_name(owner).starts_with('C.') && field_name.starts_with('@') {
+		if flat.source_type_query(owner).has(.c_prefix) && field_name.starts_with('@') {
 			g.struct_field_type(owner, field_name[1..]) or { return none }
 		} else {
 			return none
@@ -6194,18 +6087,16 @@ fn (g &FlatGen) direct_embedded_field_for_selector(base_type types.Type, field_n
 	}
 	// Only the embedded fields (precomputed) can match — no need to scan every field.
 	for field in g.struct_embedded_fields(type_name) {
-		embedded_type_name := flat.source_type_name(g.embedded_field_type_name(field))
-		if embedded_type_name.len == 0 {
+		embedded_type_id := g.embedded_field_type_name(field)
+		if embedded_type_id == 0 {
 			continue
 		}
-		short_type := if embedded_type_name.contains('.') {
-			embedded_type_name.all_after_last('.')
-		} else {
-			embedded_type_name
-		}
+		embedded_type_name := flat.source_type_name(embedded_type_id)
+		short_type_id := flat.source_type_syntax(embedded_type_id).unqualified()
+		short_type := flat.source_type_name(short_type_id)
 		// A generic embed (`veb.Middleware[Context]`) is accessed by its base name
 		// (`app.Middleware`), so compare against the generic base too.
-		short_base := types.generic_base_name(short_type)
+		short_base := flat.source_type_name(types.generic_base_type_id(short_type_id))
 		if field_name == embedded_type_name || field_name == short_type || field_name == short_base
 			|| g.cname(field_name) == g.cname(embedded_type_name) {
 			return field
@@ -6240,7 +6131,7 @@ fn (g &FlatGen) embedded_field_path_for_promoted_field_inner(type_name_id u32, f
 		if embedded_type_name == 0 {
 			continue
 		}
-		if (!c_owner_only || flat.source_type_name(embedded_type_name).starts_with('C.'))
+		if (!c_owner_only || flat.source_type_query(embedded_type_name).has(.c_prefix))
 			&& g.direct_struct_field_exists(embedded_type_name, field_name) {
 			return [field]
 		}
@@ -6254,6 +6145,40 @@ fn (g &FlatGen) embedded_field_path_for_promoted_field_inner(type_name_id u32, f
 }
 
 fn (g &FlatGen) embedded_field_path_for_promoted_selector(base_type types.Type, field_name string) ?[]types.StructField {
+	clean := types.unwrap_pointer(base_type)
+	if clean !is types.Struct {
+		return g.embedded_field_path_for_promoted_selector_uncached(base_type, field_name)
+	}
+	// For a struct base the answer depends on its name, the field and the current
+	// file's imports. Most selectors have no promoted path; remember those misses
+	// for the rest of the body.
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.promoted_misses.len == 0 {
+		return g.embedded_field_path_for_promoted_selector_uncached(base_type, field_name)
+	}
+	name_id := (clean as types.Struct).name_id
+	mut hash := u64(name_id) * u64(0x9e3779b1) ^ u64(field_name.len) * u64(0x85ebca6b)
+	if field_name.len > 0 {
+		hash ^= u64(field_name[0]) << 3 ^ u64(field_name[field_name.len - 1]) << 11
+	}
+	slot := int((hash >> 7) & u64(body_promoted_miss_slots - 1))
+	entry := unsafe { &memo.promoted_misses[slot] }
+	if entry.generation == memo.name_generation && entry.name_id == name_id
+		&& entry.field == field_name {
+		return none
+	}
+	path := g.embedded_field_path_for_promoted_selector_uncached(base_type, field_name) or {
+		memo.promoted_misses[slot] = BodyPromotedMissQuery{
+			name_id:    name_id
+			generation: memo.name_generation
+			field:      field_name
+		}
+		return none
+	}
+	return path
+}
+
+fn (g &FlatGen) embedded_field_path_for_promoted_selector_uncached(base_type types.Type, field_name string) ?[]types.StructField {
 	type_name := (g.concrete_bare_struct_selector_name(base_type) or {
 		g.type_lookup_name(base_type)
 	})
@@ -6282,10 +6207,10 @@ fn (g &FlatGen) concrete_bare_struct_selector_name(typ &types.Type) ?u32 {
 		return none
 	}
 	struct_type := clean as types.Struct
-	if struct_type.name().len == 0 || struct_type.name().contains('.') {
+	if struct_type.source_type_id() == 0 || flat.source_type_shape(struct_type.source_type_id()).has(.dotted) {
 		return none
 	}
-	module_name := g.tc.struct_modules[struct_type.name()] or { return none }
+	module_name := g.tc.struct_modules[struct_type.source_type_id()] or { return none }
 	qualified := if module_name in ['', 'main'] {
 		'main.${struct_type.name()}'
 	} else {
@@ -6335,16 +6260,14 @@ fn (g &FlatGen) struct_has_direct_named_field(type_name_id u32, field_name strin
 	info := g.find_struct_decl(type_name_id) or { return false }
 	for i in 0 .. info.node.children_count {
 		field := g.a.child_node(&info.node, i)
-		if field.kind != .field_decl || field.value.len == 0 {
+		if field.kind != .field_decl || field.value.len == 0 || field.value != field_name {
 			continue
 		}
 		// An embedded field_decl carries `value == typ`; only a real field can win here.
-		if field.value == field.typ_text() {
+		if field.source_value_id() == field.typ {
 			continue
 		}
-		if field.value == field_name {
-			return true
-		}
+		return true
 	}
 	return false
 }
@@ -6449,7 +6372,7 @@ fn (mut g FlatGen) gen_heap_assoc_expr(node flat.Node) {
 
 fn (g &FlatGen) heap_assoc_struct_alignment(node flat.Node, target_type types.Type, target_name_id u32, ct string) ?StructDeclAlignment {
 	mut names := []u32{}
-	for name in [flat.source_type_id(node.value), node.typ, target_name_id,
+	for name in [node.source_value_id(), node.typ, target_name_id,
 		types.unwrap_pointer(target_type).source_type_id(),
 		default_init_unalias_type(types.unwrap_pointer(target_type)).source_type_id(),
 		flat.source_type_id(ct)] {
@@ -6490,7 +6413,7 @@ fn (mut g FlatGen) gen_assoc_tmp_decl_by_fields(node flat.Node, tmp string, ct s
 	}
 	target_struct := target_type as types.Struct
 	source_struct := source_type as types.Struct
-	if target_struct.name() == source_struct.name() {
+	if target_struct.source_type_id() == source_struct.source_type_id() {
 		return false
 	}
 	target_fields := g.struct_fields_for_type(target_struct.source_type_id()) or { return false }
@@ -6508,7 +6431,10 @@ fn (mut g FlatGen) gen_assoc_tmp_decl_by_fields(node flat.Node, tmp string, ct s
 		}
 	}
 	if copied.len == 0 {
-		return false
+		g.write('(void)(')
+		g.gen_expr(g.a.child(&node, 0))
+		g.write('); ${ct} ${tmp} = (${ct}){0};')
+		return true
 	}
 	source_ct := g.tc.c_type(source_type)
 	source_tmp := g.tmp_name()
@@ -6527,26 +6453,27 @@ fn (mut g FlatGen) gen_assoc_tmp_decl_by_fields(node flat.Node, tmp string, ct s
 }
 
 fn (g &FlatGen) assoc_target_type_name(node flat.Node) u32 {
-	candidates := [node.typ, flat.source_type_id(node.value)]
+	candidates := [node.typ, node.source_value_id()]
 	for contextual_type in [g.expected_expr_type, g.cur_fn_ret] {
 		contextual_owner := types.unwrap_pointer(contextual_type)
-		contextual_name := contextual_owner.name()
-		if contextual_name.contains('.') && g.assoc_type_is_usable(contextual_type) {
+		contextual_name_id := contextual_owner.source_type_id()
+		if flat.source_type_shape(contextual_name_id).has(.dotted) && g.assoc_type_is_usable(contextual_type) {
+			contextual_short_id := flat.source_type_syntax(contextual_name_id).unqualified()
 			for candidate_id in candidates {
-				candidate := flat.source_type_name(candidate_id)
-				if candidate_id != 0 && candidate.all_after_last('.') == contextual_name.all_after_last('.') {
-					return contextual_owner.source_type_id()
+				if candidate_id != 0 && flat.source_type_syntax(candidate_id).unqualified() == contextual_short_id {
+					return contextual_name_id
 				}
 			}
 		}
 	}
 	if node.children_count > 0 {
 		base_type := types.unwrap_pointer(g.usable_expr_type(g.a.child(&node, 0)))
-		base_name := base_type.name()
+		base_name_id := base_type.source_type_id()
 		for candidate_id in candidates {
-			candidate := flat.source_type_name(candidate_id)
-			if base_name.contains('.') && candidate_id != 0 && candidate.all_after_last('.') == base_name.all_after_last('.') && g.assoc_type_is_usable(base_type) {
-				return base_type.source_type_id()
+			if flat.source_type_shape(base_name_id).has(.dotted) && candidate_id != 0
+				&& flat.source_type_syntax(candidate_id).unqualified() == flat.source_type_syntax(base_name_id).unqualified()
+				&& g.assoc_type_is_usable(base_type) {
+				return base_name_id
 			}
 		}
 	}
@@ -6559,7 +6486,7 @@ fn (g &FlatGen) assoc_target_type_name(node flat.Node) u32 {
 	}
 	if g.assoc_type_is_usable(g.expected_expr_type) { return g.expected_expr_type.source_type_id() }
 	if g.assoc_type_is_usable(g.cur_fn_ret) { return g.cur_fn_ret.source_type_id() }
-	return if node.typ != 0 { node.typ } else { flat.source_type_id(node.value) }
+	return if node.typ != 0 { node.typ } else { node.source_value_id() }
 }
 
 fn (g &FlatGen) assoc_type_name_is_usable(name_id u32) bool {
@@ -6591,8 +6518,8 @@ fn (mut g FlatGen) gen_map_init(id flat.NodeId, node flat.Node) {
 		g.gen_map_init_for_type(node, g.refined_map_init_type(node, g.expected_expr_type))
 		return
 	}
-	if node.value.len > 0 {
-		map_type := g.tc.parse_type(flat.source_type_id(node.value))
+	if node.source_value_id() != 0 {
+		map_type := g.tc.parse_type(node.source_value_id())
 		if map_type is types.Map {
 			g.gen_map_init_for_type(node, g.refined_map_init_type(node, map_type))
 			return
@@ -6768,7 +6695,7 @@ fn (g &FlatGen) map_callback_names(key_type types.Type) (string, string, string,
 const pointer_width_suffix = 'w'
 
 // map_key_has_pointer_width reports whether map keys of this type are as wide as a
-// pointer: V's `int`, `isize`, `usize` and pointers.
+// pointer: V's `int`, `isize`, `uint` and pointers.
 fn map_key_has_pointer_width(key_type &types.Type, c_key string) bool {
 	return c_key == types.portable_int_c_type || key_type is types.Pointer
 		|| key_type is types.ISize || key_type is types.USize
@@ -6795,18 +6722,22 @@ fn map_integer_callback_size_suffix(key_type &types.Type, c_key string, pointer_
 }
 
 fn (mut g FlatGen) precompute_fixed_array_map_key_types() {
-	for node_idx in g.type_metadata_nodes() {
-		node := g.a.nodes[node_idx]
+	metadata_nodes := g.type_metadata_nodes()
+	for metadata_pos in 0 .. metadata_nodes.len {
+		// `metadata_pos` is in range; read the id without a bounds check.
+		node_idx := unsafe { metadata_nodes[metadata_pos] }
+		// Metadata ids index the AST; borrow the node instead of copying it.
+		node := g.a.node(flat.NodeId(node_idx))
 		if node.kind != .call || node.children_count < 3 {
 			continue
 		}
-		callee := g.a.child_node(&node, 0)
-		key_size := g.a.child_node(&node, 1)
+		callee := g.a.child_node(node, 0)
+		key_size := g.a.child_node(node, 1)
 		if callee.kind != .ident || callee.value != 'new_map' || key_size.kind != .sizeof_expr
-			|| key_size.value.len == 0 {
+			|| key_size.source_value_id() == 0 {
 			continue
 		}
-		g.register_fixed_array_map_key_type(g.tc.parse_type(flat.source_type_id(key_size.value)))
+		g.register_fixed_array_map_key_type(g.tc.parse_type(key_size.source_value_id()))
 	}
 }
 
@@ -6933,15 +6864,15 @@ fn (g &FlatGen) skip_builtin_struct(name string) bool {
 	}
 	if name.starts_with('C.builtin__closure__') {
 		// This C view resolves to a V runtime type, whose complete layout owns it.
-		if 'closure.${name['C.builtin__closure__'.len..]}' in g.tc.structs {
-			return true
+		if closure_id := flat.source_type_existing_id('closure.${name['C.builtin__closure__'.len..]}') {
+			if closure_id in g.tc.structs { return true }
 		}
 	}
 	if name.starts_with('C.') {
 		// Match V1: `@[typedef]` C structs name types supplied by native code and
 		// must never get a synthesized V-owned declaration or body.
-		if name in g.tc.c_typedef_structs {
-			return true
+		if name_id := flat.source_type_existing_id(name) {
+			if name_id in g.tc.c_typedef_structs { return true }
 		}
 		if g.cache_native_c_symbols[name[2..]] {
 			return true
@@ -6949,17 +6880,20 @@ fn (g &FlatGen) skip_builtin_struct(name string) bool {
 		if g.inlined_c_typedef_names[name[2..]] {
 			return true
 		}
-		if info := g.struct_decl_infos[name] {
-			// Headerless vlib bindings supply their own complete C layouts.
-			// Keep externally supplied types opaque when headers own their definitions.
-			// A c_struct_header_guards type is V's to lay out: the generated C includes its
-			// header only where the program does, and the guard defers to the header then --
-			// unless the program's C can follow the type block, where the guard cannot see a
-			// header it includes; such a program keeps this rule (can_emit_c_after_types).
-			if !(name in c_struct_header_guards && !g.can_emit_c_after_types())
-				&& (info.file.ends_with('.c.v') || c_source_looks_header_backed(info.file))
-				&& (g.c_directives_use_system_libc() || !g.c_source_file_is_in_vlib(info.file)) {
-				return true
+		if name_id := flat.source_type_existing_id(name) {
+			if info := g.struct_decl_infos[name_id] {
+				source_file := info.c_source_file()
+				// Headerless vlib bindings supply their own complete C layouts.
+				// Keep externally supplied types opaque when headers own their definitions.
+				// A c_struct_header_guards type is V's to lay out: the generated C includes its
+				// header only where the program does, and the guard defers to the header then --
+				// unless the program's C can follow the type block, where the guard cannot see a
+				// header it includes; such a program keeps this rule (can_emit_c_after_types).
+				if !(name in c_struct_header_guards && !g.can_emit_c_after_types())
+					&& (source_file.ends_with('.c.v') || c_source_looks_header_backed(source_file))
+					&& (g.c_directives_use_system_libc() || !g.c_source_file_is_in_vlib(source_file)) {
+					return true
+				}
 			}
 		}
 	}
@@ -6974,10 +6908,17 @@ fn (g &FlatGen) skip_builtin_struct(name string) bool {
 		return true
 	}
 	if name.starts_with('C.') {
-		for iface_name in g.interfaces.keys() {
-			if g.cname(iface_name) == resolved_name {
+		for iface_name_id in g.interfaces.keys() {
+			if g.cname(flat.source_type_name(iface_name_id)) == resolved_name {
 				return true
 			}
+		}
+		// Native poll headers already define pollfd when a C include selects the SDK.
+		// Keep application-owned layouts in truly headerless generated C.
+		if name == 'C.pollfd' && g.c_directives_use_system_libc()
+			&& g.target.os in ['linux', 'android', 'termux', 'macos', 'ios', 'freebsd', 'openbsd',
+				'dragonfly'] {
+			return true
 		}
 		if name == 'C.itimerspec' && g.target.os in ['linux', 'android', 'termux']
 			&& g.c_directives_use_system_libc() {
@@ -7091,18 +7032,19 @@ fn c_struct_needs_typedef(name string) bool {
 }
 
 fn (g &FlatGen) struct_cname(name string) string {
+	name_id := flat.source_type_id(name)
 	if !isnil(g.struct_cname_cache) {
 		mut cache := g.struct_cname_cache
-		if cached := cache.get(name) {
-			return cached
+		if cached := cache.get_id(name_id) {
+			return flat.source_type_name(cached)
 		}
 	}
 	result := g.tc.c_type(types.Type(types.Struct{
-		name_id: flat.source_type_id(name)
+		name_id: name_id
 	}))
 	if !isnil(g.struct_cname_cache) {
 		mut cache := g.struct_cname_cache
-		cache.put(name, result)
+		cache.put_id(name_id, flat.source_type_id(result))
 	}
 	return result
 }
@@ -7141,12 +7083,16 @@ fn c_source_looks_header_backed(path string) bool {
 	return false
 }
 
+fn (info &StructDeclInfo) c_source_file() string {
+	return if info.original_file.len > 0 { info.original_file } else { info.file }
+}
+
 fn (g &FlatGen) struct_decl_head(name string) string {
 	cn := g.struct_cname(name)
 	if cn.starts_with('struct ') || cn.starts_with('union ') {
 		return cn
 	}
-	tag := if name in g.tc.unions { 'union' } else { 'struct' }
+	tag := if flat.source_type_id(name) in g.tc.unions { 'union' } else { 'struct' }
 	return '${tag} ${cn}'
 }
 
@@ -7248,22 +7194,23 @@ fn (mut g FlatGen) struct_decls() {
 	// structs below (right after the element struct is defined), so struct fields that
 	// reference them resolve. Primitive-element ones were already emitted earlier.
 	fixed_array_needed := g.collect_fixed_array_typedefs_needed()
+	mut fixed_array_pending := g.pending_fixed_array_typedefs(fixed_array_needed)
 	incremental_support_only := g.program_body_only && g.cached_support_identifiers.len > 0
 	struct_names := g.c_struct_decl_names().filter(!incremental_support_only
 		|| !g.cached_support_has_c_type(g.struct_cname(it)))
 	mut sum_names := g.c_sum_decl_names().filter(!incremental_support_only
 		|| !g.cached_support_has_c_type(g.cname(it)))
-	mut interface_names := g.interfaces.keys().filter(!g.interface_name_is_specialized(flat.source_type_id(it))
-		&& (!incremental_support_only || !g.cached_support_has_c_type(g.cname(it))))
-	interface_names.sort()
+	mut interface_names := g.interfaces.keys().filter(!g.interface_name_is_specialized(it)
+		&& (!incremental_support_only || !g.cached_support_has_c_type(g.cname(flat.source_type_name(it)))))
+	interface_names.sort_with_compare(compare_interface_source_type_ids)
 	for name in struct_names {
 		if g.skip_builtin_struct(name) {
 			continue
 		}
-		if !c_struct_needs_typedef(name) && name !in g.tc.c_typedef_structs {
+		if !c_struct_needs_typedef(name) && flat.source_type_id(name) !in g.tc.c_typedef_structs {
 			continue
 		}
-		tag := if name in g.tc.unions { 'union' } else { 'struct' }
+		tag := if flat.source_type_id(name) in g.tc.unions { 'union' } else { 'struct' }
 		cn := g.struct_cname(name)
 		if cn == 'mach_timebase_info_data_t' || cn.starts_with('struct ')
 			|| cn.starts_with('union ') {
@@ -7284,8 +7231,8 @@ fn (mut g FlatGen) struct_decls() {
 		}
 		g.writeln('typedef struct ${cn} ${cn};')
 	}
-	for name in interface_names {
-		cn := g.cname(name)
+	for name_id in interface_names {
+		cn := g.cname(flat.source_type_name(name_id))
 		if cn == 'mach_timebase_info_data_t' {
 			continue
 		}
@@ -7301,10 +7248,10 @@ fn (mut g FlatGen) struct_decls() {
 	mut emitted := map[string]bool{}
 	mut remaining := map[string]bool{}
 	mut remaining_cnames := map[string]bool{}
-	mut iface_remaining := map[string]bool{}
-	for name in interface_names {
-		iface_remaining[name] = true
-		remaining_cnames[g.cname(name)] = true
+	mut iface_remaining := map[u32]bool{}
+	for name_id in interface_names {
+		iface_remaining[name_id] = true
+		remaining_cnames[g.cname(flat.source_type_name(name_id))] = true
 	}
 	for name in struct_names {
 		if g.skip_builtin_struct(name) {
@@ -7324,14 +7271,14 @@ fn (mut g FlatGen) struct_decls() {
 		remaining.delete('string')
 		remaining_cnames.delete('string')
 	}
-	for name in interface_names {
-		if name !in iface_remaining {
+	for name_id in interface_names {
+		if name_id !in iface_remaining {
 			continue
 		}
-		if g.is_ierror_type_name(flat.source_type_id(name)) {
-			g.emit_interface_struct(flat.source_type_id(name))
+		if g.is_ierror_type_name(name_id) {
+			g.emit_interface_struct(name_id)
 			emitted['IError'] = true
-			iface_remaining.delete(name)
+			iface_remaining.delete(name_id)
 			remaining_cnames.delete('IError')
 			break
 		}
@@ -7359,13 +7306,13 @@ fn (mut g FlatGen) struct_decls() {
 			break
 		}
 		mut progress := false
-		mut emitted_ifaces := []string{}
+		mut emitted_ifaces := []u32{}
 		mut remaining_iface_names := iface_remaining.keys()
-		remaining_iface_names.sort()
-		for name in remaining_iface_names {
-			cn := g.cname(name)
+		remaining_iface_names.sort_with_compare(compare_interface_source_type_ids)
+		for name_id in remaining_iface_names {
+			cn := g.cname(flat.source_type_name(name_id))
 			mut can_emit := true
-			if g.is_ierror_type_name(flat.source_type_id(name)) {
+			if g.is_ierror_type_name(name_id) {
 				if 'string' !in emitted && 'string' in remaining_cnames {
 					can_emit = false
 				}
@@ -7374,8 +7321,8 @@ fn (mut g FlatGen) struct_decls() {
 			// field types must be fully defined first (same constraint as structs).
 			// Option/result fields embed their payload by value in the __v_option_T
 			// typedef, so the dependency is the payload type, not the wrapper.
-			for field in g.tc.interface_field_list(flat.source_type_id(name)) {
-				if interface_field_type_contains_self_by_value(field.typ, flat.source_type_id(name)) {
+			for field in g.tc.interface_field_list(name_id) {
+				if interface_field_type_contains_self_by_value(field.typ, name_id) {
 					continue
 				}
 				if !g.fn_ptr_field_typedef_ready(field.typ) {
@@ -7392,10 +7339,10 @@ fn (mut g FlatGen) struct_decls() {
 				}
 			}
 			if can_emit {
-				g.emit_interface_struct(flat.source_type_id(name))
+				g.emit_interface_struct(name_id)
 				emitted[cn] = true
 				remaining_cnames.delete(cn)
-				emitted_ifaces << name
+				emitted_ifaces << name_id
 				progress = true
 			}
 		}
@@ -7414,8 +7361,8 @@ fn (mut g FlatGen) struct_decls() {
 				continue
 			}
 			mut can_emit := true
-			if name in g.tc.structs {
-				for f in g.tc.structs[name] {
+			if flat.source_type_id(name) in g.tc.structs {
+				for f in g.tc.structs[flat.source_type_id(name)] {
 					if !g.fn_ptr_field_typedef_ready(f.typ) {
 						can_emit = false
 						break
@@ -7431,12 +7378,13 @@ fn (mut g FlatGen) struct_decls() {
 				}
 			}
 			if can_emit {
-				if fields := g.tc.structs[name] {
+				if fields := g.tc.structs[flat.source_type_id(name)] {
 					g.emit_struct_option_typedefs(fields)
 				}
 				g.emit_struct(name)
 				emitted[cn] = true
-				g.emit_ready_fixed_array_typedefs(fixed_array_needed, emitted)
+				g.emit_ready_fixed_array_typedefs(fixed_array_needed, emitted, mut
+					fixed_array_pending)
 				remaining_cnames.delete(cn)
 				emitted_structs << name
 				progress = true
@@ -7451,8 +7399,8 @@ fn (mut g FlatGen) struct_decls() {
 		for name in remaining_sum_names {
 			cn := g.cname(name)
 			mut can_emit_sum := true
-			if g.tc.sum_types.contains(name) {
-				for variant_id in g.tc.sum_types.type_ids(name) or { []u32{} } {
+			if g.tc.sum_types.contains(flat.source_type_id(name)) {
+				for variant_id in g.tc.sum_types.type_ids(flat.source_type_id(name)) or { []u32{} } {
 					vt := g.tc.parse_canonical_type(variant_id)
 					vct := g.by_value_field_dependency_c_type(vt)
 					if vct !in emitted && vct in remaining_cnames {
@@ -7462,10 +7410,11 @@ fn (mut g FlatGen) struct_decls() {
 				}
 			}
 			if can_emit_sum {
-				g.emit_sum_option_typedefs((g.tc.sum_types.type_ids(name) or { []u32{} }).clone())
+				g.emit_sum_option_typedefs((g.tc.sum_types.type_ids(flat.source_type_id(name)) or { []u32{} }).clone())
 				g.emit_sum_type(flat.source_type_id(name))
 				emitted[cn] = true
-				g.emit_ready_fixed_array_typedefs(fixed_array_needed, emitted)
+				g.emit_ready_fixed_array_typedefs(fixed_array_needed, emitted, mut
+					fixed_array_pending)
 				remaining_cnames.delete(cn)
 				emitted_sums << name
 				progress = true
@@ -7479,10 +7428,10 @@ fn (mut g FlatGen) struct_decls() {
 		}
 	}
 	mut final_iface_names := iface_remaining.keys()
-	final_iface_names.sort()
-	for name in final_iface_names {
-		cn := g.cname(name)
-		g.emit_interface_struct(flat.source_type_id(name))
+	final_iface_names.sort_with_compare(compare_interface_source_type_ids)
+	for name_id in final_iface_names {
+		cn := g.cname(flat.source_type_name(name_id))
+		g.emit_interface_struct(name_id)
 		emitted[cn] = true
 	}
 	mut final_sum_names := sum_remaining.keys()
@@ -7493,7 +7442,7 @@ fn (mut g FlatGen) struct_decls() {
 	mut final_struct_names := remaining.keys()
 	final_struct_names.sort()
 	for name in final_struct_names {
-		if fields := g.tc.structs[name] {
+		if fields := g.tc.structs[flat.source_type_id(name)] {
 			g.emit_struct_option_typedefs(fields)
 		}
 		g.emit_struct(name)
@@ -7526,8 +7475,11 @@ fn (mut g FlatGen) by_value_field_dependency_c_type(typ types.Type) string {
 
 fn (mut g FlatGen) flattened_map_type_alias_decls() {
 	mut names := map[string]bool{}
-	for node_idx in g.type_metadata_nodes() {
-		node := g.a.nodes[node_idx]
+	metadata_nodes := g.type_metadata_nodes()
+	for metadata_pos in 0 .. metadata_nodes.len {
+		// `metadata_pos` is in range; read the id without a bounds check.
+		node_idx := unsafe { metadata_nodes[metadata_pos] }
+		node := g.a.node(flat.NodeId(node_idx))
 		if node.kind in [.fn_decl, .c_fn_decl, .fn_literal, .param] {
 			g.collect_flattened_map_type_alias(node.typ, mut names)
 		}
@@ -7555,11 +7507,15 @@ fn (mut g FlatGen) flattened_map_type_alias_decls() {
 }
 
 fn (g &FlatGen) collect_flattened_map_type_alias(typ_id u32, mut names map[string]bool) {
-	typ := flat.source_type_name(typ_id)
-	clean := trimmed_space(typ).trim_left('&')
-	if (clean.starts_with('Map_') || (clean.starts_with('map_') && !clean.starts_with('map__')))
-		&& clean !in g.tc.structs && !g.tc.type_aliases.contains(clean) {
-		names[g.cname(clean)] = true
+	trimmed := flat.source_type_syntax(typ_id).trimmed()
+	clean := flat.source_type_syntax(trimmed).pointer_raw_base()
+	if !flat.source_type_query(clean).has(.c_map_prefix)
+		&& !flat.source_type_syntax(clean).c_lower_map_prefix() {
+		return
+	}
+	name := flat.source_type_name(clean)
+	if clean !in g.tc.structs && !g.tc.type_aliases.contains(clean) {
+		names[g.cname(name)] = true
 	}
 }
 
@@ -7571,7 +7527,7 @@ fn (mut g FlatGen) type_forward_decls() {
 			// Header-backed C tags need their compatibility alias before optional wrappers
 			// and other generated declarations can refer to the bare C name.
 			if g.header_c_struct_needs_compat_typedef(name) {
-				tag := if name in g.tc.unions { 'union' } else { 'struct' }
+				tag := if flat.source_type_id(name) in g.tc.unions { 'union' } else { 'struct' }
 				cn := g.struct_cname(name)
 				if cn != 'mach_timebase_info_data_t' && !cn.starts_with('struct ')
 					&& !cn.starts_with('union ') {
@@ -7580,10 +7536,10 @@ fn (mut g FlatGen) type_forward_decls() {
 			}
 			continue
 		}
-		if !c_struct_needs_typedef(name) && name !in g.tc.c_typedef_structs {
+		if !c_struct_needs_typedef(name) && flat.source_type_id(name) !in g.tc.c_typedef_structs {
 			continue
 		}
-		tag := if name in g.tc.unions { 'union' } else { 'struct' }
+		tag := if flat.source_type_id(name) in g.tc.unions { 'union' } else { 'struct' }
 		cn := g.struct_cname(name)
 		if cn == 'mach_timebase_info_data_t' || cn.starts_with('struct ')
 			|| cn.starts_with('union ') {
@@ -7602,10 +7558,10 @@ fn (mut g FlatGen) type_forward_decls() {
 		}
 		g.writeln('typedef struct ${cn} ${cn};')
 	}
-	mut interface_names := g.interfaces.keys().filter(!g.interface_name_is_specialized(flat.source_type_id(it)))
-	interface_names.sort()
-	for name in interface_names {
-		cn := g.cname(name)
+	mut interface_names := g.interfaces.keys().filter(!g.interface_name_is_specialized(it))
+	interface_names.sort_with_compare(compare_interface_source_type_ids)
+	for name_id in interface_names {
+		cn := g.cname(flat.source_type_name(name_id))
 		if cn == 'mach_timebase_info_data_t' {
 			continue
 		}
@@ -7619,11 +7575,12 @@ fn (mut g FlatGen) type_forward_decls() {
 }
 
 fn (mut g FlatGen) c_struct_decl_names() []string {
-	mut names := g.tc.structs.keys()
-	if names.any(it.starts_with('C.')) {
+	mut name_ids := g.tc.structs.keys()
+	if name_ids.any(flat.source_type_query(it).has(.c_prefix)) {
 		g.ensure_referenced_c_struct_ids()
-		names = names.filter(!it.starts_with('C.') || g.referenced_c_struct_ids[flat.source_type_id(it)])
+		name_ids = name_ids.filter(!flat.source_type_query(it).has(.c_prefix) || g.referenced_c_struct_ids[it])
 	}
+	mut names := name_ids.map(flat.source_type_name(it))
 	if g.cache_decl_demand {
 		names = names.filter(g.cache_struct_declaration_needed(it))
 	}
@@ -7652,63 +7609,117 @@ fn (mut g FlatGen) referenced_c_structs() map[u32]bool {
 		g.tc.cur_module = old_module
 	}
 	// These operators have integer result types, so their type operands do not
-	// appear in the checked expression-type tables below.
-	for node in g.a.nodes {
-		if node.kind == .offsetof_expr || (node.kind == .sizeof_expr && node.children_count == 0) {
-			g.tc.cur_file = g.node_source_file(&node)
+	// appear in the checked expression-type tables below. collect_gen_info indexes
+	// them; standalone generators without that index scan every node.
+	if g.sizeof_offsetof_nodes_ready {
+		for idx in g.sizeof_offsetof_node_ids {
+			// The AST stays immutable while collecting references.
+			node := unsafe { &g.a.nodes[idx] }
+			g.tc.cur_file = g.node_source_file(node)
 			g.tc.cur_module = g.tc.file_modules[g.tc.cur_file] or { old_module }
-			g.collect_c_struct_type_refs(g.tc.parse_type(flat.source_type_id(node.value)), mut seen)
+			g.collect_c_struct_type_refs(g.tc.parse_type(node.source_value_id()), mut seen)
+		}
+	} else {
+		for idx in 0 .. g.a.nodes.len {
+			node := unsafe { &g.a.nodes[idx] }
+			if node.kind == .offsetof_expr || (node.kind == .sizeof_expr && node.children_count == 0) {
+				g.tc.cur_file = g.node_source_file(node)
+				g.tc.cur_module = g.tc.file_modules[g.tc.cur_file] or { old_module }
+				g.collect_c_struct_type_refs(g.tc.parse_type(node.source_value_id()), mut seen)
+			}
 		}
 	}
 	// Alias preseeding can emit wrappers, array typedefs, and callback signatures
 	// even when the alias is unused. Keep their payload layouts available.
-	for name, target_id in g.tc.type_aliases.ids {
-		g.tc.cur_module = module_from_qualified_name(name)
+	for registry_name_id, target_id in g.tc.type_aliases.ids {
+		g.tc.cur_module = module_from_source_type_name(registry_name_id)
 		g.collect_c_struct_auxiliary_type_refs(g.tc.parse_type(target_id), mut seen)
 	}
-	for name, fields in g.tc.structs {
+	for registry_name_id, fields in g.tc.structs {
+		name := flat.source_type_name(registry_name_id)
 		if !name.starts_with('C.') {
 			for field in fields {
-				g.collect_c_struct_type_refs(field.typ, mut seen)
+				g.collect_c_struct_type_refs(&field.typ, mut seen)
 			}
 		}
 	}
 	for _, typ in g.global_types {
-		g.collect_c_struct_type_refs(typ, mut seen)
+		g.collect_c_struct_type_refs(&typ, mut seen)
 	}
 	for _, typ in g.tc.c_globals {
-		g.collect_c_struct_type_refs(typ, mut seen)
+		g.collect_c_struct_type_refs(&typ, mut seen)
 	}
 	for _, typ in g.tc.fn_ret_types {
-		g.collect_c_struct_type_refs(typ, mut seen)
+		g.collect_c_struct_type_refs(&typ, mut seen)
 	}
 	for _, params in g.tc.fn_param_types {
-		for typ in params {
-			g.collect_c_struct_type_refs(typ, mut seen)
+		for i in 0 .. params.len {
+			// The walk only reads the stored type.
+			g.collect_c_struct_type_refs(unsafe { &params[i] }, mut seen)
 		}
 	}
-	for name in g.tc.sum_types.keys() {
-		for variant in g.tc.sum_types.type_ids(name) or { []u32{} } {
+	for registry_name_id in g.tc.sum_types.keys() {
+		for variant in g.tc.sum_types.type_ids(registry_name_id) or { []u32{} } {
 			g.collect_c_struct_type_refs(g.tc.parse_type(variant), mut seen)
 		}
 	}
 	for _, fields in g.tc.interface_fields {
 		for field in fields {
-			g.collect_c_struct_type_refs(field.typ, mut seen)
+			g.collect_c_struct_type_refs(&field.typ, mut seen)
 		}
 	}
-	for i, present in g.tc.expr_type_set {
-		if present && i < g.tc.expr_type_values.len {
-			g.collect_c_struct_type_refs(*g.tc.expr_type_values[i], mut seen)
+	if g.expr_c_struct_refs_ready {
+		// The set is closed under the walk below, so it can simply be added.
+		for id, _ in g.expr_c_struct_refs {
+			seen[id] = true
 		}
+	} else {
+		g.collect_expr_c_struct_type_refs(mut seen)
 	}
 	for _, typ in g.tc.sparse_expr_type_values {
-		g.collect_c_struct_type_refs(typ, mut seen)
+		g.collect_c_struct_type_refs(&typ, mut seen)
 	}
 	return seen
 }
 
-fn (g &FlatGen) collect_c_struct_auxiliary_type_refs(typ types.Type, mut seen map[u32]bool) {
+// collect_expr_c_struct_type_refs walks every checked expression type. These are
+// mostly shared canonical references; walking the same type again adds nothing,
+// so a reference that was just walked is skipped.
+fn (g &FlatGen) collect_expr_c_struct_type_refs(mut seen map[u32]bool) {
+	g.collect_expr_c_struct_type_refs_in(0, g.tc.expr_type_values.len, mut seen)
+}
+
+// collect_expr_c_struct_type_refs_in is collect_expr_c_struct_type_refs for the
+// nodes in [start, end). The result of a walk does not depend on what `seen`
+// already holds, so the sets of disjoint ranges add up to the set of all nodes.
+@[direct_array_access]
+fn (g &FlatGen) collect_expr_c_struct_type_refs_in(start int, end int, mut seen map[u32]bool) {
+	mut count := if g.tc.expr_type_set.len < g.tc.expr_type_values.len {
+		g.tc.expr_type_set.len
+	} else {
+		g.tc.expr_type_values.len
+	}
+	if end < count {
+		count = end
+	}
+	// The slots only hold the addresses of walked types; nothing reads them as values.
+	mut walked := unsafe { [4096]voidptr{} }
+	for i in start .. count {
+		if !g.tc.expr_type_set[i] {
+			continue
+		}
+		typ := g.tc.expr_type_values[i]
+		typ_ref := voidptr(typ)
+		slot := int((u64(typ_ref) >> 4) & 4095)
+		if walked[slot] == typ_ref {
+			continue
+		}
+		walked[slot] = typ_ref
+		g.collect_c_struct_type_refs(typ, mut seen)
+	}
+}
+
+fn (g &FlatGen) collect_c_struct_auxiliary_type_refs(typ &types.Type, mut seen map[u32]bool) {
 	match typ {
 		types.OptionType, types.ResultType, types.ArrayFixed, types.FnType {
 			g.collect_c_struct_type_refs(typ, mut seen)
@@ -7724,24 +7735,39 @@ fn (g &FlatGen) collect_c_struct_auxiliary_type_refs(typ types.Type, mut seen ma
 			g.collect_c_struct_auxiliary_type_refs(typ.value_type, mut seen)
 		}
 		types.MultiReturn {
-			for item in typ.types {
-				g.collect_c_struct_auxiliary_type_refs(item, mut seen)
+			for i in 0 .. typ.types.len {
+				g.collect_c_struct_auxiliary_type_refs(unsafe { &typ.types[i] }, mut seen)
 			}
 		}
 		else {}
 	}
 }
 
-fn (g &FlatGen) collect_c_struct_type_refs(typ types.Type, mut seen map[u32]bool) {
-	key := typ.source_type_id()
-	if seen[key] {
-		return
+// The type is taken by reference: the walk visits every declared and checked
+// type of the program, and passing a type by value copies it.
+fn (g &FlatGen) collect_c_struct_type_refs(typ &types.Type, mut seen map[u32]bool) {
+	// Builtin leaves never name a C struct and reference nothing else.
+	match typ {
+		types.Void, types.Unknown, types.Nil, types.None, types.String, types.Char, types.Rune,
+		types.ISize, types.USize, types.Primitive {
+			return
+		}
+		// Only nominal spellings are recorded: callers query C struct names, and a
+		// composite spelling is never one. Composite types are walked without
+		// interning their spelling; recursion still stops at a seen nominal type.
+		types.Struct, types.Interface, types.Enum, types.SumType, types.Alias {
+			key := typ.source_type_id()
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+		}
+		else {}
 	}
-	seen[key] = true
 	match typ {
 		types.Struct {
-			for field in g.tc.structs[typ.name()] or { []types.StructField{} } {
-				g.collect_c_struct_type_refs(field.typ, mut seen)
+			for field in g.tc.structs[typ.source_type_id()] or { []types.StructField{} } {
+				g.collect_c_struct_type_refs(&field.typ, mut seen)
 			}
 		}
 		types.Pointer, types.OptionType, types.ResultType, types.Alias {
@@ -7761,8 +7787,8 @@ fn (g &FlatGen) collect_c_struct_type_refs(typ types.Type, mut seen map[u32]bool
 			}
 		}
 		types.MultiReturn {
-			for item in typ.types {
-				g.collect_c_struct_type_refs(item, mut seen)
+			for i in 0 .. typ.types.len {
+				g.collect_c_struct_type_refs(unsafe { &typ.types[i] }, mut seen)
 			}
 		}
 		else {}
@@ -7770,13 +7796,14 @@ fn (g &FlatGen) collect_c_struct_type_refs(typ types.Type, mut seen map[u32]bool
 }
 
 fn (g &FlatGen) c_sum_decl_names() []string {
-	mut names := g.tc.sum_types.keys()
+	mut name_ids := g.tc.sum_types.keys()
 	if g.cache_decl_demand {
-		names = names.filter(g.cache_decl_refs[g.cname(it)])
+		name_ids = name_ids.filter(g.cache_decl_refs[g.cname(flat.source_type_name(it))])
 	}
 	if g.skip_generics {
-		names = names.filter((g.tc.sum_generic_params[it] or { []string{} }).len == 0)
+		name_ids = name_ids.filter((g.tc.sum_generic_params[it] or { []u32{} }).len == 0)
 	}
+	mut names := name_ids.map(flat.source_type_name(it))
 	names.sort()
 	return names
 }
@@ -7784,10 +7811,10 @@ fn (g &FlatGen) c_sum_decl_names() []string {
 // emit_struct emits emit struct output for c.
 fn (mut g FlatGen) emit_struct(name string) {
 	old_module := g.tc.cur_module
-	g.tc.cur_module = g.fixed_array_typedef_type_module(name, old_module)
-	if name in g.tc.structs {
-		fields := g.tc.structs[name]
-		pack := g.struct_decl_pack_for_name(name)
+	name_id := flat.source_type_id(name)
+	g.tc.cur_module = g.fixed_array_typedef_type_module(name_id, old_module)
+	if fields := g.tc.structs[name_id] {
+		pack := g.struct_decl_pack_for_name(name_id)
 		if pack.len > 0 {
 			g.writeln('#pragma pack(push, ${pack})')
 		}
@@ -7808,7 +7835,7 @@ fn (mut g FlatGen) emit_struct(name string) {
 		}
 		mut align := StructDeclAlignment{}
 		mut has_align := false
-		if decl_align := g.struct_decl_alignment_for_name(flat.source_type_id(name)) {
+		if decl_align := g.struct_decl_alignment_for_name(name_id) {
 			align = decl_align
 			has_align = true
 		}
@@ -7846,8 +7873,8 @@ fn (mut g FlatGen) emit_struct(name string) {
 	g.tc.cur_module = old_module
 }
 
-fn (g &FlatGen) struct_decl_pack_for_name(name string) string {
-	info := g.find_struct_decl(flat.source_type_id(name)) or { return '' }
+fn (g &FlatGen) struct_decl_pack_for_name(type_name_id u32) string {
+	info := g.find_struct_decl(type_name_id) or { return '' }
 	attrs := g.decl_attrs[info.node_id] or { return '' }
 	for raw_attr in attrs {
 		attr := raw_attr.trim_space()
@@ -7867,21 +7894,23 @@ fn (g &FlatGen) struct_decl_pack_for_name(name string) string {
 
 // is_generic_struct reports whether is generic struct applies in c.
 fn (g &FlatGen) is_generic_struct(name string) bool {
-	if info := g.struct_decl_infos[name] {
-		return 'generic' in info.node.typ_text().split(',')
+	name_id := flat.source_type_id(name)
+	if info := g.struct_decl_infos[name_id] {
+		return flat.source_type_id('generic') in flat.source_type_syntax(info.node.typ).plain_comma_parts()
 	}
-	short_name := if name.contains('.') { name.all_after_last('.') } else { name }
-	if info := g.struct_decl_short_infos[short_name] {
-		return info.full_name_text() == name && 'generic' in info.node.typ_text().split(',')
+	short_name_id := flat.source_type_syntax(name_id).unqualified()
+	if info := g.struct_decl_short_infos[short_name_id] {
+		return info.full_name == name_id && flat.source_type_id('generic') in flat.source_type_syntax(info.node.typ).plain_comma_parts()
 	}
 	return false
 }
 
 fn (mut g FlatGen) soa_companion_decls() {
 	mut names := g.tc.soa_structs.keys()
-	names.sort()
-	for name in names {
-		if name !in g.tc.structs || name in g.tc.unions || g.is_generic_struct(name) {
+	names.sort_with_compare(compare_reflection_source_type_ids)
+	for name_id in names {
+		name := flat.source_type_name(name_id)
+		if name_id !in g.tc.structs || name_id in g.tc.unions || g.is_generic_struct(name) {
 			continue
 		}
 		g.emit_soa_companion(name)
@@ -7891,15 +7920,16 @@ fn (mut g FlatGen) soa_companion_decls() {
 fn (g &FlatGen) header_c_struct_needs_compat_typedef(name string) bool {
 	if !name.starts_with('C.') || name in c_preamble_defined_structs || g.cocoa_nsfont_class(name)
 		|| name[2..] in c_system_header_struct_names || !c_struct_needs_typedef(name)
-		|| name in g.tc.c_typedef_structs || name[2..] in g.inlined_c_typedef_names
+		|| flat.source_type_id(name) in g.tc.c_typedef_structs || name[2..] in g.inlined_c_typedef_names
 		|| (g.cache_split && name[2..] in c_cache_system_header_struct_names) {
 		return false
 	}
 	if g.inlined_c_structs[name[2..]] {
 		return true
 	}
-	if info := g.struct_decl_infos[name] {
-		return info.file.ends_with('.c.v') || c_source_looks_header_backed(info.file)
+	if info := g.struct_decl_infos[flat.source_type_id(name)] {
+		source_file := info.c_source_file()
+		return source_file.ends_with('.c.v') || c_source_looks_header_backed(source_file)
 	}
 	return false
 }
@@ -7909,7 +7939,7 @@ fn (g &FlatGen) header_c_struct_needs_compat_typedef(name string) bool {
 // conflict with. Only the program's own directives decide this: V does not read C headers.
 fn (g &FlatGen) cocoa_nsfont_class(name string) bool {
 	if name != 'C.NSFont' || (g.target.os != 'macos' && !g.output_cross_c)
-		|| name !in g.struct_decl_infos {
+		|| flat.source_type_id(name) !in g.struct_decl_infos {
 		return false
 	}
 	mut directives := g.preinclude_directives.clone()
@@ -7954,7 +7984,7 @@ fn cocoa_nsfont_framework_include_line(line string) bool {
 
 fn (g &FlatGen) soa_companion_name(struct_name string) string {
 	mut source_name := struct_name
-	if mod_name := g.tc.struct_modules[struct_name] {
+	if mod_name := g.tc.struct_modules[flat.source_type_id(struct_name)] {
 		if mod_name == 'main' || mod_name == 'builtin' {
 			source_name = struct_name.all_after_last('.')
 		}
@@ -7967,23 +7997,31 @@ fn (g &FlatGen) soa_companion_has_c_typedef(soa_name string) bool {
 		return true
 	}
 	c_decl_name := 'C.${soa_name}'
-	if c_decl_name in g.tc.structs && c_decl_name !in g.tc.c_typedef_structs {
+	c_decl_id := flat.source_type_existing_id(c_decl_name) or { return false }
+	if c_decl_id in g.tc.structs && c_decl_id !in g.tc.c_typedef_structs {
 		return true
 	}
-	if info := g.struct_decl_infos[c_decl_name] {
-		return info.file.ends_with('.c.v') || c_source_looks_header_backed(info.file)
+	if info := g.struct_decl_infos[c_decl_id] {
+		source_file := info.c_source_file()
+		return source_file.ends_with('.c.v') || c_source_looks_header_backed(source_file)
 	}
 	return false
 }
 
 fn (g &FlatGen) soa_companion_collision(struct_name string, soa_name string, fields []SoaFieldInfo) ?string {
 	c_decl_name := 'C.${soa_name}'
-	has_matching_c_decl := c_decl_name in g.tc.structs
+	has_c_decl := if c_decl_id := flat.source_type_existing_id(c_decl_name) {
+		c_decl_id in g.tc.structs
+	} else {
+		false
+	}
+	has_matching_c_decl := has_c_decl
 		&& g.soa_companion_c_decl_matches(c_decl_name, fields)
-	if c_decl_name in g.tc.structs && !has_matching_c_decl {
+	if has_c_decl && !has_matching_c_decl {
 		return c_decl_name
 	}
-	for name in g.tc.structs.keys() {
+	for registry_name_id in g.tc.structs.keys() {
+		name := flat.source_type_name(registry_name_id)
 		if name == struct_name || name == c_decl_name {
 			continue
 		}
@@ -7991,22 +8029,26 @@ fn (g &FlatGen) soa_companion_collision(struct_name string, soa_name string, fie
 			return name
 		}
 	}
-	for name in g.tc.type_aliases.keys() {
+	for registry_name_id in g.tc.type_aliases.keys() {
+		name := flat.source_type_name(registry_name_id)
 		if g.cname(name) == soa_name {
 			return name
 		}
 	}
-	for name in g.tc.enum_names.keys() {
+	for registry_name_id in g.tc.enum_names.keys() {
+		name := flat.source_type_name(registry_name_id)
 		if g.cname(name) == soa_name {
 			return name
 		}
 	}
-	for name in g.tc.sum_types.keys() {
+	for registry_name_id in g.tc.sum_types.keys() {
+		name := flat.source_type_name(registry_name_id)
 		if g.cname(name) == soa_name {
 			return name
 		}
 	}
-	for name in g.tc.interface_names.keys() {
+	for registry_name_id in g.tc.interface_names.keys() {
+		name := flat.source_type_name(registry_name_id)
 		if g.cname(name) == soa_name {
 			return name
 		}
@@ -8019,7 +8061,8 @@ fn (g &FlatGen) soa_companion_collision(struct_name string, soa_name string, fie
 }
 
 fn (g &FlatGen) soa_companion_c_decl_matches(c_name string, fields []SoaFieldInfo) bool {
-	decl_fields := g.tc.structs[c_name] or { return false }
+	c_name_id := flat.source_type_existing_id(c_name) or { return false }
+	decl_fields := g.tc.structs[c_name_id] or { return false }
 	if decl_fields.len != fields.len + 2 {
 		return false
 	}
@@ -8044,7 +8087,7 @@ fn (g &FlatGen) soa_companion_c_decl_field_matches(field types.StructField, name
 	field_c_type := g.tc.c_type(field.typ)
 	// C interop declarations spell an ABI `int` as V `int`, whose normal V3
 	// representation is i64. The generated SoA len/cap fields are C `int`s.
-	return field_c_type == c_type || (c_type == 'int' && field.typ.name() == 'int')
+	return field_c_type == c_type || (c_type == 'int' && field.typ.source_type_id() == flat.source_type_int)
 }
 
 fn (mut g FlatGen) soa_field_c_type(struct_name_id u32, f types.StructField) string {
@@ -8151,7 +8194,7 @@ fn soa_companion_field_name(name string, mut used map[string]bool) string {
 }
 
 fn (mut g FlatGen) emit_soa_companion(struct_name string) {
-	fields := g.tc.structs[struct_name] or { return }
+	fields := g.tc.structs[flat.source_type_id(struct_name)] or { return }
 	base_name := g.tc.c_type(types.Type(types.Struct{
 		name_id: flat.source_type_id(struct_name)
 	}))
@@ -8272,6 +8315,11 @@ fn (mut g FlatGen) write_struct_field(_struct_name string, f types.StructField) 
 			g.writeln('\t${qualifier}${ct}* ${g.cname(f.name)};')
 			return
 		}
+		if _ := array_fixed_type(types.unwrap_all_pointers(field_type.base_type)) {
+			// Cached C spellings can retain a length evaluated in another module.
+			g.writeln('\t${qualifier}${g.value_c_type(field_type)} ${g.cname(f.name)};')
+			return
+		}
 	}
 	if field_type is types.FnType {
 		c_abi_fn := g.struct_field_c_abi_fn_ptr_type(flat.source_type_id(_struct_name), f.name) or {
@@ -8305,12 +8353,12 @@ fn (mut g FlatGen) write_struct_field(_struct_name string, f types.StructField) 
 // preseed_struct_fn_ptr_types supports preseed struct fn ptr types handling for FlatGen.
 fn (mut g FlatGen) preseed_struct_fn_ptr_types() {
 	g.ensure_referenced_c_struct_ids()
-	for struct_name, fields in g.tc.structs {
-		if struct_name.starts_with('C.') && !g.referenced_c_struct_ids[flat.source_type_id(struct_name)] {
+	for registry_struct_name_id, fields in g.tc.structs {
+		if flat.source_type_query(registry_struct_name_id).has(.c_prefix) && !g.referenced_c_struct_ids[registry_struct_name_id] {
 			continue
 		}
 		for f in fields {
-			if c_abi_fn := g.struct_field_c_abi_fn_ptr_type(flat.source_type_id(struct_name), f.name) {
+			if c_abi_fn := g.struct_field_c_abi_fn_ptr_type(registry_struct_name_id, f.name) {
 				g.resolve_fn_ptr_type(c_abi_fn)
 				continue
 			}
@@ -8332,12 +8380,35 @@ fn (mut g FlatGen) preseed_type_alias_fn_ptr_types() {
 }
 
 fn (mut g FlatGen) preseed_fn_signature_fn_ptr_types() {
+	// Nearly every signature type registers nothing. Test that on the stored
+	// value: passing a type to preseed_fn_ptr_type copies it.
+	// The aliases of a signature follow one another and share its parameter
+	// list and return type: the same storage again registers nothing new.
+	mut last_params := unsafe { nil }
+	mut last_params_len := 0
 	for _, params in g.fn_decl_param_types {
-		for typ in params {
-			g.preseed_fn_ptr_type(typ)
+		if params.len == last_params_len && voidptr(params.data) == last_params {
+			continue
+		}
+		last_params = voidptr(params.data)
+		last_params_len = params.len
+		for i in 0 .. params.len {
+			// The parameter lists are not modified while they are scanned.
+			if preseed_fn_ptr_type_is_noop(unsafe { &params[i] }) {
+				continue
+			}
+			g.preseed_fn_ptr_type(params[i])
 		}
 	}
+	mut last_ret := unsafe { nil }
 	for _, typ in g.fn_decl_ret_types {
+		if voidptr(typ) == last_ret {
+			continue
+		}
+		last_ret = voidptr(typ)
+		if preseed_fn_ptr_type_is_noop(typ) {
+			continue
+		}
 		g.preseed_fn_ptr_type(typ)
 	}
 }
@@ -8352,6 +8423,11 @@ fn (mut g FlatGen) preseed_sum_fn_ptr_types() {
 }
 
 fn (mut g FlatGen) preseed_fn_ptr_type(typ types.Type) {
+	// Most declaration types hold no function, option or result type: check that
+	// before paying for the semantic hash of the dedup table.
+	if preseed_fn_ptr_type_is_noop(&typ) {
+		return
+	}
 	if !isnil(g.preseed_sig_type_seen) && !g.preseed_sig_type_seen.insert(typ) {
 		return
 	}
@@ -8399,6 +8475,39 @@ fn (mut g FlatGen) preseed_fn_ptr_type(typ types.Type) {
 	if typ is types.MultiReturn {
 		for item in typ.types {
 			g.preseed_fn_ptr_type(item)
+		}
+	}
+}
+
+// preseed_fn_ptr_type_is_noop reports whether preseed_fn_ptr_type registers
+// nothing for `typ`: it descends exactly like that walk and finds no function,
+// option or result type.
+fn preseed_fn_ptr_type_is_noop(typ &types.Type) bool {
+	match typ {
+		types.FnType, types.OptionType, types.ResultType {
+			return false
+		}
+		types.Alias, types.Pointer {
+			return preseed_fn_ptr_type_is_noop(typ.base_type)
+		}
+		types.Array, types.ArrayFixed {
+			return preseed_fn_ptr_type_is_noop(typ.elem_type)
+		}
+		types.Map {
+			return preseed_fn_ptr_type_is_noop(typ.key_type)
+				&& preseed_fn_ptr_type_is_noop(typ.value_type)
+		}
+		types.MultiReturn {
+			for i in 0 .. typ.types.len {
+				// The walk only reads the type.
+				if !preseed_fn_ptr_type_is_noop(unsafe { &typ.types[i] }) {
+					return false
+				}
+			}
+			return true
+		}
+		else {
+			return true
 		}
 	}
 }
@@ -8453,18 +8562,6 @@ fn (value &StructDefaultDeclSource) args_text() []string {
 	return value.args.names()
 }
 
-// root_type_text resolves the indexed source type spelling.
-@[inline]
-fn (value &PromotedStructInitField) root_type_text() string {
-	return flat.source_type_name(value.root_type)
-}
-
-// generic_args_text resolves the indexed source type spelling.
-@[inline]
-fn (value &StructDefaultContext) generic_args_text() []string {
-	return value.generic_args.names()
-}
-
 // c_type_text resolves the indexed source type spelling.
 @[inline]
 fn (value &SoaFieldInfo) c_type_text() string {
@@ -8475,12 +8572,6 @@ fn (value &SoaFieldInfo) c_type_text() string {
 @[inline]
 fn (value &StructDeclInfo) full_name_text() string {
 	return flat.source_type_name(value.full_name)
-}
-
-// owner_name_text resolves the indexed source type spelling.
-@[inline]
-fn (value &StructDefaultDeclSource) owner_name_text() string {
-	return flat.source_type_name(value.owner_name)
 }
 
 // owner_text resolves the declaring struct source spelling.

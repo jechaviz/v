@@ -1,25 +1,11 @@
 module runtime
 
 #define PSAPI_VERSION 2
+#include <windows.h>
 #include <psapi.h>
 
-// Windows 7+ exports K32GetProcessMemoryInfo from kernel32.dll, so avoid
-// depending on psapi.lib during bootstrap builds.
-@[typedef]
-pub struct C.PROCESS_MEMORY_COUNTERS {
-	cb                         u32
-	PageFaultCount             u32
-	PeakWorkingSetSize         usize
-	WorkingSetSize             usize
-	QuotaPeakPagedPoolUsage    usize
-	QuotaPagedPoolUsage        usize
-	QuotaPeakNonPagedPoolUsage usize
-	QuotaNonPagedPoolUsage     usize
-	PagefileUsage              usize
-	PeakPagefileUsage          usize
-}
-
-fn C.K32GetProcessMemoryInfo(voidptr, &C.PROCESS_MEMORY_COUNTERS, u32) bool
+// C.PROCESS_MEMORY_COUNTERS and C.K32GetProcessMemoryInfo are declared once, in builtin
+// (vlib/builtin/process_memory_guard.c.v); redeclaring them here is a checker error.
 
 // used_memory retrieves the current process memory pressure.
 // Prefer PagefileUsage on Windows because it tracks committed private memory,

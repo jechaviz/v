@@ -10,6 +10,18 @@ fn c_name(name string) string {
 	return naming.c_name(name)
 }
 
+const const_call_name_bit_words = 4096
+
+// const_call_name_bit returns the `call_name_bits` slot of a call name suffix.
+@[direct_array_access; inline]
+fn const_call_name_bit(suffix string) u32 {
+	mut hash := u32(2166136261)
+	for i in 0 .. suffix.len {
+		hash = (hash ^ u32(suffix[i])) * 16777619
+	}
+	return (hash ^ (hash >> 15)) & u32(const_call_name_bit_words * 64 - 1)
+}
+
 // CNameCache memoizes naming.c_name results. c_name is a pure function called
 // hundreds of thousands of times per build over a few tens of thousands of
 // distinct names; the cache lives on the heap so `&FlatGen` query methods can
@@ -21,10 +33,14 @@ mut:
 	base             &CNameCache = unsafe { nil }
 	last_name        string
 	last_value       string
-	recent_names     [1024]string
-	recent_values    [1024]string
-	recent_populated [1024]bool
+	recent_names     [c_name_recent_slots]string
+	recent_values    [c_name_recent_slots]string
+	recent_populated [c_name_recent_slots]bool
 }
+
+// A body batch names a few thousand distinct symbols; the slots keep most of
+// them out of the slower cache levels.
+const c_name_recent_slots = 4096
 
 @[direct_array_access; inline]
 fn c_name_recent_slot(name string) int {
@@ -45,7 +61,7 @@ fn c_name_recent_slot(name string) int {
 		key ^= (u64(name[0]) << 8) ^ (u64(name[name.len >> 1]) << 16) ^ (u64(name[name.len - 1]) << 24)
 	}
 	key = (key ^ (key >> 32)) * u64(0x9e3779b97f4a7c15)
-	return int((key >> 32) & 1023)
+	return int((key >> 32) & (c_name_recent_slots - 1))
 }
 
 // c_name_shape classifies the identifier and dotted fast paths in one scan.
@@ -71,6 +87,9 @@ fn c_name_shape(name string) u8 {
 	}
 	return shape
 }
+
+// c_name_shape_unknown marks a shape that has not been scanned yet.
+const c_name_shape_unknown = u8(255)
 
 @[inline]
 fn c_name_is_pre_sanitized(name string) bool {
@@ -113,8 +132,17 @@ fn (mut c CNameCache) remember(name string, value string) {
 @[heap]
 struct ConstShortIndex {
 mut:
-	built   bool
-	entries map[string]string
+	built                     bool
+	entries                   map[string]string
+	call_names_ready          bool
+	call_names                [64]u64
+	call_const_vals_count     int
+	call_const_exprs_count    int
+	call_const_types_count    int
+	call_const_suffixes_count int
+	// A second filter over a hash of the whole suffix: `call_names` indexes a few
+	// bytes and passes about half of the absent names of a large program.
+	call_name_bits [const_call_name_bit_words]u64
 }
 
 // FnNameFactCache memoizes per-fn-name conclusions (1 = yes, -1 = no) that
@@ -136,6 +164,15 @@ mut:
 	entries    map[string]i8
 	last_name  string
 	last_value i8
+	// parked keeps the entries of contexts switched away from, as in
+	// ContextStringLookupCache.
+	parked map[string]&ContextNameFacts
+}
+
+@[heap]
+struct ContextNameFacts {
+mut:
+	entries map[string]i8
 }
 
 @[inline]
@@ -187,9 +224,20 @@ fn (mut c ContextNameFactCache) select_context(file string, module_name string) 
 		&& (unsafe { c.module.str == module_name.str } || c.module == module_name) {
 		return
 	}
+	if c.entries.len > 0 {
+		c.parked[context_lookup_key(c.file, c.module)] = &ContextNameFacts{
+			entries: c.entries.move()
+		}
+	}
 	c.file = file
 	c.module = module_name
-	c.entries = map[string]i8{}
+	key := context_lookup_key(file, module_name)
+	if mut parked := c.parked[key] {
+		c.entries = parked.entries.move()
+		c.parked.delete(key)
+	} else {
+		c.entries = map[string]i8{}
+	}
 	c.last_name = ''
 	c.last_value = 0
 }
@@ -233,9 +281,10 @@ fn (mut c AliasMethodLookupCache) put(target_id u32, method string, value string
 }
 
 // ContextStringLookupCache memoizes string lookups whose answers depend on the
-// current source file and module. Cgen visits functions in source order, so
-// replacing on a context switch avoids allocating a compound key on every hot
-// lookup while retaining almost all hits.
+// current source file and module. Hot lookups use the active context's map
+// directly, so they never allocate a compound key. Function items are not
+// grouped by file, so a context switch parks the active entries under their
+// context instead of discarding them, and a returning context resumes them.
 @[heap]
 struct ContextStringLookupCache {
 mut:
@@ -245,6 +294,13 @@ mut:
 	last_name  string
 	last_value string
 	last_valid bool
+	parked     map[string]&ContextStringEntries
+}
+
+@[heap]
+struct ContextStringEntries {
+mut:
+	entries map[string]string
 }
 
 @[inline]
@@ -277,22 +333,47 @@ fn (mut c ContextStringLookupCache) select_context(file string, module_name stri
 		&& (unsafe { c.module.str == module_name.str } || c.module == module_name) {
 		return
 	}
+	if c.entries.len > 0 {
+		c.parked[context_lookup_key(c.file, c.module)] = &ContextStringEntries{
+			entries: c.entries.move()
+		}
+	}
 	c.file = file
 	c.module = module_name
-	c.entries = map[string]string{}
+	key := context_lookup_key(file, module_name)
+	if mut parked := c.parked[key] {
+		c.entries = parked.entries.move()
+		c.parked.delete(key)
+	} else {
+		c.entries = map[string]string{}
+	}
 	c.last_name = ''
 	c.last_value = ''
 	c.last_valid = false
 }
 
+// context_lookup_key names a (file, module) lookup context. A newline cannot
+// occur in either part.
+@[inline]
+fn context_lookup_key(file string, module_name string) string {
+	return '${file}\n${module_name}'
+}
+
+struct SourceTypeLookupRecentEntry {
+	name  u32
+	value u32
+	valid bool
+}
+
 // ContextSourceTypeLookupCache memoizes source-spelling lookups within one file and module.
-// Zero values record misses; last_valid distinguishes an empty cache from a cached miss.
+// Zero values record misses; validity distinguishes an empty cache from a cached miss.
 @[heap]
 struct ContextSourceTypeLookupCache {
 mut:
 	file       string = '\x00'
 	module     string
 	entries    map[u32]u32
+	recent     [64]SourceTypeLookupRecentEntry
 	last_name  u32
 	last_value u32
 	last_valid bool
@@ -301,7 +382,16 @@ mut:
 @[inline]
 fn (mut c ContextSourceTypeLookupCache) get(name u32) ?u32 {
 	if c.last_valid && c.last_name == name { return c.last_value }
+	slot := int(name & 63)
+	entry := c.recent[slot]
+	if entry.valid && entry.name == name {
+		c.last_name = name
+		c.last_value = entry.value
+		c.last_valid = true
+		return entry.value
+	}
 	if cached := c.entries[name] {
+		c.recent[slot] = SourceTypeLookupRecentEntry{ name: name, value: cached, valid: true }
 		c.last_name = name
 		c.last_value = cached
 		c.last_valid = true
@@ -313,6 +403,7 @@ fn (mut c ContextSourceTypeLookupCache) get(name u32) ?u32 {
 @[inline]
 fn (mut c ContextSourceTypeLookupCache) put(name u32, value u32) {
 	c.entries[name] = value
+	c.recent[int(name & 63)] = SourceTypeLookupRecentEntry{ name: name, value: value, valid: true }
 	c.last_name = name
 	c.last_value = value
 	c.last_valid = true
@@ -328,6 +419,7 @@ fn (mut c ContextSourceTypeLookupCache) select_context(file string, module_name 
 	c.file = file
 	c.module = module_name
 	c.entries = map[u32]u32{}
+	c.recent = [64]SourceTypeLookupRecentEntry{}
 	c.last_name = 0
 	c.last_value = 0
 	c.last_valid = false
@@ -336,7 +428,6 @@ fn (mut c ContextSourceTypeLookupCache) select_context(file string, module_name 
 fn (mut g FlatGen) reset_context_lookup_caches() {
 	g.normalize_call_cache = &ContextStringLookupCache{}
 	g.import_key_cache = &util.KeyRecentCache{}
-	g.selective_import_key_cache = &util.KeyRecentCache{}
 	g.import_alias_cache = &ContextStringLookupCache{}
 	g.enum_selector_cache = &ContextSourceTypeLookupCache{}
 	g.enum_method_cache = &ContextStringLookupCache{}
@@ -557,12 +648,9 @@ fn (g &FlatGen) cname(name string) string {
 
 fn (g &FlatGen) cname_uncached(name string) string {
 	mut cache := g.c_name_cache
-	if cached := cache.entries[name] {
-		cache.last_name = name
-		cache.last_value = cached
-		cache.remember(name, cached)
-		return cached
-	}
+	// c_name is pure, so every cache level holds the same C name for `name`: the
+	// base's recent slots can answer before the map lookups.
+	mut shape := c_name_shape_unknown
 	if !isnil(cache.base) {
 		if cached := cache.base.recent(name) {
 			cache.last_name = name
@@ -570,6 +658,35 @@ fn (g &FlatGen) cname_uncached(name string) string {
 			cache.remember(name, cached)
 			return cached
 		}
+		// An already mangled name is its own C name. Deciding that takes one scan
+		// of the name, less than the two map probes and the insert that would
+		// record it in this private overlay, so such names only use its recent slots.
+		shape = c_name_shape(name)
+		if shape == 3 && !naming.word_name_needs_internal_namespace(name) {
+			cache.last_name = name
+			cache.last_value = name
+			cache.remember(name, name)
+			return name
+		}
+	}
+	if cached := cache.entries[name] {
+		cache.last_name = name
+		cache.last_value = cached
+		cache.remember(name, cached)
+		return cached
+	}
+	// A plain name that is no reserved word, libc collision or special symbol is
+	// its own C name on every cache level.
+	plain_identity := shape == 1 && name != 'malloc' && name != 'int_str' && name != 'exit'
+		&& !c_name_is_string_literal_symbol(name) && !naming.plain_name_may_be_reserved(name)
+	if plain_identity {
+		cache.entries[name] = name
+		cache.last_name = name
+		cache.last_value = name
+		cache.remember(name, name)
+		return name
+	}
+	if !isnil(cache.base) {
 		if cached := cache.base.entries[name] {
 			cache.last_name = name
 			cache.last_value = cached
@@ -577,11 +694,16 @@ fn (g &FlatGen) cname_uncached(name string) string {
 			return cached
 		}
 	}
-	shape := c_name_shape(name)
+	if shape == c_name_shape_unknown {
+		shape = c_name_shape(name)
+	}
 	// A plain spelling without `__` cannot contain the internal prefix, a static
 	// marker, or an operator method. Preserve those rewrites for other names.
-	needs_internal_namespace := (shape == 0 || shape & 2 != 0)
-		&& naming.c_name_needs_internal_namespace(name)
+	needs_internal_namespace := if shape == 0 {
+		naming.c_name_needs_internal_namespace(name)
+	} else {
+		shape & 2 != 0 && naming.word_name_needs_internal_namespace(name)
+	}
 	if !needs_internal_namespace && shape == 3 {
 		cache.entries[name] = name
 		cache.last_name = name
@@ -647,17 +769,21 @@ fn c_escape(s string) string {
 // c_escape_into appends the C-escaped form of s to out, without the temporary
 // builder and copy that c_escape needs for its return value.
 fn c_escape_into(mut out strings.Builder, s string) {
+	c_escape_bytes_into(mut out, s, false)
+}
+
+// c_escape_bytes_into can restrict literal bodies to ASCII without changing
+// the filename spelling used by C include and line directives.
+fn c_escape_bytes_into(mut out strings.Builder, s string, ascii_only bool) {
 	// Copy runs of bytes that need no escape in one write; literal tables are
 	// mostly plain text, and a per-byte write dominated emitting them.
 	mut run_start := 0
 	for i in 0 .. s.len {
 		b := s[i]
-		if b >= 32 && b != 127 && b != `\\` && b != `"` {
+		if b >= 32 && b != 127 && b != `\\` && b != `"` && (!ascii_only || b < 128) {
 			continue
 		}
-		if i > run_start {
-			unsafe { out.write_ptr(s.str + run_start, i - run_start) }
-		}
+		out.write_string(s[run_start..i])
 		run_start = i + 1
 		match b {
 			`\\` {
@@ -676,7 +802,7 @@ fn c_escape_into(mut out strings.Builder, s string) {
 				out.write_string('\\r')
 			}
 			else {
-				if b < 32 || b == 127 {
+				if b < 32 || b == 127 || (ascii_only && b >= 128) {
 					v := int(b)
 					out.write_u8(`\\`)
 					out.write_u8(u8(`0` + ((v >> 6) & 7)))
@@ -688,13 +814,12 @@ fn c_escape_into(mut out strings.Builder, s string) {
 			}
 		}
 	}
-	if s.len > run_start {
-		unsafe { out.write_ptr(s.str + run_start, s.len - run_start) }
-	}
+	out.write_string(s[run_start..])
 }
 
 // c_literal_escape_into splits escaped literal bodies between complete escapes.
-// Even a four-byte octal escape fits within the source-line chunk bound.
+// Octal escapes preserve arbitrary V bytes in UTF-8 C source, including malformed
+// UTF-8 that MSVC cannot preprocess. Each escape fits within the source-line bound.
 fn c_literal_escape_into(mut out strings.Builder, s string) {
 	max_bytes := c_string_literal_chunk_len / 4
 	mut start := 0
@@ -710,7 +835,7 @@ fn c_literal_escape_into(mut out strings.Builder, s string) {
 		if end == start {
 			end = if s.len - start > max_bytes { start + max_bytes } else { s.len }
 		}
-		c_escape_into(mut out, s[start..end])
+		c_escape_bytes_into(mut out, s[start..end], true)
 		start = end
 	}
 }

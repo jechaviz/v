@@ -14,7 +14,8 @@ pub fn (tc &TypeChecker) semantic_type_id(value Type) ?TypeId {
 
 fn (tc &TypeChecker) indexed_type_cache() &IndexedTypeCache {
 	mut cache := unsafe { tc.type_cache }
-	if isnil(cache.indexed_types) || cache.indexed_types.owner != tc.type_interner {
+	if isnil(cache.indexed_types)
+		|| voidptr(cache.indexed_types.owner) != voidptr(tc.type_interner) {
 		cache.indexed_types = &IndexedTypeCache{
 			owner: tc.type_interner
 		}
@@ -22,7 +23,7 @@ fn (tc &TypeChecker) indexed_type_cache() &IndexedTypeCache {
 	return cache.indexed_types
 }
 
-@[inline]
+@[direct_array_access; inline]
 fn (tc &TypeChecker) invalidate_checked_type_id(idx int) {
 	if idx < 0 || isnil(tc.type_cache) || isnil(tc.type_cache.indexed_types) {
 		return
@@ -122,10 +123,10 @@ pub fn (tc &TypeChecker) parse_type_id(text u32) ?TypeId {
 		return none
 	}
 	value := tc.parse_type(text)
-	if tc.type_param_texts.ids.len == 0 && !isnil(tc.type_cache)
+	if tc.type_param_texts.len == 0 && !isnil(tc.type_cache)
 		&& tc.type_cache.alias_parse_stack.len == 0 {
 		cache := tc.type_cache.parsed_scalars
-		if !isnil(cache) && cache.owner == tc.type_interner && text != 0 {
+		if !isnil(cache) && voidptr(cache.owner) == voidptr(tc.type_interner) && text != 0 {
 			slot := parsed_scalar_slot(text)
 			if cache.texts[slot] == text {
 				return cache.ids[slot]
@@ -137,8 +138,9 @@ pub fn (tc &TypeChecker) parse_type_id(text u32) ?TypeId {
 }
 
 @[inline]
-fn scalar_builtin_type_name(text string) bool {
-	return is_builtin_type_name(text) && text != 'array' && text != 'map'
+fn scalar_builtin_type_name_id(source_id u32) bool {
+	return is_builtin_type_name_id(source_id) && source_id != qualify_source_type_array
+		&& source_id != qualify_source_type_map
 }
 
 @[direct_array_access; inline]
@@ -149,7 +151,7 @@ fn parsed_scalar_slot(source_id u32) int {
 @[direct_array_access; inline]
 fn (tc &TypeChecker) parsed_scalar_type(text u32) ?&Type {
 	cache := tc.type_cache.parsed_scalars
-	if isnil(cache) || cache.owner != tc.type_interner || text == 0 {
+	if isnil(cache) || voidptr(cache.owner) != voidptr(tc.type_interner) || text == 0 {
 		return none
 	}
 	slot := parsed_scalar_slot(text)
@@ -168,7 +170,8 @@ fn (tc &TypeChecker) remember_parsed_scalar_type(text u32, id TypeId, value &Typ
 		return
 	}
 	mut type_cache := unsafe { tc.type_cache }
-	if isnil(type_cache.parsed_scalars) || type_cache.parsed_scalars.owner != tc.type_interner {
+	if isnil(type_cache.parsed_scalars)
+		|| voidptr(type_cache.parsed_scalars.owner) != voidptr(tc.type_interner) {
 		type_cache.parsed_scalars = &ParsedScalarTypeCache{
 			owner:  tc.type_interner
 			// Unfilled slots are guarded by their nonempty text key.

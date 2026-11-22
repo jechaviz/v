@@ -23,6 +23,51 @@ fn test_taken_builder_text_owns_a_terminated_string() {
 	unsafe { empty.free() }
 }
 
+fn test_forward_decl_lane_bounds_are_strictly_increasing() {
+	mut a := flat.FlatAst.new()
+	mut items := []FlatFnGenItem{cap: 4096}
+	for i in 0 .. 4096 {
+		node_id := a.add_node(flat.Node{
+			kind:           .fn_decl
+			value:          'fn_${i}'
+			children_count: u32(i % 17 + 1)
+		})
+		items << FlatFnGenItem{
+			node_id: node_id
+			c_name:  'fn_${i}'
+		}
+	}
+	bounds := forward_decl_lane_bounds(&a, items)
+	assert bounds.len >= 2
+	assert bounds.len <= 9
+	assert bounds.first() == 0
+	assert bounds.last() == items.len
+	for i in 1 .. bounds.len {
+		assert bounds[i] > bounds[i - 1]
+	}
+}
+
+fn test_forward_decl_lanes_do_not_repeat_boundaries_for_one_expensive_item() {
+	for expensive_index in [0, 2048, 4095] {
+		mut a := flat.FlatAst.new()
+		mut items := []FlatFnGenItem{cap: 4096}
+		for i in 0 .. 4096 {
+			node_id := a.add_node(flat.Node{
+				kind:           .fn_decl
+				children_count: if i == expensive_index { u32(10_000_000) } else { u32(1) }
+			})
+			items << FlatFnGenItem{ node_id: node_id, c_name: 'fn_${i}' }
+		}
+		bounds := forward_decl_lane_bounds(&a, items)
+		assert bounds.first() == 0
+		assert bounds.last() == items.len
+		assert bounds.len <= 9
+		for i in 1 .. bounds.len {
+			assert bounds[i] > bounds[i - 1], '${expensive_index}: ${bounds}'
+		}
+	}
+}
+
 fn test_scoped_cgen_batches_amortize_small_bodies_and_bound_compiler_scratch() {
 	g, mut tc := parallel_worker_test_gen(true)
 	assert g.scoped_cgen_batch_count(0, 0) == 0
@@ -31,7 +76,7 @@ fn test_scoped_cgen_batches_amortize_small_bodies_and_bound_compiler_scratch() {
 	assert g.scoped_cgen_batch_count(1, 1_000_000) == 1
 	assert g.scoped_cgen_batch_count(10_000, 100_000_000) == scoped_cgen_worker_batches
 	tc.building_v_fast = true
-	assert g.scoped_cgen_batch_count(169, 1000) == 169
+	assert g.scoped_cgen_batch_count(12, 1000) == 12
 	assert g.scoped_cgen_batch_count(10_000, 100_000_000) == scoped_cgen_worker_batches
 }
 
@@ -111,6 +156,16 @@ fn parallel_worker_test_gen(scoped bool) (&FlatGen, &types.TypeChecker) {
 	g.tc = &tc
 	g.scope_parallel_workers = scoped
 	return &g, &tc
+}
+
+fn test_interface_impl_scan_worker_does_not_read_master_c_name_cache() {
+	$if !v3_no_parallel ? {
+		g, _ := parallel_worker_test_gen(true)
+		worker := g.new_interface_impl_scan_worker()
+		assert voidptr(worker.c_name_cache) != voidptr(g.c_name_cache)
+		assert isnil(worker.c_name_cache.base)
+		assert g.cname('main.Master.name') == worker.cname('main.Master.name')
+	}
 }
 
 fn test_parallel_dispatch_worker_owns_checker_outside_scoped_batching() {
@@ -732,8 +787,8 @@ fn test_parallel_type_declarations_include_body_discovered_fn_ptr_types() {
 
 fn test_parallel_type_declarations_preseed_function_type_aliases() {
 	mut g, mut tc := parallel_worker_test_gen(true)
-	tc.type_aliases.set_id('Callback', flat.source_type_id('fn (int)'))
-	callback_type := tc.parse_type(tc.type_aliases.value_id('Callback'))
+	tc.type_aliases.set_id(flat.source_type_id('Callback'), flat.source_type_id('fn (int)'))
+	callback_type := tc.parse_type(tc.type_aliases.value_id(flat.source_type_id('Callback')))
 	encoded := tc.c_type(callback_type)
 	assert encoded.starts_with('fn_ptr:')
 	assert encoded !in g.fn_ptr_types
@@ -823,6 +878,52 @@ fn test_dynamic_parallel_chunk_capture_keeps_deduplicated_wrapper_attempts() {
 	assert g.parallel_chunk_wrapper_defs[0].callback == ['callback-shared;', 'callback-shared;']
 }
 
+fn test_parallel_capture_drop_wrappers_replay_by_symbol() {
+	mut g, _ := parallel_worker_test_gen(true)
+	g.parallel_chunk_wrapper_defs << ParallelChunkWrapperDefs{
+		chunk_idx: 0
+	}
+	g.parallel_chunk_wrapper_capture = 0
+	first := 'static void _flctxdrop_7(void* data) { for (int i0 = 0; i0 < 2; i0++) {} }'
+	repeated := 'static void _flctxdrop_7(void* data) { for (int i1 = 0; i1 < 2; i1++) {} }'
+	g.add_spawn_wrapper_def(first)
+	g.add_spawn_wrapper_def(repeated)
+	g.parallel_chunk_wrapper_capture = -1
+	assert g.spawn_wrapper_defs == [first]
+	assert g.parallel_chunk_wrapper_defs[0].spawn == [first, repeated]
+	mut merged := FlatGen.new()
+	merged.replay_ordered_parallel_wrapper_defs(g.parallel_chunk_wrapper_defs)
+	assert merged.spawn_wrapper_defs == [first]
+}
+
+fn test_parallel_workers_merge_capture_drop_wrappers_by_symbol() {
+	for ordered_merge in [false, true] {
+		mut g, _ := parallel_worker_test_gen(true)
+		mut first := g.new_parallel_dispatch_worker(1)
+		mut second := g.new_parallel_dispatch_worker(2)
+		first.parallel_chunk_wrapper_defs << ParallelChunkWrapperDefs{ chunk_idx: 0 }
+		second.parallel_chunk_wrapper_defs << ParallelChunkWrapperDefs{ chunk_idx: 1 }
+		first.parallel_chunk_wrapper_capture = 0
+		second.parallel_chunk_wrapper_capture = 0
+		shared := 'static void _flctxdrop_7(void* data) { for (int i0 = 0; i0 < 2; i0++) {} }'
+		first.add_spawn_wrapper_def(shared)
+		second.add_spawn_wrapper_def('static void _flctxdrop_7(void* data) { for (int i1 = 0; i1 < 2; i1++) {} }')
+		distinct := 'static void _flctxdrop_8(void* data) {}'
+		second.add_spawn_wrapper_def(distinct)
+		if ordered_merge {
+			mut ordered := []string{len: 2}
+			mut wrappers := []ParallelChunkWrapperDefs{len: 2}
+			g.merge_parallel_worker_ordered(second, mut ordered, mut wrappers)
+			g.merge_parallel_worker_ordered(first, mut ordered, mut wrappers)
+			g.replay_ordered_parallel_wrapper_defs(wrappers)
+		} else {
+			g.merge_parallel_worker(first)
+			g.merge_parallel_worker(second)
+		}
+		assert g.spawn_wrapper_defs == [shared, distinct]
+	}
+}
+
 // c_extern_forward_decls() runs inside a disposable worker in scoped mode, so the
 // worker must inherit the header/linkage state the emission rule reads. Without it
 // every `fn C.` declaration looks header backed and silently loses its prototype.
@@ -841,4 +942,89 @@ fn test_scoped_c_extern_worker_inherits_header_and_linkage_state() {
 	assert worker.should_emit_c_extern_decl_from_file('helper_fn', linked_file, 'linked')
 	assert worker.should_emit_c_extern_decl_from_file('foo_open', lib_file, 'lib_only')
 	assert !worker.should_emit_c_extern_decl_from_file('wrapped_fn', header_file, 'wrapped')
+}
+
+fn test_c_extern_scan_publication_owns_completed_refs_after_scope_free() {
+	mut g, _ := parallel_worker_test_gen(true)
+	scope := cgen_worker_scope_begin(true)
+	mut worker := g.new_parallel_worker(7)
+	worker.c_extern_refs['C.'.clone() + 'scoped_symbol'] = true
+	worker.c_extern_refs['disabled'.clone()] = false
+	worker.c_extern_refs_ready = true
+	cgen_worker_scope_leave(scope)
+	g.publish_c_extern_type_discoveries(worker)
+	assert g.c_extern_refs_ready
+	assert g.c_extern_refs == {
+		'C.scoped_symbol': true
+		'disabled':        false
+	}
+	// Neither the map backing nor its keys may belong to the scan arena.
+	worker.c_extern_refs['worker_only'] = true
+	worker.c_extern_refs['C.scoped_symbol'] = false
+	cgen_worker_scope_free(scope)
+	assert g.c_extern_refs['C.scoped_symbol']
+	assert 'worker_only' !in g.c_extern_refs
+	for name, _ in g.c_extern_refs {
+		assert name in ['C.scoped_symbol', 'disabled']
+	}
+	fork := g.new_parallel_worker(1)
+	assert fork.c_extern_refs_ready
+	assert fork.c_extern_refs_shared
+	assert fork.c_extern_refs == g.c_extern_refs
+}
+
+fn test_c_extern_scan_publication_only_freezes_complete_new_refs() {
+	mut g, _ := parallel_worker_test_gen(true)
+	mut worker := g.new_parallel_worker(7)
+	worker.c_extern_refs['incomplete'] = true
+	g.publish_c_extern_type_discoveries(worker)
+	assert !g.c_extern_refs_ready
+	assert g.c_extern_refs.len == 0
+	g.c_extern_refs['master'] = true
+	g.c_extern_refs_ready = true
+	worker.c_extern_refs_ready = true
+	g.publish_c_extern_type_discoveries(worker)
+	assert g.c_extern_refs == {
+		'master': true
+	}
+}
+
+fn test_scoped_c_extern_preseed_retains_selected_body_refs() {
+	mut g, _ := parallel_worker_test_gen(true)
+	base := g.a.add_node(flat.Node{ kind: .ident, value: 'C' })
+	selector_start := g.a.children.len
+	g.a.children << base
+	selector := g.a.add_node(flat.Node{
+		kind:           .selector
+		value:          'scoped_symbol'
+		children_start: i32(selector_start)
+		children_count: 1
+	})
+	body_start := g.a.children.len
+	g.a.children << selector
+	body := g.a.add_node(flat.Node{
+		kind:           .fn_decl
+		value:          'main'
+		children_start: i32(body_start)
+		children_count: 1
+	})
+	g.fn_gen_items = [FlatFnGenItem{ node_id: body, c_name: 'main__main' }]
+	g.preseed_c_extern_fn_ptr_types_scoped()
+	assert g.c_extern_refs_ready
+	assert g.c_extern_refs['C.scoped_symbol']
+	assert g.c_extern_refs['scoped_symbol']
+	assert g.c_extern_referenced_symbols() == g.c_extern_refs
+}
+
+fn test_parallel_workers_preserve_global_shared_storage_presence() {
+	for scoped in [false, true] {
+		mut g, _ := parallel_worker_test_gen(scoped)
+		assert !g.new_parallel_worker(1).global_shared_storage_present
+		g.declare_global_raw_type('app.slot', flat.source_type_id('shared int'))
+		for worker in [g.new_parallel_worker(1), g.new_parallel_tail_worker(2),
+			g.new_parallel_dispatch_worker(3)] {
+			assert worker.global_shared_storage_present
+			assert worker.global_raw_type_texts.type_id('app.slot')? == flat.source_type_id('shared int')
+		}
+	}
 }

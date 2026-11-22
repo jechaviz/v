@@ -4,7 +4,7 @@ module main
 #include <string.h>
 #include "@VMODROOT/vlib/v/tests/testdata/translated_fixed_array_args.h"
 
-fn C.memset(dest voidptr, value int, count usize) voidptr
+fn C.memset(dest voidptr, value int, count uint) voidptr
 
 fn sum(values &int) int { return unsafe { values[0] + values[1] } }
 
@@ -142,6 +142,15 @@ fn test_translated_array_decay_resolves_nested_aliases() {
 	cell := DecayedCell(42)
 	pointers := [&cell]!
 	assert first_pointer_value(pointers) == 42
+}
+
+fn test_translated_deep_fixed_array_literal_pointer_comparisons() {
+	rows := [[[1, 2]!, [3, 4]!]!, [[5, 6]!, [7, 8]!]!]!
+	pointer := unsafe { &rows[0] }
+	assert pointer == rows
+	assert rows == pointer
+	assert pointer != [[[1, 2]!, [3, 4]!]!, [[5, 6]!, [7, 8]!]!]!
+	assert [[[1, 2]!, [3, 4]!]!, [[5, 6]!, [7, 8]!]!]! != pointer
 }
 
 type ByteRows = [2][2]char

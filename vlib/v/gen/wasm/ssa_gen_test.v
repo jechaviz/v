@@ -910,6 +910,14 @@ pub fn result_ok() int {
 	return parse("abcd") or { -1 }
 }
 
+fn parse_i64(n i64) !i64 {
+ return n
+}
+
+pub fn result_i64_ok() i64 {
+ return parse_i64(9) or { i64(-1) }
+}
+
 pub fn result_err() int {
 	return parse("") or { -9 }
 }
@@ -943,6 +951,7 @@ pub fn option_in_and_guard() int {
 		'option_or':                'option_or'
 		'option_struct':            'option_struct'
 		'result_ok':                'result_ok'
+		'result_i64_ok':            'result_i64_ok'
 		'result_err':               'result_err'
 		'option_in_and_guard':      'option_in_and_guard'
 	}
@@ -955,6 +964,7 @@ assert.equal(e.nested_struct_and_string(), 71);
 assert.equal(e.option_or(), 418);
 assert.equal(e.option_struct(), 42);
 assert.equal(e.result_ok(), 4);
+assert.equal(e.result_i64_ok(), 9n);
 assert.equal(e.result_err(), -9);
 assert.equal(e.option_in_and_guard(), 84);
 '
@@ -1272,10 +1282,10 @@ pub fn seeded(n int) int {
 fn test_ssa_wasm_refuses_an_unmappable_import_signature() {
 	source := '
 @[wasm_import_namespace: "wasi_snapshot_preview1"]
-fn WASM.fd_write(fd int, iovs [4]u8, iovs_len usize, ret &usize) int
+fn WASM.fd_write(fd int, iovs [4]u8, iovs_len uint, ret &uint) int
 
 pub fn report() int {
-	mut n := usize(0)
+	mut n := uint(0)
 	chunk := [u8(1), 2, 3, 4]!
 	return WASM.fd_write(1, chunk, 4, &n) + int(n)
 }

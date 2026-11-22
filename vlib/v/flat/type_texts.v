@@ -2,26 +2,35 @@ module flat
 
 // Source spellings are distinct from checked TypeId values: an unresolved
 // generic or nominal alias must retain exactly the spelling inference uses.
-// TypeTextTable stores source type spellings by numeric identity within one table.
+// TypeTextTable caches process-wide source spelling identities for one compiler worker.
 @[heap]
 pub struct TypeTextTable {
 mut:
-	recent [128]u32
+	recent       [128]u32
+	recent_texts [128]string
 }
 
-// intern returns the numeric identity of text, retaining one owned spelling.
+// intern returns the numeric identity of text, caching its process-owned spelling.
+// The slot is masked to the fixed cache size, so its accesses need no bounds check.
+@[direct_array_access]
 pub fn (mut table TypeTextTable) intern(text string) u32 {
 	if text.len == 0 {
 		return 0
 	}
-	// Pointer reuse is safe: every hit also compares the current bytes with
-	// the immutable spelling owned by the table, never a borrowed input header.
-	slot := int((usize(text.str) >> 4 ^ usize(text.len)) & 127)
+	// Pointer reuse is safe: every hit compares the current bytes with the
+	// immutable process-owned spelling, never with a borrowed input header.
+	slot := int((uint(text.str) >> 4 ^ uint(text.len)) & 127)
 	recent := table.recent[slot]
-	if recent != 0 && source_type_name(recent) == text {
+	if recent != 0 && table.recent_texts[slot] == text {
 		return recent
 	}
 	id := source_type_id(text)
+	canonical := source_type_name(id)
+	// The global interner owns these immutable bytes for the process lifetime.
+	// Cache only a nonfreeing header, including when the table is copied or dropped.
+	table.recent_texts[slot] = unsafe {
+		canonical.str.vstring_literal_with_len(canonical.len)
+	}
 	table.recent[slot] = id
 	return id
 }
@@ -38,6 +47,8 @@ pub:
 	texts &TypeTextTable = &TypeTextTable{}
 pub mut:
 	ids map[string]u32
+	// base holds names shared by many tables, consulted after `ids`.
+	base &TypeTextBindings = unsafe { nil }
 }
 
 // from_names indexes source spellings supplied at a compiler integration boundary.
@@ -51,7 +62,7 @@ pub fn TypeTextBindings.from_names(values map[string]string) TypeTextBindings {
 
 // get returns the spelling of a present binding, including an explicitly empty one.
 pub fn (bindings &TypeTextBindings) get(name string) ?string {
-	id := bindings.ids[name] or { return none }
+	id := bindings.type_id(name) or { return none }
 	return bindings.texts.text(id)
 }
 
@@ -63,12 +74,18 @@ pub fn (bindings &TypeTextBindings) value(name string) string {
 // value_id returns a binding's source identity, or zero when it is absent.
 @[inline]
 pub fn (bindings &TypeTextBindings) value_id(name string) u32 {
-	return bindings.ids[name] or { 0 }
+	return bindings.type_id(name) or { 0 }
 }
 
 // type_id returns the numeric source-spelling identity of a present binding.
 pub fn (bindings &TypeTextBindings) type_id(name string) ?u32 {
-	return bindings.ids[name] or { return none }
+	if id := bindings.ids[name] {
+		return id
+	}
+	if bindings.base != unsafe { nil } {
+		return bindings.base.type_id(name)
+	}
+	return none
 }
 
 // set_id stores an identity from this binding table without formatting its spelling.
@@ -84,7 +101,7 @@ pub fn (mut bindings TypeTextBindings) set(name string, text string) {
 
 // contains reports whether a binding exists, including one with an empty spelling.
 pub fn (bindings &TypeTextBindings) contains(name string) bool {
-	return name in bindings.ids
+	return name in bindings.ids || (bindings.base != unsafe { nil } && bindings.base.contains(name))
 }
 
 // keys returns the declaration or binding names in insertion order.
@@ -126,6 +143,29 @@ pub fn (bindings &TypeTextBindings) clone() TypeTextBindings {
 	return TypeTextBindings{
 		texts: bindings.texts
 		ids:   bindings.ids.clone()
+		base:  bindings.base
+	}
+}
+
+// clone_sharing_keys is clone for a copy that `bindings` outlives: the copy
+// borrows the binding keys instead of cloning every name.
+pub fn (bindings &TypeTextBindings) clone_sharing_keys() TypeTextBindings {
+	mut ids := map[string]u32{}
+	unsafe { map_clone_sharing_keys(&ids, &bindings.ids) }
+	return TypeTextBindings{
+		texts: bindings.texts
+		ids:   ids
+	}
+}
+
+// fork_sharing_keys is fork for a copy that `bindings` outlives: the copy
+// borrows the binding keys instead of cloning every name.
+pub fn (bindings &TypeTextBindings) fork_sharing_keys() TypeTextBindings {
+	mut ids := map[string]u32{}
+	unsafe { map_clone_sharing_keys(&ids, &bindings.ids) }
+	return TypeTextBindings{
+		texts: bindings.texts.fork()
+		ids:   ids
 	}
 }
 
@@ -216,6 +256,7 @@ pub fn (bindings &TypeTextBindings) fork() TypeTextBindings {
 // fork copies the private lookup cache. All spellings use process-wide identities.
 pub fn (table &TypeTextTable) fork() &TypeTextTable {
 	return &TypeTextTable{
-		recent: table.recent
+		recent:       table.recent
+		recent_texts: table.recent_texts
 	}
 }

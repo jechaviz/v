@@ -11,51 +11,52 @@ const cgen_builtin_ierror_type_name_id = flat.source_type_id('builtin.IError')
 // sum_type_index supports sum type index handling for FlatGen.
 fn (g &FlatGen) sum_type_index(sum_name_id u32, variant_id u32) int {
 	mut resolved_sum := sum_name_id
-	if !g.tc.sum_types.contains(flat.source_type_name(resolved_sum)) && !flat.source_type_shape(resolved_sum).has(.dotted) {
+	if !g.tc.sum_types.contains(resolved_sum) && !flat.source_type_shape(resolved_sum).has(.dotted) {
 		// A bare sum name from a foreign-module lowering (auto-stringify
 		// expansions keep the declaring module's spelling): the precomputed
 		// short-name table maps it to the declared qualified sum.
 		short_resolved := g.resolve_sum_name(resolved_sum)
-		if g.tc.sum_types.contains(flat.source_type_name(short_resolved)) {
+		if g.tc.sum_types.contains(short_resolved) {
 			resolved_sum = short_resolved
 		}
 	}
-	if !g.tc.sum_types.contains(flat.source_type_name(resolved_sum)) && flat.source_type_shape(resolved_sum).has(.dotted) {
+	if !g.tc.sum_types.contains(resolved_sum) && flat.source_type_shape(resolved_sum).has(.dotted) {
 		// Resolve an import-aliased sum name (`tast.Value` for module `sub.tast`)
 		// exactly first. Use suffix and bare-name fallbacks only when unique.
-		aliased_sum := flat.source_type_id(g.tc.qualify_name(flat.source_type_name(resolved_sum)))
-		if g.tc.sum_types.contains(flat.source_type_name(aliased_sum)) {
+		aliased_sum := g.tc.qualify_type_name(resolved_sum)
+		if g.tc.sum_types.contains(aliased_sum) {
 			resolved_sum = aliased_sum
 		} else {
-			suffix := '.' + flat.source_type_name(resolved_sum)
-			mut suffix_match := ''
+			mut suffix_match := u32(0)
 			mut suffix_ambiguous := false
-			for key, _ in g.tc.sum_types.ids {
-				if key.ends_with(suffix) {
-					if suffix_match.len > 0 && suffix_match != key {
+			for registry_key_id, _ in g.tc.sum_types.ids {
+				key_id := registry_key_id
+				if resolved_sum in flat.source_type_syntax(key_id).qualifier_suffixes() {
+					if suffix_match != 0 && suffix_match != key_id {
 						suffix_ambiguous = true
 						break
 					}
-					suffix_match = key
+					suffix_match = key_id
 				}
 			}
-			if !suffix_ambiguous && suffix_match.len > 0 {
-				resolved_sum = flat.source_type_id(suffix_match)
-			} else if suffix_match.len == 0 {
-				short_sum := flat.source_type_name(resolved_sum).all_after_last('.')
-				mut short_match := ''
+			if !suffix_ambiguous && suffix_match != 0 {
+				resolved_sum = suffix_match
+			} else if suffix_match == 0 {
+				short_sum := flat.source_type_syntax(resolved_sum).unqualified()
+				mut short_match := u32(0)
 				mut ambiguous := false
-				for key, _ in g.tc.sum_types.ids {
-					if key == short_sum || key.all_after_last('.') == short_sum {
-						if short_match.len > 0 && short_match != key {
+				for registry_key_id, _ in g.tc.sum_types.ids {
+					key_id := registry_key_id
+					if key_id == short_sum || flat.source_type_syntax(key_id).unqualified() == short_sum {
+						if short_match != 0 && short_match != key_id {
 							ambiguous = true
 							break
 						}
-						short_match = key
+						short_match = key_id
 					}
 				}
-				if !ambiguous && short_match.len > 0 {
-					resolved_sum = flat.source_type_id(short_match)
+				if !ambiguous && short_match != 0 {
+					resolved_sum = short_match
 				}
 			}
 		}
@@ -64,20 +65,19 @@ fn (g &FlatGen) sum_type_index(sum_name_id u32, variant_id u32) int {
 }
 
 fn (g &FlatGen) sum_type_index_resolved(sum_name_id u32, variant_id u32) int {
-	variants := g.tc.sum_types.type_ids(flat.source_type_name(sum_name_id)) or { return 0 }
+	variants := g.tc.sum_types.type_ids(sum_name_id) or { return 0 }
 	exact := variants.index(variant_id)
 	if exact >= 0 {
 		return exact + 1
 	}
-	variant := flat.source_type_name(variant_id)
-	qualified_id := flat.source_type_id(g.tc.qualify_name(variant))
+	qualified_id := g.tc.qualify_type_name(variant_id)
 	qualified := variants.index(qualified_id)
 	if qualified >= 0 {
 		return qualified + 1
 	}
 	mut found := 0
 	for i, candidate in variants {
-		if flat.source_type_name(candidate).all_after_last('.') == variant
+		if flat.source_type_syntax(candidate).unqualified() == variant_id
 			|| short_module_type_ids_equal(candidate, variant_id) {
 			if found != 0 {
 				return 0
@@ -198,7 +198,7 @@ fn (g &FlatGen) interface_arg_conversion_expr(name string, source_type &types.Ty
 		expr += ')'
 	}
 	expr += ', ._object = ${name}._object'
-	for field in g.tc.interface_fields[flat.source_type_name(target_iface)] or { []types.StructField{} } {
+	for field in g.tc.interface_fields[target_iface] or { []types.StructField{} } {
 		if interface_field_type_contains_self_by_value(field.typ, target_iface) {
 			continue
 		}
@@ -256,10 +256,10 @@ fn (g &FlatGen) interface_dispatch_method_is_required(concrete_key string) bool 
 
 fn (mut g FlatGen) precompute_required_interface_dispatch_methods() {
 	g.interface_dispatch_required.clear()
-	for iface_name, impls in g.iface_impls {
-		methods := g.interfaces[iface_name] or { g.tc.interface_abstract_method_names(flat.source_type_id(iface_name)) }
+	for iface_name_id, impls in g.iface_impls {
+		methods := g.interfaces[iface_name_id] or { g.tc.interface_abstract_method_names(iface_name_id) }
 		for method in methods {
-			if !g.should_emit_interface_dispatch(flat.source_type_id(iface_name), method) {
+			if !g.should_emit_interface_dispatch(iface_name_id, method) {
 				continue
 			}
 			for concrete_id in impls {
@@ -296,12 +296,11 @@ fn (g &FlatGen) interface_dispatch_target_short_name_is_unambiguous(short_name s
 	mut matches := 0
 	for _, impls in g.iface_impls {
 		for concrete_id in impls {
-			concrete := flat.source_type_name(concrete_id)
 			if seen[concrete_id] {
 				continue
 			}
 			seen[concrete_id] = true
-			if '${concrete.all_after_last('.')}.${method}' == short_name {
+			if '${flat.source_type_name(flat.source_type_syntax(concrete_id).unqualified())}.${method}' == short_name {
 				matches++
 				if matches > 1 {
 					return false
@@ -315,19 +314,22 @@ fn (g &FlatGen) interface_dispatch_target_short_name_is_unambiguous(short_name s
 // resolve_sum_name resolves a canonical or unqualified sum name without
 // interpreting its first component as a source-file import alias.
 fn (g &FlatGen) resolve_sum_name(sum_name_id u32) u32 {
-	name := flat.source_type_name(sum_name_id)
-	if name.len == 0 || name[0] in [`&`, `?`, `!`, `[`] || name.starts_with('map[') {
+	if sum_name_id == 0 {
+		return sum_name_id
+	}
+	shape := flat.source_type_shape(sum_name_id)
+	if shape.has(.wrapped) || shape.has(.leading_bracket) || shape.has(.map_type) {
 		return sum_name_id
 	}
 	if resolved := g.sum_name_lookup[sum_name_id] {
 		return if resolved != 0 { resolved } else { sum_name_id }
 	}
-	if flat.source_type_shape(sum_name_id).has(.dotted) {
-		if name in g.tc.structs || name in g.tc.interface_names || name in g.tc.enum_names
-			|| g.tc.type_aliases.contains(name) {
+	if shape.has(.dotted) {
+		if sum_name_id in g.tc.structs || sum_name_id in g.tc.interface_names || sum_name_id in g.tc.enum_names
+			|| g.tc.type_aliases.contains(sum_name_id) {
 			return sum_name_id
 		}
-		if resolved := g.sum_name_lookup[flat.source_type_id(c_short_name_view(name))] {
+		if resolved := g.sum_name_lookup[flat.source_type_syntax(sum_name_id).unqualified()] {
 			return if resolved != 0 { resolved } else { sum_name_id }
 		}
 	}
@@ -341,8 +343,7 @@ fn (g &FlatGen) resolve_source_sum_name(sum_name_id u32, file string) u32 {
 		canonical := g.canonical_import_alias_type_text_in_file(sum_name_id, file)
 		if canonical != sum_name_id {
 			if resolved := g.sum_name_lookup[canonical] { return resolved }
-			name := flat.source_type_name(canonical)
-			if name in g.tc.structs || name in g.tc.interface_names || name in g.tc.enum_names || g.tc.type_aliases.contains(name) {
+			if canonical in g.tc.structs || canonical in g.tc.interface_names || canonical in g.tc.enum_names || g.tc.type_aliases.contains(canonical) {
 				return canonical
 			}
 		}
@@ -353,11 +354,10 @@ fn (g &FlatGen) resolve_source_sum_name(sum_name_id u32, file string) u32 {
 fn (mut g FlatGen) precompute_sum_name_lookup() {
 	g.sum_name_lookup = map[u32]u32{}
 	g.sum_variant_lookup = map[u32]map[u32]u32{}
-	for name, variants in g.tc.sum_types.ids {
-		name_id := flat.source_type_id(name)
-		short := c_short_name_view(name)
-		if short.len > 0 && !g.tc.sum_types.contains(short) {
-			short_id := flat.source_type_id(short)
+	for registry_name_id, variants in g.tc.sum_types.ids {
+		name_id := registry_name_id
+		short_id := flat.source_type_syntax(name_id).unqualified()
+		if short_id != 0 && !g.tc.sum_types.contains(short_id) {
 			g.sum_name_lookup[short_id] = if short_id in g.sum_name_lookup {
 				u32(0)
 			} else {
@@ -369,20 +369,20 @@ fn (mut g FlatGen) precompute_sum_name_lookup() {
 			lookup[variant] = variant
 		}
 		for variant in variants {
-			variant_short := c_short_name_view(flat.source_type_name(variant))
-			if variant_short.len == 0 {
+			variant_short_id := flat.source_type_syntax(variant).unqualified()
+			if variant_short_id == 0 {
 				continue
 			}
-			short_id := flat.source_type_id(variant_short)
-			if short_id !in variants {
-				lookup[short_id] = if short_id in lookup { u32(0) } else { variant }
+			if variant_short_id !in variants {
+				lookup[variant_short_id] = if variant_short_id in lookup { u32(0) } else { variant }
 			}
 		}
 		g.sum_variant_lookup[name_id] = lookup.move()
 	}
 	// Exact canonical and emitted C spellings always supersede short aliases.
-	for name, _ in g.tc.sum_types.ids {
-		name_id := flat.source_type_id(name)
+	for registry_name_id, _ in g.tc.sum_types.ids {
+		name := flat.source_type_name(registry_name_id)
+		name_id := registry_name_id
 		g.sum_name_lookup[flat.source_type_id(g.cname(name))] = name_id
 		g.sum_name_lookup[name_id] = name_id
 	}
@@ -395,9 +395,8 @@ fn (g &FlatGen) resolve_variant(sum_name_id u32, variant_id u32) u32 {
 		if resolved := lookup[variant_id] {
 			return if resolved != 0 { resolved } else { variant_id }
 		}
-		variant := flat.source_type_name(variant_id)
-		if variant.contains('__') && !variant.contains('.') {
-			normalized := flat.source_type_id(variant.replace('__', '.'))
+		if flat.source_type_syntax(variant_id).contains_doubleunderscore() && !flat.source_type_shape(variant_id).has(.dotted) {
+			normalized := flat.source_type_syntax(variant_id).doubleunderscore_dotted()
 			if resolved := lookup[normalized] {
 				return if resolved != 0 { resolved } else { normalized }
 			}
@@ -414,7 +413,8 @@ fn (g &FlatGen) sum_field_name(variant string) string {
 
 // register_interface_strings updates register interface strings state for c.
 fn (mut g FlatGen) register_interface_strings() {
-	for iface_name, methods in g.interfaces {
+	for iface_name_id, methods in g.interfaces {
+		iface_name := flat.source_type_name(iface_name_id)
 		cn := g.cname(iface_name)
 		for method in methods {
 			g.intern_string('interface method ${cn}.${method} not implemented')
@@ -430,55 +430,69 @@ fn (mut g FlatGen) collect_interface_impls() {
 	g.ierror_method_emit_names = map[string]bool{}
 	g.register_specialized_interface_applications()
 	g.collect_interface_boxed_types_for_dispatch()
-	mut boxed_concrete_types := map[string][]u32{}
+	mut boxed_concrete_types := map[u32][]u32{}
 	for key, _ in g.interface_boxed_types {
 		iface_id := u32(key >> 32)
 		concrete_id := u32(key)
 		if iface_id == 0 || concrete_id == 0 {
 			continue
 		}
-		iface := flat.source_type_name(iface_id)
-		mut concrete := flat.source_type_name(concrete_id)
+		mut concrete_name_id := concrete_id
 		// `[` covers both dynamic (`[]T`) and fixed (`[N]T`) arrays.
-		is_container := concrete.starts_with('[') || concrete.starts_with('map[')
-		concrete_base, _, concrete_is_generic := parse_shared_generic_app_parts(concrete)
+		is_container := flat.source_type_shape(concrete_id).has(.leading_bracket) || flat.source_type_shape(concrete_id).has(.map_type)
+		syntax := flat.source_type_syntax(concrete_id)
+		concrete_is_generic := syntax.cgen_raw_app_valid()
 		is_materializable_generic := concrete_is_generic
-			&& (concrete_base in g.tc.structs || g.tc.type_aliases.contains(concrete_base) || g.tc.qualify_name(concrete_base) in g.tc.structs
-				|| g.tc.qualify_name(concrete_base) in g.tc.type_aliases.ids)
-		if !is_container && concrete != 'voidptr' && !is_materializable_generic
-			&& concrete !in g.tc.structs && concrete !in g.tc.enum_names
-			&& !g.tc.type_aliases.contains(concrete) {
-			qualified := g.tc.qualify_name(concrete)
-			if qualified !in g.tc.structs && qualified !in g.tc.enum_names
-				&& !g.tc.type_aliases.contains(qualified) {
+			&& (syntax.cgen_raw_app_base() in g.tc.structs || g.tc.type_aliases.contains(syntax.cgen_raw_app_base()) || g.tc.qualify_type_name(syntax.cgen_raw_app_base()) in g.tc.structs
+				|| g.tc.qualify_type_name(syntax.cgen_raw_app_base()) in g.tc.type_aliases.ids)
+		if !is_container && concrete_id != flat.source_type_voidptr && !is_materializable_generic
+			&& concrete_id !in g.tc.structs && concrete_id !in g.tc.enum_names
+			&& !g.tc.type_aliases.contains(concrete_id) {
+			qualified_concrete_id := g.tc.qualify_type_name(concrete_id)
+			if qualified_concrete_id !in g.tc.structs && qualified_concrete_id !in g.tc.enum_names
+				&& !g.tc.type_aliases.contains(qualified_concrete_id) {
 				continue
 			}
-			concrete = qualified
+			concrete_name_id = qualified_concrete_id
 		}
-		mut concrete_types := boxed_concrete_types[iface] or { []u32{} }
-		concrete_name_id := flat.source_type_id(concrete)
+		mut concrete_types := boxed_concrete_types[iface_id] or { []u32{} }
 		if concrete_name_id !in concrete_types {
 			concrete_types << concrete_name_id
-			boxed_concrete_types[iface] = concrete_types
+			boxed_concrete_types[iface_id] = concrete_types
 		}
 	}
-	mut iface_names := []string{}
-	for name, _ in g.interfaces {
-		iface_names << name
+	mut iface_names := g.interfaces.keys()
+	iface_names.sort_with_compare(compare_interface_source_type_ids)
+	// The implementer queries of this loop share one checker context.
+	memo_opened := g.tc.begin_interface_impl_queries()
+	if !isnil(g.c_struct_refs_handoff) {
+		// The IError implementer list is most of this scan and does not depend
+		// on the referenced C structs, which the loop below filters with:
+		// memoize it while the master still collects those.
+		for iface_id in iface_names {
+			if g.is_ierror_type_name(iface_id) {
+				_ = g.ierror_impl_names_for_dispatch()
+				break
+			}
+		}
+		mut handoff := g.c_struct_refs_handoff
+		_ = <-handoff.ch
+		g.referenced_c_struct_ids = handoff.ids
+		g.referenced_c_struct_ids_ready = handoff.ready
+		g.c_struct_refs_handoff = unsafe { nil }
 	}
-	iface_names.sort()
-	for iface in iface_names {
+	for iface_id in iface_names {
 		mut impls := []u32{}
 		mut base_impls := []u32{}
-		if g.is_ierror_type_name(flat.source_type_id(iface)) {
-			impls = g.tc.ierror_impl_names()
+		if g.is_ierror_type_name(iface_id) {
+			impls = g.ierror_impl_names_for_dispatch()
 		} else {
 			// Structs plus type aliases with their own implementing methods; ids
 			// must come from tc.interface_impl_names so the transform's `is`
 			// checks agree with the dispatch ids assigned here.
-			impls = g.tc.interface_impl_names(flat.source_type_id(iface))
+			impls = g.interface_impl_names_for_dispatch(iface_id)
 			base_impls = impls.clone()
-			mut concrete_types := boxed_concrete_types[iface] or { []u32{} }
+			mut concrete_types := boxed_concrete_types[iface_id] or { []u32{} }
 			concrete_types.sort_with_compare(compare_interface_source_type_ids)
 			for concrete in concrete_types {
 				if concrete !in impls {
@@ -487,24 +501,56 @@ fn (mut g FlatGen) collect_interface_impls() {
 			}
 		}
 		impls = impls.filter(!g.interface_impl_is_open_generic(it))
-		type_ids := if g.is_ierror_type_name(flat.source_type_id(iface)) {
+		type_ids := if g.is_ierror_type_name(iface_id) {
 			types.stable_interface_type_ids(impls)
 		} else if impls.len > base_impls.len {
 			types.stable_interface_type_ids_preserving_prefix(base_impls, impls)
 		} else {
-			g.tc.interface_type_ids(flat.source_type_id(iface))
+			g.interface_type_ids_for_dispatch(iface_id)
 		}
 		// Keep checker-assigned IDs stable while omitting unused C dispatch layouts.
-		impls = impls.filter(!flat.source_type_name(it).starts_with('C.')
+		impls = impls.filter(!flat.source_type_query(it).has(.c_prefix)
 			|| g.referenced_c_struct_ids[it])
-		g.iface_impls[iface] = impls
+		g.iface_impls[iface_id] = impls
 		for concrete_id in impls {
-			g.iface_type_ids[interface_dispatch_boxed_type_key(flat.source_type_id(iface), concrete_id)] = type_ids[concrete_id]
+			g.iface_type_ids[interface_dispatch_boxed_type_key(iface_id, concrete_id)] = type_ids[concrete_id]
 		}
-		if g.is_ierror_type_name(flat.source_type_id(iface)) {
+		if g.is_ierror_type_name(iface_id) {
 			g.collect_ierror_method_emit_names(impls)
 		}
 	}
+	g.tc.end_interface_impl_queries(memo_opened)
+}
+
+// ierror_impl_names_for_dispatch is the checker's ierror_impl_names, from the
+// implementer lane when it ran (see start_iface_impls_lane).
+fn (g &FlatGen) ierror_impl_names_for_dispatch() []u32 {
+	if !isnil(g.early_iface_impls) {
+		return g.early_iface_impls.ierror.clone()
+	}
+	return g.tc.ierror_impl_names()
+}
+
+// interface_impl_names_for_dispatch is the checker's interface_impl_names, from
+// the implementer lane when it ran.
+fn (g &FlatGen) interface_impl_names_for_dispatch(iface_id u32) []u32 {
+	if !isnil(g.early_iface_impls) {
+		if names := g.early_iface_impls.names[iface_id] {
+			return names.clone()
+		}
+	}
+	return g.tc.interface_impl_names(iface_id)
+}
+
+// interface_type_ids_for_dispatch is the checker's interface_type_ids, from the
+// implementer lane when it ran.
+fn (g &FlatGen) interface_type_ids_for_dispatch(iface_id u32) map[u32]int {
+	if !isnil(g.early_iface_impls) {
+		if type_ids := g.early_iface_impls.type_ids[iface_id] {
+			return type_ids.clone()
+		}
+	}
+	return g.tc.interface_type_ids(iface_id)
 }
 
 fn compare_interface_source_type_ids(a &u32, b &u32) int {
@@ -517,9 +563,9 @@ fn (g &FlatGen) interface_impl_is_open_generic(name_id u32) bool {
 	if is_specialized {
 		return false
 	}
-	for candidate in [name, g.tc.qualify_name(name)] {
-		if (g.tc.struct_generic_params[candidate] or { []string{} }).len > 0 || (g.tc.interface_generic_params[candidate] or {
-			[]string{}
+	for candidate_id in [name_id, g.tc.qualify_type_name(name_id)] {
+		if (g.tc.struct_generic_params[candidate_id] or { []u32{} }).len > 0 || (g.tc.interface_generic_params[candidate_id] or {
+			[]u32{}
 		}).len > 0 {
 			return true
 		}
@@ -566,8 +612,8 @@ fn (mut g FlatGen) register_specialized_interface_applications() {
 			g.collect_specialized_interface_application_text(node.typ, mut applications)
 			g.collect_specialized_interface_application(g.tc.parse_type(node.typ), mut applications)
 		}
-		if node.kind in [.cast_expr, .struct_init] && node.value.contains('[') {
-			g.collect_specialized_interface_application(g.tc.parse_type(flat.source_type_id(node.value)), mut
+		if node.kind in [.cast_expr, .struct_init] && flat.source_type_shape(node.source_value_id()).has(.bracketed) {
+			g.collect_specialized_interface_application(g.tc.parse_type(node.source_value_id()), mut
 				applications)
 		}
 		if node.kind != .call || node.children_count == 0 {
@@ -593,78 +639,65 @@ fn (mut g FlatGen) register_specialized_interface_applications() {
 		g.interfaces = g.interfaces.clone()
 	}
 	for application_id, base_id in applications {
-		application := flat.source_type_name(application_id)
-		if application !in g.interfaces {
-			// `applications` is temporary. Own the key retained by the generator so
-			// ownership-mode cleanup cannot leave g.interfaces pointing at freed text.
-			g.interfaces[application.clone()] = g.tc.interface_abstract_method_names(base_id)
+		if application_id !in g.interfaces {
+			g.interfaces[application_id] = g.tc.interface_abstract_method_names(base_id)
 		}
 	}
 }
 
 fn (g &FlatGen) collect_specialized_interface_application_text(type_text_id u32, mut applications map[u32]u32) {
-	mut clean := trimmed_space(flat.source_type_name(type_text_id))
-	if clean.len == 0 {
+	mut clean_id := flat.source_type_syntax(type_text_id).trimmed()
+	if clean_id == 0 { return }
+	for {
+		shape := flat.source_type_shape(clean_id)
+		if !shape.has(.pointer) && !shape.has(.optional) { break }
+		clean_id = flat.source_type_syntax(flat.source_type_syntax(clean_id).raw_base()).trimmed()
+	}
+	shape := flat.source_type_shape(clean_id)
+	syntax := flat.source_type_syntax(clean_id)
+	if shape.has(.mutable_type) || shape.has(.variadic) || shape.has(.array_type) {
+		g.collect_specialized_interface_application_text(syntax.raw_base(), mut applications)
 		return
 	}
-	for clean.starts_with('&') || clean.starts_with('?') || clean.starts_with('!') {
-		clean = trimmed_space(clean[1..])
+	if !syntax.cgen_raw_app_valid() { return }
+	for arg_id in syntax.cgen_raw_app_args() {
+		g.collect_specialized_interface_application_text(arg_id, mut applications)
+		if codegen_generic_arg_is_unresolved(arg_id) { return }
 	}
-	if clean.starts_with('mut ') {
-		g.collect_specialized_interface_application_text(flat.source_type_id(clean[4..]), mut applications)
-		return
-	}
-	if clean.starts_with('...') {
-		g.collect_specialized_interface_application_text(flat.source_type_id(clean[3..]), mut applications)
-		return
-	}
-	if clean.starts_with('[]') {
-		g.collect_specialized_interface_application_text(flat.source_type_id(clean[2..]), mut applications)
-		return
-	}
-	base, args, is_generic := parse_shared_generic_app_parts(clean)
-	if !is_generic {
-		return
-	}
-	for arg in args {
-		g.collect_specialized_interface_application_text(flat.source_type_id(arg), mut applications)
-		if codegen_generic_arg_is_unresolved(flat.source_type_id(arg)) {
-			return
-		}
-	}
-	resolved_base := if base in g.interfaces {
-		base
+	base_id := syntax.cgen_raw_app_base()
+	resolved_base_id := if base_id in g.interfaces {
+		base_id
 	} else {
-		flat.source_type_name(g.tc.interface_metadata_name(flat.source_type_id(base)))
+		g.tc.interface_metadata_name(base_id)
 	}
-	if resolved_base !in g.interfaces {
-		return
-	}
-	application := if resolved_base == base {
-		clean
+	if resolved_base_id !in g.interfaces { return }
+	application_id := if resolved_base_id == base_id {
+		clean_id
 	} else {
-		clean.replace_once(base, resolved_base)
+		flat.source_type_composition_two(.concat, resolved_base_id, syntax.bracket_from())
 	}
-	applications[flat.source_type_id(application)] = flat.source_type_id(resolved_base)
+	applications[application_id] = resolved_base_id
 }
 
 fn (g &FlatGen) collect_specialized_interface_application(typ types.Type, mut applications map[u32]u32) {
 	match typ {
 		types.Interface {
-			base, _, is_generic := parse_shared_generic_app_parts(typ.name())
-			if is_generic && !g.type_contains_generic_placeholder(typ) {
-				resolved_base := if base in g.interfaces {
-					base
+			typ_id := typ.source_type_id()
+			syntax := flat.source_type_syntax(typ_id)
+			if syntax.cgen_raw_app_valid() && !g.type_contains_generic_placeholder(typ) {
+				base_id := syntax.cgen_raw_app_base()
+				resolved_base_id := if base_id in g.interfaces {
+					base_id
 				} else {
-					flat.source_type_name(g.tc.interface_metadata_name(flat.source_type_id(base)))
+					g.tc.interface_metadata_name(base_id)
 				}
-				if resolved_base in g.interfaces {
-					application := if resolved_base == base {
-						typ.name()
+				if resolved_base_id in g.interfaces {
+					application_id := if resolved_base_id == base_id {
+						typ_id
 					} else {
-						typ.name().replace_once(base, resolved_base)
+						flat.source_type_composition_two(.concat, resolved_base_id, syntax.bracket_from())
 					}
-					applications[flat.source_type_id(application)] = flat.source_type_id(resolved_base)
+					applications[application_id] = resolved_base_id
 				}
 			}
 		}
@@ -695,10 +728,8 @@ fn (g &FlatGen) collect_specialized_interface_application(typ types.Type, mut ap
 }
 
 fn (g &FlatGen) interface_dispatch_return_type(iface_name_id u32, decl_key string, concrete_key string) types.Type {
-	iface_name := flat.source_type_name(iface_name_id)
 	decl_type := g.tc.fn_ret_types[decl_key] or { types.Type(types.void_) }
-	_, _, is_specialized := parse_shared_generic_app_parts(iface_name)
-	if is_specialized {
+	if flat.source_type_syntax(iface_name_id).cgen_raw_app_valid() {
 		_, specialized_ret := g.tc.specialized_interface_method_signature(iface_name_id, decl_key)
 		return specialized_ret
 	}
@@ -712,9 +743,8 @@ fn (g &FlatGen) interface_dispatch_return_type(iface_name_id u32, decl_key strin
 }
 
 fn (g &FlatGen) interface_dispatch_param_types(iface_name_id u32, decl_key string, concrete_key string) []types.Type {
-	iface_name := flat.source_type_name(iface_name_id)
 	decl_params := g.tc.fn_param_types[decl_key] or { []types.Type{} }
-	_, _, is_specialized := parse_shared_generic_app_parts(iface_name)
+	is_specialized := flat.source_type_syntax(iface_name_id).cgen_raw_app_valid()
 	if is_specialized {
 		specialized_params, _ := g.tc.specialized_interface_method_signature(iface_name_id, decl_key)
 		return specialized_params
@@ -774,32 +804,30 @@ fn (g &FlatGen) iface_type_id(iface_id u32, concrete_id u32) int {
 
 // iface_type_id_for_pattern resolves a pattern source spelling to its runtime dispatch ID.
 fn (g &FlatGen) iface_type_id_for_pattern(iface_id u32, pattern_id u32) int {
-	pattern := flat.source_type_name(pattern_id)
-	pattern_key_id := if pattern.contains('.')
-		&& types.is_builtin_type_name(pattern.all_after_last('.')) {
-		flat.source_type_id(pattern.all_after_last('.'))
+	pattern_short_id := flat.source_type_syntax(pattern_id).unqualified()
+	pattern_key_id := if flat.source_type_shape(pattern_id).has(.dotted)
+		&& types.is_builtin_type_name_id(pattern_short_id) {
+		pattern_short_id
 	} else {
 		pattern_id
 	}
-	pattern_key := flat.source_type_name(pattern_key_id)
 	id := g.iface_type_id(iface_id, pattern_key_id)
 	if id != 0 {
 		return id
 	}
-	qpattern := g.tc.qualify_name(pattern_key)
-	if qpattern != pattern_key {
-		qid := g.iface_type_id(iface_id, flat.source_type_id(qpattern))
+	qpattern_id := g.tc.qualify_type_name(pattern_key_id)
+	if qpattern_id != pattern_key_id {
+		qid := g.iface_type_id(iface_id, qpattern_id)
 		if qid != 0 {
 			return qid
 		}
 	}
-	if pattern_key.contains('.') {
+	if flat.source_type_shape(pattern_key_id).has(.dotted) {
 		return 0
 	}
 	mut found := 0
-	for concrete_id in g.iface_impls[flat.source_type_name(iface_id)] or { []u32{} } {
-		concrete := flat.source_type_name(concrete_id)
-		if concrete.all_after_last('.') != pattern_key {
+	for concrete_id in g.iface_impls[iface_id] or { []u32{} } {
+		if flat.source_type_syntax(concrete_id).unqualified() != pattern_key_id {
 			continue
 		}
 		cid := g.iface_type_id(iface_id, concrete_id)
@@ -816,15 +844,15 @@ fn (g &FlatGen) iface_type_id_for_pattern(iface_id u32, pattern_id u32) int {
 
 // ierror_interface_name finds the registered IError source spelling ID.
 fn (g &FlatGen) ierror_interface_name() ?u32 {
-	if 'IError' in g.interfaces {
+	if cgen_ierror_type_name_id in g.interfaces {
 		return cgen_ierror_type_name_id
 	}
-	if 'builtin.IError' in g.interfaces {
+	if cgen_builtin_ierror_type_name_id in g.interfaces {
 		return cgen_builtin_ierror_type_name_id
 	}
 	for name, _ in g.interfaces {
-		if g.is_ierror_type_name(flat.source_type_id(name)) {
-			return flat.source_type_id(name)
+		if g.is_ierror_type_name(name) {
+			return name
 		}
 	}
 	return none
@@ -852,10 +880,10 @@ fn (g &FlatGen) ierror_direct_method_name(concrete_id u32, method string) ?strin
 	if g.ierror_method_signature_matches(direct, concrete_id, method) {
 		return direct
 	}
-	qconcrete := g.tc.qualify_name(concrete)
-	if qconcrete != concrete {
-		qdirect := '${qconcrete}.${method}'
-		if g.ierror_method_signature_matches(qdirect, flat.source_type_id(qconcrete), method) {
+	qconcrete_id := g.tc.qualify_type_name(concrete_id)
+	if qconcrete_id != concrete_id {
+		qdirect := '${flat.source_type_name(qconcrete_id)}.${method}'
+		if g.ierror_method_signature_matches(qdirect, qconcrete_id, method) {
 			return qdirect
 		}
 	}
@@ -880,7 +908,7 @@ fn (g &FlatGen) ierror_method_return_matches(method string, ret &types.Type) boo
 	clean := if ret is types.Alias { ret.base_type } else { ret }
 	return match method {
 		'msg' { clean is types.String }
-		'code' { clean.name() == 'int' }
+		'code' { clean.source_type_id() == flat.source_type_int }
 		else { false }
 	}
 }
@@ -970,7 +998,7 @@ fn (g &FlatGen) ierror_concrete_name(t &types.Type) ?u32 {
 	if g.iface_type_id(iface_id, name_id) != 0 {
 		return name_id
 	}
-	qname_id := flat.source_type_id(g.tc.qualify_name(flat.source_type_name(name_id)))
+	qname_id := g.tc.qualify_type_name(name_id)
 	if qname_id != name_id && g.iface_type_id(iface_id, qname_id) != 0 {
 		return qname_id
 	}
@@ -1018,17 +1046,20 @@ fn (mut g FlatGen) gen_ierror_from_expr(id flat.NodeId) bool {
 
 fn (mut g FlatGen) ierror_none_literal_string() string {
 	type_id := g.ierror_type_id_for_pattern(flat.source_type_id('None__'))
+	if g.ccompiler == 'cplusplus' {
+		return g.cpp_ierror_initializer('memdup(&(None__){E_STRUCT}, sizeof(None__))', type_id, true)
+	}
 	return '(IError){._typ = ${type_id}, ._object = memdup(&(None__){E_STRUCT}, sizeof(None__)), ._object_is_boxed = true}'
 }
 
 fn (mut g FlatGen) ierror_from_expr_string(id flat.NodeId) ?string {
 	node := g.a.nodes[int(id)]
 	mut actual := *g.usable_expr_type(id)
-	if node.kind == .struct_init && node.value.len > 0 {
+	if node.kind == .struct_init && node.source_value_id() != 0 {
 		// A concrete error returned from a result function can carry the surrounding
 		// result type as its node annotation. The literal name still identifies the
 		// concrete IError implementation that must be boxed.
-		actual = g.tc.parse_type(flat.source_type_id(node.value))
+		actual = g.tc.parse_type(node.source_value_id())
 	} else if node.kind == .ident {
 		if param_type := g.current_param_type(node.value) {
 			actual = param_type
@@ -1059,9 +1090,12 @@ fn (mut g FlatGen) ierror_from_expr_string_with_type(id flat.NodeId, actual type
 			expr
 		}
 	} else {
-		'memdup((${concrete_ct}[]){${expr}}, sizeof(${concrete_ct}))'
+		'memdup(${g.cpp_copy_source('(${concrete_ct}[]){${expr}}')}, sizeof(${concrete_ct}))'
 	}
 	boxed := pointer_object_is_owned || object.starts_with('memdup(')
+	if g.ccompiler == 'cplusplus' {
+		return g.cpp_ierror_initializer(object, type_id, boxed)
+	}
 	return '(IError){._typ = ${type_id}, ._object = ${object}, ._object_is_boxed = ${boxed}}'
 }
 
@@ -1120,15 +1154,16 @@ fn (g &FlatGen) ierror_array_get_base_name(node flat.Node) ?string {
 	if clean.kind != .call || clean.children_count < 2 {
 		return none
 	}
+	// Check the cheap base shape before resolving the call target name.
+	base := g.ierror_pointer_payload_unwrapped_node(g.a.nodes[int(g.a.child(&clean, 1))])
+	if base.kind != .ident || base.value.len == 0 {
+		return none
+	}
 	target := g.call_target_name(g.a.child(&clean, 0))
 	if target !in ['array_get', 'array__get'] {
 		return none
 	}
-	base := g.ierror_pointer_payload_unwrapped_node(g.a.nodes[int(g.a.child(&clean, 1))])
-	if base.kind == .ident && base.value.len > 0 {
-		return base.value
-	}
-	return none
+	return base.value
 }
 
 fn (g &FlatGen) ierror_pointer_alias_name_from_addr(node flat.Node) ?string {
@@ -1201,7 +1236,6 @@ fn (g &FlatGen) ierror_pointer_payload_root_needs_heap_copy(root flat.Node) bool
 // type to the single alias implementer that resolves to it (if unambiguous).
 fn (g &FlatGen) iface_type_id_for_concrete(iface_id u32, concrete types.Type) int {
 	concrete_name_id := concrete.source_type_id()
-	concrete_name := flat.source_type_name(concrete_name_id)
 	mut id := g.iface_type_id(iface_id, concrete_name_id)
 	if id != 0 {
 		return id
@@ -1218,8 +1252,8 @@ fn (g &FlatGen) iface_type_id_for_concrete(iface_id u32, concrete types.Type) in
 			return id
 		}
 	}
-	if concrete_name.starts_with('main.') || concrete_name.starts_with('builtin.') {
-		id = g.iface_type_id(iface_id, flat.source_type_id(concrete_name.all_after_last('.')))
+	if flat.source_type_query(concrete_name_id).has(.main_prefix) || flat.source_type_syntax(concrete_name_id).builtin_prefix() {
+		id = g.iface_type_id(iface_id, flat.source_type_syntax(concrete_name_id).unqualified())
 		if id != 0 {
 			return id
 		}
@@ -1232,10 +1266,10 @@ fn (g &FlatGen) iface_type_id_for_concrete(iface_id u32, concrete types.Type) in
 	}
 	mut alias_id := 0
 	mut matches := 0
-	for impl_id in g.iface_impls[flat.source_type_name(iface_id)] or { []u32{} } {
-		impl := flat.source_type_name(impl_id)
-		target := flat.source_type_name(g.tc.type_aliases.type_id(impl) or { continue })
-		if target == concrete_name || g.tc.qualify_name(target) == g.tc.qualify_name(concrete_name) {
+	for impl_id in g.iface_impls[iface_id] or { []u32{} } {
+		target_id := g.tc.type_aliases.type_id(impl_id) or { continue }
+		if target_id == concrete_name_id
+			|| g.tc.qualify_type_name(target_id) == g.tc.qualify_type_name(concrete_name_id) {
 			alias_id = g.iface_type_id(iface_id, impl_id)
 			matches++
 		}
@@ -1283,21 +1317,20 @@ fn (mut g FlatGen) gen_interface_value_expr(id flat.NodeId, expected types.Type)
 	}
 	actual_clean := if actual is types.Pointer { *actual.base_type } else { actual }
 	actual_base := unalias_type(actual_clean)
-	actual_name := actual_base.name()
-	if actual_base is types.Interface || actual_name == iface.name()
-		|| (actual_name.starts_with('main.') && actual_name['main.'.len..] == iface.name())
-		|| (iface.name().starts_with('main.') && iface.name()['main.'.len..] == actual_name)
-		|| g.interface_unknown_qualified_name_matches(flat.source_type_id(actual_name), iface.source_type_id()) {
+	actual_name_id := actual_base.source_type_id()
+	if actual_base is types.Interface || actual_name_id == iface.source_type_id()
+		|| (flat.source_type_query(actual_name_id).has(.main_prefix) && flat.source_type_syntax(actual_name_id).main_base() == iface.source_type_id())
+		|| (flat.source_type_query(iface.source_type_id()).has(.main_prefix) && flat.source_type_syntax(iface.source_type_id()).main_base() == actual_name_id)
+		|| g.interface_unknown_qualified_name_matches(actual_name_id, iface.source_type_id()) {
 		return false
 	}
-	concrete_name := actual_name
-	if concrete_name.len == 0 {
+	if actual_name_id == 0 {
 		return false
 	}
 	// A specialized generic interface return can retain its placeholder's
 	// struct-shaped annotation while already using the concrete interface ABI.
 	// Equal language type names mean no concrete-to-interface boxing is needed.
-	if concrete_name == iface.name() {
+	if actual_name_id == iface.source_type_id() {
 		return false
 	}
 	type_id := g.iface_type_id_for_concrete(iface.source_type_id(), actual_clean)
@@ -1437,35 +1470,30 @@ fn (mut g FlatGen) interface_source_type(id flat.NodeId) types.Type {
 }
 
 fn (g &FlatGen) interface_unknown_qualified_name_matches(actual_name_id u32, iface_name_id u32) bool {
-	actual_name := flat.source_type_name(actual_name_id)
-	iface_name := flat.source_type_name(iface_name_id)
-	if !actual_name.contains('.')
-		|| actual_name.all_after_last('.') != iface_name.all_after_last('.') {
+	if !flat.source_type_shape(actual_name_id).has(.dotted)
+		|| flat.source_type_syntax(actual_name_id).unqualified() != flat.source_type_syntax(iface_name_id).unqualified() {
 		return false
 	}
-	actual_known := actual_name in g.tc.structs || actual_name in g.tc.interface_names
-		|| g.tc.type_aliases.contains(actual_name) || g.tc.sum_types.contains(actual_name)
+	actual_known := actual_name_id in g.tc.structs || actual_name_id in g.tc.interface_names
+		|| g.tc.type_aliases.contains(actual_name_id) || g.tc.sum_types.contains(actual_name_id)
 	if actual_known {
 		return false
 	}
-	return iface_name in g.tc.interface_names
-		|| g.tc.qualify_name(iface_name) in g.tc.interface_names
+	return iface_name_id in g.tc.interface_names
+		|| g.tc.qualify_type_name(iface_name_id) in g.tc.interface_names
 }
 
 // is_interface_type_name reports whether is interface type name applies in c.
 fn (g &FlatGen) is_interface_type_name(name_id u32) bool {
-	mut clean := flat.source_type_name(name_id)
-	base, _, is_generic := parse_shared_generic_app_parts(clean)
-	if is_generic {
-		clean = base
-	}
-	return clean in g.interfaces || g.tc.qualify_name(clean) in g.interfaces
+	syntax := flat.source_type_syntax(name_id)
+	clean_id := if syntax.cgen_raw_app_valid() { syntax.cgen_raw_app_base() } else { name_id }
+	return clean_id in g.interfaces || g.tc.qualify_type_name(clean_id) in g.interfaces
 }
 
 // has_ierror_interface reports whether has ierror interface applies in c.
 fn (g &FlatGen) has_ierror_interface() bool {
 	for name, _ in g.interfaces {
-		if g.is_ierror_type_name(flat.source_type_id(name)) {
+		if g.is_ierror_type_name(name) {
 			return true
 		}
 	}
@@ -1475,10 +1503,11 @@ fn (g &FlatGen) has_ierror_interface() bool {
 // interface_init_typ_id computes the `_typ` dispatch id for a boxed interface
 // literal by recovering the concrete type from its `_object` field.
 fn (g &FlatGen) interface_init_typ_id(node flat.Node) ?int {
-	iface := if node.value in g.interfaces {
-		node.value
+	raw_iface_id := node.source_value_id()
+	iface_id := if raw_iface_id in g.interfaces {
+		raw_iface_id
 	} else {
-		g.tc.qualify_name(node.value)
+		g.tc.qualify_type_name(raw_iface_id)
 	}
 	for i in 0 .. node.children_count {
 		field := g.a.child_node(&node, i)
@@ -1491,7 +1520,7 @@ fn (g &FlatGen) interface_init_typ_id(node flat.Node) ?int {
 				obj_type = obj_type.base_type
 			}
 			concrete := types.unwrap_pointer(obj_type)
-			for candidate in g.interface_semantic_application_candidates(flat.source_type_id(iface), concrete.source_type_id()) {
+			for candidate in g.interface_semantic_application_candidates(iface_id, concrete.source_type_id()) {
 				id := g.iface_type_id_for_concrete(candidate, concrete)
 				if id != 0 {
 					return id
@@ -1539,10 +1568,11 @@ fn (mut g FlatGen) interface_method_stubs() {
 	// Recomputing the declarations here can observe a different current-module
 	// context after `_vinit` generation and give a generic interface placeholder a
 	// different C signature from its specialized forward declaration.
-	for iface_name, methods in g.interfaces {
+	for iface_name_id, methods in g.interfaces {
+		iface_name := flat.source_type_name(iface_name_id)
 		cn := g.cname(iface_name)
 		for method in methods {
-			if !g.should_emit_interface_dispatch(flat.source_type_id(iface_name), method) {
+			if !g.should_emit_interface_dispatch(iface_name_id, method) {
 				continue
 			}
 			if g.cache_split {
@@ -1551,7 +1581,7 @@ fn (mut g FlatGen) interface_method_stubs() {
 				// source-stable object that owns the interface declaration.
 				g.writeln('/* V3CACHE_MODULE main */')
 			}
-			g.gen_interface_dispatch(flat.source_type_id(iface_name), cn, method)
+			g.gen_interface_dispatch(iface_name_id, cn, method)
 		}
 	}
 	g.interface_exports_table()
@@ -1561,23 +1591,24 @@ fn (mut g FlatGen) interface_method_stubs() {
 }
 
 fn (mut g FlatGen) interface_method_forward_decls() {
-	for iface_name, methods in g.interfaces {
+	for iface_name_id, methods in g.interfaces {
+		iface_name := flat.source_type_name(iface_name_id)
 		cn := g.cname(iface_name)
 		for method in methods {
-			if !g.should_emit_interface_dispatch(flat.source_type_id(iface_name), method) {
+			if !g.should_emit_interface_dispatch(iface_name_id, method) {
 				continue
 			}
 			if cn == 'IError' {
 				ret_ct := if method == 'code' { g.int_ct } else { 'string' }
 				g.writeln('${ret_ct} ${cn}__${method}(${cn}* i);')
 				if g.cache_split {
-					g.ierror_dispatch_target_forward_decls(flat.source_type_id(iface_name), method, ret_ct)
+					g.ierror_dispatch_target_forward_decls(iface_name_id, method, ret_ct)
 				}
 				continue
 			}
 			mname := '${iface_name}.${method}'
-			decl_key := g.interface_method_signature_key(flat.source_type_id(iface_name), method) or { mname }
-			impls := g.iface_impls[iface_name] or { []u32{} }
+			decl_key := g.interface_method_signature_key(iface_name_id, method) or { mname }
+			impls := g.iface_impls[iface_name_id] or { []u32{} }
 			mut sig_key := ''
 			for concrete_id in impls {
 				concrete := flat.source_type_name(concrete_id)
@@ -1587,9 +1618,9 @@ fn (mut g FlatGen) interface_method_forward_decls() {
 					break
 				}
 			}
-			ret_type := g.interface_dispatch_return_type(flat.source_type_id(iface_name), decl_key, sig_key)
-			sig_params := g.interface_dispatch_param_types(flat.source_type_id(iface_name), decl_key, sig_key)
-			storage_cn := g.interface_storage_c_name(flat.source_type_id(iface_name))
+			ret_type := g.interface_dispatch_return_type(iface_name_id, decl_key, sig_key)
+			sig_params := g.interface_dispatch_param_types(iface_name_id, decl_key, sig_key)
+			storage_cn := g.interface_storage_c_name(iface_name_id)
 			g.write('${g.interface_dispatch_linkage()}${g.fn_return_type_name(ret_type)} ${cn}__${method}(${storage_cn}* i')
 			for pi := 1; pi < sig_params.len; pi++ {
 				pct := g.interface_dispatch_param_c_type(sig_params[pi])
@@ -1614,9 +1645,8 @@ fn (g &FlatGen) interface_dispatch_linkage() string {
 }
 
 fn (mut g FlatGen) ierror_dispatch_target_forward_decls(iface_name_id u32, method string, ret_ct string) {
-	iface_name := flat.source_type_name(iface_name_id)
 	mut forwarded := map[string]bool{}
-	for concrete_id in g.iface_impls[iface_name] or { []u32{} } {
+	for concrete_id in g.iface_impls[iface_name_id] or { []u32{} } {
 		call := g.ierror_method_call(concrete_id, method) or { continue }
 		target_c_name := g.cname(call.method_name)
 		if forwarded[target_c_name] {
@@ -1637,6 +1667,11 @@ fn (g &FlatGen) should_emit_interface_dispatch(iface_name_id u32, method string)
 		return false
 	}
 	if g.cache_split {
+		// Cached callers can refer to methods of a module rebuilt from source.
+		// Keep its dispatchers even when those callers' bodies are unavailable.
+		if g.cache_const_modules[iface_name.all_before_last('.')] {
+			return true
+		}
 		decl_key := g.interface_method_signature_key(iface_name_id, method) or { '' }
 		if source_file := g.tc.fn_type_files[decl_key] {
 			// A cached object can call an interface dispatch from a function body that
@@ -1674,13 +1709,13 @@ fn (g &FlatGen) should_emit_interface_dispatch(iface_name_id u32, method string)
 		if g.used_interface_dispatch_key(alias_name) {
 			return true
 		}
-		short_alias_name := '${alias.all_after_last('.')}.${method}'
+		short_alias_name := '${flat.source_type_name(flat.source_type_syntax(alias_id).unqualified())}.${method}'
 		if short_alias_name != alias_name && g.interface_dispatch_short_name_allowed(alias_id)
 			&& g.used_interface_dispatch_key(short_alias_name) {
 			return true
 		}
 	}
-	short_name := '${iface_name.all_after_last('.')}.${method}'
+	short_name := '${flat.source_type_name(flat.source_type_syntax(iface_name_id).unqualified())}.${method}'
 	return short_name != name && g.interface_dispatch_short_name_allowed(iface_name_id)
 		&& g.used_interface_dispatch_key(short_name)
 }
@@ -1688,7 +1723,7 @@ fn (g &FlatGen) should_emit_interface_dispatch(iface_name_id u32, method string)
 fn (g &FlatGen) open_interface_dispatch_needs_specialization(iface_name_id u32, method string) bool {
 	iface_name := flat.source_type_name(iface_name_id)
 	_, _, is_specialized := parse_shared_generic_app_parts(iface_name)
-	if is_specialized || (g.tc.interface_generic_params[iface_name] or { []string{} }).len == 0 {
+	if is_specialized || (g.tc.interface_generic_params[iface_name_id] or { []u32{} }).len == 0 {
 		return false
 	}
 	decl_key := g.interface_method_signature_key(iface_name_id, method) or { return false }
@@ -1715,11 +1750,11 @@ fn (mut g FlatGen) interface_dispatch_signature(iface_name_id u32, cn string, me
 	}
 	mname := '${iface_name}.${method}'
 	decl_key := g.interface_method_signature_key(iface_name_id, method) or { mname }
-	impls := g.iface_impls[iface_name] or { []u32{} }
+	impls := g.iface_impls[iface_name_id] or { []u32{} }
 	mut sig_key := ''
 	for concrete_id in impls {
 		concrete := flat.source_type_name(concrete_id)
-		if concrete in g.tc.interface_names {
+		if concrete_id in g.tc.interface_names {
 			continue
 		}
 		ck := '${concrete}.${method}'
@@ -1755,10 +1790,10 @@ fn (g &FlatGen) interface_name_is_specialized(iface_name_id u32) bool {
 
 fn (g &FlatGen) interface_alias_names(iface_name_id u32) []u32 {
 	mut aliases := []u32{}
-	for alias, target_id in g.tc.type_aliases.ids {
+	for registry_alias_id, target_id in g.tc.type_aliases.ids {
 		if target_id == iface_name_id
-			|| flat.source_type_id(g.tc.qualify_name(flat.source_type_name(target_id))) == iface_name_id {
-			aliases << flat.source_type_id(alias)
+			|| g.tc.qualify_type_name(target_id) == iface_name_id {
+			aliases << registry_alias_id
 		}
 	}
 	return aliases
@@ -1769,8 +1804,7 @@ fn (g &FlatGen) used_interface_dispatch_key(name string) bool {
 }
 
 fn (g &FlatGen) interface_dispatch_short_name_allowed(iface_name_id u32) bool {
-	iface_name := flat.source_type_name(iface_name_id)
-	return !iface_name.contains('.')
+	return !flat.source_type_shape(iface_name_id).has(.dotted)
 }
 
 // gen_interface_dispatch emits interface dispatch output for c.
@@ -1787,7 +1821,7 @@ fn (mut g FlatGen) gen_interface_dispatch_with_fallback(iface_name_id u32, cn st
 	}
 	mname := '${iface_name}.${method}'
 	decl_key := g.interface_method_signature_key(iface_name_id, method) or { mname }
-	impls := g.iface_impls[iface_name] or { []u32{} }
+	impls := g.iface_impls[iface_name_id] or { []u32{} }
 	if cn == 'IError' {
 		ret_ct := if method == 'code' { g.int_ct } else { 'string' }
 		g.writeln('${ret_ct} ${cn}__${method}(${cn}* i) {')
@@ -1852,12 +1886,12 @@ fn (mut g FlatGen) gen_interface_dispatch_with_fallback(iface_name_id u32, cn st
 			}
 			concrete_type_for_dispatch := g.interface_concrete_type(concrete_id)
 			concrete_is_fn_type := g.interface_unaliased_type(concrete_type_for_dispatch) is types.FnType
-			if str_dispatch_is_boxed_only && concrete !in g.tc.interface_names
+			if str_dispatch_is_boxed_only && concrete_id !in g.tc.interface_names
 				&& !concrete_is_fn_type
 				&& !g.interface_boxed_type_marked_for_dispatch(iface_name_id, concrete_id) {
 				continue
 			}
-			if concrete in g.tc.interface_names {
+			if concrete_id in g.tc.interface_names {
 				decl := g.interface_method_signature_key(concrete_id, method) or { continue }
 				if !g.interface_dispatch_target_is_emitted('${concrete}.${method}')
 					&& !g.interface_dispatch_target_is_emitted(decl) {
@@ -2041,7 +2075,7 @@ fn (g &FlatGen) shared_exports_interface_table() bool {
 		return false
 	}
 	for name, _ in g.interfaces {
-		if !g.is_ierror_type_name(flat.source_type_id(name)) {
+		if !g.is_ierror_type_name(name) {
 			return true
 		}
 	}
@@ -2214,15 +2248,15 @@ fn (g &FlatGen) interface_boxed_type_collected_for_dispatch(iface_name_id u32, c
 	concrete := flat.source_type_name(concrete_id)
 	if g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, concrete_id)]
 		|| g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_id(c_name(concrete)))]
-		|| g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_id(concrete.all_after_last('.')))] {
+		|| g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_syntax(concrete_id).unqualified())] {
 		return true
 	}
-	for candidate in [concrete, g.tc.qualify_name(concrete)] {
-		if target_id := g.tc.type_aliases.type_id(candidate) {
+	for candidate_id in [concrete_id, g.tc.qualify_type_name(concrete_id)] {
+		if target_id := g.tc.type_aliases.type_id(candidate_id) {
 			target := flat.source_type_name(target_id)
 			if g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, target_id)]
 				|| g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_id(c_name(target)))]
-				|| g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_id(target.all_after_last('.')))] {
+				|| g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_syntax(target_id).unqualified())] {
 				return true
 			}
 		}
@@ -2240,14 +2274,14 @@ fn (mut g FlatGen) collect_interface_boxed_types_for_dispatch() {
 		if node.kind != .struct_init || node.children_count == 0 {
 			continue
 		}
-		iface_name := if node.typ_text() in g.interfaces {
-			node.typ_text()
-		} else if node.value in g.interfaces {
-			node.value
+		iface_name_id := if node.typ in g.interfaces {
+			node.typ
+		} else if node.source_value_id() in g.interfaces {
+			node.source_value_id()
 		} else {
-			g.tc.qualify_name(node.value)
+			g.tc.qualify_type_name(node.source_value_id())
 		}
-		if iface_name !in g.interfaces {
+		if iface_name_id !in g.interfaces {
 			continue
 		}
 		for i in 0 .. node.children_count {
@@ -2270,7 +2304,7 @@ fn (mut g FlatGen) collect_interface_boxed_types_for_dispatch() {
 			if concrete_name_id == 0 {
 				continue
 			}
-			for candidate in g.interface_semantic_application_candidates(flat.source_type_id(iface_name), concrete_name_id) {
+			for candidate in g.interface_semantic_application_candidates(iface_name_id, concrete_name_id) {
 				g.mark_interface_boxed_type_for_dispatch(candidate, concrete_name_id)
 			}
 		}
@@ -2300,17 +2334,20 @@ fn interface_boxing_candidates_in(a &flat.FlatAst, ids []i32, start int, end int
 }
 
 fn (g &FlatGen) interface_semantic_application_candidates(iface_name_id u32, _concrete_name_id u32) []u32 {
-	iface_name := flat.source_type_name(iface_name_id)
 	mut result := [iface_name_id]
-	raw_base, _, iface_is_specialized := parse_shared_generic_app_parts(iface_name)
-	base := if iface_is_specialized { raw_base } else { iface_name }
-	for candidate, _ in g.interfaces {
-		candidate_base, _, candidate_is_specialized := parse_shared_generic_app_parts(candidate)
-		if !candidate_is_specialized
-			|| candidate_base.all_after_last('.') != base.all_after_last('.') {
+	iface_syntax := flat.source_type_syntax(iface_name_id)
+	base := if iface_syntax.cgen_raw_app_valid() {
+		iface_syntax.cgen_raw_app_base()
+	} else {
+		iface_name_id
+	}
+	base_short := flat.source_type_syntax(base).unqualified()
+	for candidate_id, _ in g.interfaces {
+		candidate_syntax := flat.source_type_syntax(candidate_id)
+		if !candidate_syntax.cgen_raw_app_valid()
+			|| flat.source_type_syntax(candidate_syntax.cgen_raw_app_base()).unqualified() != base_short {
 			continue
 		}
-		candidate_id := flat.source_type_id(candidate)
 		if candidate_id !in result {
 			result << candidate_id
 		}
@@ -2341,7 +2378,7 @@ fn (mut g FlatGen) mark_interface_boxed_type_for_dispatch(iface_name_id u32, con
 	concrete_name := flat.source_type_name(concrete_name_id)
 	g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, concrete_name_id)] = true
 	g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_id(c_name(concrete_name)))] = true
-	g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_id(concrete_name.all_after_last('.')))] = true
+	g.interface_boxed_types[interface_dispatch_boxed_type_key(iface_name_id, flat.source_type_syntax(concrete_name_id).unqualified())] = true
 }
 
 fn (g &FlatGen) interface_dispatch_can_use_implicit_str(method string, ret_ct string, sig_params []types.Type) bool {
@@ -2357,7 +2394,7 @@ fn (g &FlatGen) interface_concrete_storage_c_type(concrete_id u32) string {
 	concrete := flat.source_type_name(concrete_id)
 	concrete_type := g.interface_concrete_type(concrete_id)
 	if concrete_type is types.Unknown {
-		if concrete.starts_with('fn_ptr:') {
+		if flat.source_type_query(concrete_id).has(.fn_ptr_prefix) {
 			return naming.fn_ptr_type_name(concrete)
 		}
 		return g.cname(concrete)
@@ -2366,45 +2403,50 @@ fn (g &FlatGen) interface_concrete_storage_c_type(concrete_id u32) string {
 }
 
 fn (g &FlatGen) interface_storage_c_type(typ &types.Type) string {
+	// A backed enum (`enum E as u8`), or an alias of one, is boxed in the enum's
+	// emitted typedef, while `TypeChecker.c_type` spells every enum `int`. Reading
+	// the box as an `int` reads past a 1 byte box, or truncates an `as i64` value.
+	clean := cgen_unalias_type(typ)
+	if clean is types.Enum {
+		return g.enum_value_c_type(clean)
+	}
 	ct := g.tc.c_type(typ)
 	if ct.starts_with('fn_ptr:') {
 		return naming.fn_ptr_type_name(ct)
 	}
-	if typ.name().starts_with('fn_ptr:') {
+	if flat.source_type_query(typ.source_type_id()).has(.fn_ptr_prefix) {
 		return naming.fn_ptr_type_name(typ.name())
 	}
 	return ct
 }
 
 fn (g &FlatGen) interface_concrete_type(concrete_id u32) types.Type {
-	concrete := flat.source_type_name(concrete_id)
-	if types.is_builtin_type_name(concrete) {
+	if types.is_builtin_type_name_id(concrete_id) {
 		return *g.tc.parse_type(concrete_id)
 	}
-	for candidate_id in [concrete_id, flat.source_type_id(g.tc.qualify_name(concrete))] {
-		candidate := flat.source_type_name(candidate_id)
-		if g.tc.type_aliases.contains(candidate) {
+	for candidate_id in [concrete_id, g.tc.qualify_type_name(concrete_id)] {
+		if g.tc.type_aliases.contains(candidate_id) {
 			return types.Type(types.Alias{
 				name_id:   candidate_id
-				base_type: g.tc.parse_type(g.tc.type_aliases.value_id(candidate))
+				base_type: g.tc.parse_type(g.tc.type_aliases.value_id(candidate_id))
 			})
 		}
-		if candidate in g.tc.structs {
+		if candidate_id in g.tc.structs {
 			return types.Type(types.Struct{
 				name_id: candidate_id
 			})
 		}
-		if candidate in g.tc.interface_names {
+		if candidate_id in g.tc.interface_names {
 			return types.Type(types.Interface{
 				name_id: candidate_id
 			})
 		}
-		if g.tc.sum_types.contains(candidate) {
+		if g.tc.sum_types.contains(candidate_id) {
 			return types.Type(types.SumType{
 				name_id: candidate_id
 			})
 		}
-		if candidate in g.tc.enum_names {
+		if candidate_id in g.tc.enum_names {
 			return types.Type(types.Enum{
 				name_id: candidate_id
 			})
@@ -2413,74 +2455,26 @@ fn (g &FlatGen) interface_concrete_type(concrete_id u32) types.Type {
 	return *g.tc.parse_type(concrete_id)
 }
 
-// short_module_type_ids_equal compares the module-stripped spellings without
-// allocating either temporary text. Identifier tokens retain only the suffix
-// after their final dot; punctuation is compared byte for byte.
-@[direct_array_access]
+// short_module_type_ids_equal compares cached identifier suffixes and punctuation.
 fn short_module_type_ids_equal(a_id u32, b_id u32) bool {
-	return short_module_type_texts_equal_bytes(flat.source_type_name(a_id), flat.source_type_name(b_id))
-}
-
-@[direct_array_access]
-fn short_module_type_texts_equal_bytes(a string, b string) bool {
-	mut ai := 0
-	mut bi := 0
-	for ai < a.len && bi < b.len {
-		ac := a[ai]
-		bc := b[bi]
-		a_ident := (ac >= `a` && ac <= `z`) || (ac >= `A` && ac <= `Z`) || ac == `_`
-		b_ident := (bc >= `a` && bc <= `z`) || (bc >= `A` && bc <= `Z`) || bc == `_`
-		if a_ident != b_ident {
-			return false
-		}
-		if !a_ident {
-			if ac != bc {
-				return false
-			}
-			ai++
-			bi++
-			continue
-		}
-		mut a_short := ai
-		mut b_short := bi
-		mut a_end := ai
-		mut b_end := bi
-		for a_end < a.len {
-			c := a[a_end]
-			if (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`)
-				|| (c >= `0` && c <= `9`) || c == `_` || c == `.` {
-				if c == `.` {
-					a_short = a_end + 1
-				}
-				a_end++
-				continue
-			}
-			break
-		}
-		for b_end < b.len {
-			c := b[b_end]
-			if (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`)
-				|| (c >= `0` && c <= `9`) || c == `_` || c == `.` {
-				if c == `.` {
-					b_short = b_end + 1
-				}
-				b_end++
-				continue
-			}
-			break
-		}
-		if a_end - a_short != b_end - b_short {
-			return false
-		}
-		for offset in 0 .. a_end - a_short {
-			if a[a_short + offset] != b[b_short + offset] {
-				return false
-			}
-		}
-		ai = a_end
-		bi = b_end
+	a := flat.source_type_syntax(a_id)
+	b := flat.source_type_syntax(b_id)
+	if a.symbol_parts().len != b.symbol_parts().len {
+		return false
 	}
-	return ai == a.len && bi == b.len
+	for i, part in a.symbol_parts() {
+		if a.symbol_is_name()[i] != b.symbol_is_name()[i] {
+			return false
+		}
+		if a.symbol_is_name()[i] {
+			if flat.source_type_syntax(part).unqualified() != flat.source_type_syntax(b.symbol_parts()[i]).unqualified() {
+				return false
+			}
+		} else if part != b.symbol_parts()[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // InterfaceStringifyVisit preserves the separate recursion namespaces of source type spellings.
@@ -2522,23 +2516,32 @@ fn (mut g FlatGen) interface_implicit_str_expr(typ types.Type, expr string, quot
 			return 'u64__str((u64)(${expr}))'
 		}
 		types.Primitive {
-			name := types.Type(clean).name()
+			name_id := types.Type(clean).source_type_id()
 			if clean.props.has(.float) {
+				// An f32 widened to f64 would print the binary error of its
+				// rounding (`1.2000000476837158` instead of `1.2`).
+				if name_id == flat.source_type_f32 {
+					return 'f32__str(${expr})'
+				}
 				return 'f64__str((double)(${expr}))'
 			}
-			if name == 'bool' {
+			if name_id == flat.source_type_bool {
 				return '((${expr}) ? ${g.interface_str_lit('true')} : ${g.interface_str_lit('false')})'
 			}
-			if name in ['i8', 'i16', 'i32', 'i64', 'int'] {
+			if name_id in [flat.source_type_i8, flat.source_type_i16, flat.source_type_i32,
+				flat.source_type_i64, flat.source_type_int] {
 				return 'v3_i64_zpad((i64)(${expr}), 0)'
 			}
-			if name in ['u8', 'u16', 'u32', 'u64'] {
+			if name_id in [flat.source_type_u8, flat.source_type_u16, flat.source_type_u32,
+				flat.source_type_u64] {
 				return 'u64__str((u64)(${expr}))'
 			}
-			if name in ['u128', 'i128'] {
+			if name_id in [cgen_u128_source_type, cgen_i128_source_type] {
 				// The 128-bit types have no `(u)64` spelling that can carry them, so
-				// they render through their own str method.
-				return '${name}__str((${name})(${expr}))'
+				// they render through their own str method. Pass the value directly:
+				// a C cast to its own type is invalid for the portable struct form.
+				name := flat.source_type_name(name_id)
+				return '${name}__str(${expr})'
 			}
 			return none
 		}
@@ -2628,7 +2631,7 @@ fn (mut g FlatGen) interface_custom_str_expr(type_name_id u32, typ types.Type, e
 	method_key := g.tc.concrete_method_signature_key(type_name_id, 'str') or { return none }
 	if typ is types.Alias {
 		direct_key := '${type_name}.str'
-		qualified_key := '${g.tc.qualify_name(type_name)}.str'
+		qualified_key := '${flat.source_type_name(g.tc.qualify_type_name(type_name_id))}.str'
 		if method_key != direct_key && method_key != qualified_key {
 			return none
 		}
@@ -2811,7 +2814,7 @@ fn (mut g FlatGen) interface_sum_str_expr(sum_type types.SumType, expr string, m
 	defer {
 		stack.delete_last()
 	}
-	variants := g.tc.sum_types.type_ids(sum_name) or { return none }
+	variants := g.tc.sum_types.type_ids(sum_name_id) or { return none }
 	ct := g.tc.c_type(types.Type(sum_type))
 	tmp := g.interface_tmp('iface_str_sum')
 	out := g.interface_tmp('iface_str_out')
@@ -2836,8 +2839,10 @@ fn (mut g FlatGen) interface_sum_str_expr(sum_type types.SumType, expr string, m
 }
 
 fn (mut g FlatGen) interface_dynamic_str_expr(iface types.Interface, expr string, mut stack []InterfaceStringifyVisit) ?string {
-	iface_name := iface.name()
-	stack_key := InterfaceStringifyVisit{ typ: flat.source_type_id(g.tc.qualify_name(iface_name)), kind: .interface_type }
+	iface_name_id := iface.source_type_id()
+	iface_name := flat.source_type_name(iface_name_id)
+	qualified_iface_id := g.tc.qualify_type_name(iface_name_id)
+	stack_key := InterfaceStringifyVisit{ typ: qualified_iface_id, kind: .interface_type }
 	if stack_key in stack {
 		return none
 	}
@@ -2845,9 +2850,8 @@ fn (mut g FlatGen) interface_dynamic_str_expr(iface types.Interface, expr string
 	defer {
 		stack.delete_last()
 	}
-	impls := g.iface_impls[iface_name] or {
-		qualified := g.tc.qualify_name(iface_name)
-		g.iface_impls[qualified] or { return none }
+	impls := g.iface_impls[iface_name_id] or {
+		g.iface_impls[qualified_iface_id] or { return none }
 	}
 	ct := g.tc.c_type(types.Type(iface))
 	tmp := g.interface_tmp('iface_str_dynamic')
@@ -2855,7 +2859,7 @@ fn (mut g FlatGen) interface_dynamic_str_expr(iface types.Interface, expr string
 	fallback := g.interface_str_lit('${iface_name.all_after_last('.')}{}')
 	mut body := '${ct} ${tmp} = ${expr}; string ${out} = ${fallback}; if (${tmp}._object != 0) { switch (${tmp}._typ) {'
 	for concrete_id in impls {
-		id := g.iface_type_id(flat.source_type_id(iface_name), concrete_id)
+		id := g.iface_type_id(iface_name_id, concrete_id)
 		if id == 0 {
 			continue
 		}

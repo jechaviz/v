@@ -5,6 +5,10 @@ module stdatomic
 
 $if windows {
 	#flag -I @VEXEROOT/thirdparty/stdatomic/win
+	$if arm64 && msvc {
+		// The Windows atomic shim's pause helper needs the ARM64 yield intrinsic.
+		#flag -D_mm_pause=__yield
+	}
 	#insert "@VEXEROOT/thirdparty/stdatomic/win/atomic.h"
 } $else {
 	#flag -I @VEXEROOT/thirdparty/stdatomic/nix
@@ -92,8 +96,8 @@ $if linux {
 // The following functions are actually generic in C
 fn C.atomic_load_ptr(voidptr) voidptr
 fn C.atomic_store_ptr(voidptr, voidptr)
-fn C.atomic_compare_exchange_weak_ptr(voidptr, voidptr, isize) bool
-fn C.atomic_compare_exchange_strong_ptr(voidptr, voidptr, isize) bool
+fn C.atomic_compare_exchange_weak_ptr(voidptr, voidptr, C.ptrdiff_t) bool
+fn C.atomic_compare_exchange_strong_ptr(voidptr, voidptr, C.ptrdiff_t) bool
 fn C.atomic_exchange_ptr(voidptr, voidptr) voidptr
 fn C.atomic_fetch_add_ptr(voidptr, voidptr) voidptr
 fn C.atomic_fetch_sub_ptr(voidptr, voidptr) voidptr

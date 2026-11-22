@@ -101,6 +101,8 @@ fn main() {
 	prefs.exclude = [os.join_path(@VEXEROOT, 'vlib/builtin/backtraces_nix.c.v')]
 	generated := generate_files([root], prefs) or { panic(err) }
 	assert generated.contains('FixedArray_EXPRHEX')
+	// A nested default struct must be a braced static initializer, not a C compound literal.
+	assert generated.contains('.key_values={.all_deleted=')
 	assert !generated.contains('FixedArray_(')
 	c_path := os.join_path(root, 'main.c')
 	program := os.join_path(root, 'fastc')
@@ -120,7 +122,7 @@ fn test_fastc_compound_fixed_array_dimensions_keep_identifier_safe_markers() {
 		typ := fastc_fixed_array_type(dimension, 'u64')
 		assert typ.bytes().all(fastc_identifier_byte(it))
 		assert fastc_fixed_array_length(typ) or { '' } == dimension
-		initializer := fastc_array_initializer_c_type(typ)
+		initializer := fastc_array_initializer_c_type(flat.source_type_id(typ))
 		assert initializer.bytes().all(fastc_identifier_byte(it))
 	}
 }
@@ -134,7 +136,7 @@ fn test_fastc_compound_fixed_array_dimension_scanner_keeps_type_boundaries() {
 		scan.init(file, source)
 		first := scan.scan()
 		type_id, next := fastc_scan_type(mut scan, first, 'dimension', 'main', map[string]string{},
-			map[string]bool{}, false) or { panic(err) }
+			map[u32]bool{}, false) or { panic(err) }
 		assert next in [.eof, .semicolon]
 		if source == '[]u64' {
 			assert type_id == flat.source_type_id('Array_u64')
@@ -150,7 +152,7 @@ fn test_fastc_compound_fixed_array_dimension_scanner_keeps_type_boundaries() {
 		scan.init(file, source)
 		first := scan.scan()
 		if _, _ := fastc_scan_type(mut scan, first, 'dimension', 'main', map[string]string{},
-			map[string]bool{}, false) {
+			map[u32]bool{}, false) {
 			assert false, source
 		}
 	}

@@ -26,7 +26,7 @@ mut:
 	continued        bool
 	c_structs        CStructRedeclarations
 	c_fns            CFnRedeclarations
-	public_c_structs map[string]bool
+	public_c_structs map[u32]bool
 	// The names the prepared declarations use as keys that code of another
 	// module can use as well, where the order of the two decides the entry,
 	// each with the `.file` markers of the prepared files that use it; the
@@ -107,8 +107,8 @@ pub fn (mut tc TypeChecker) prepare_collect(a &flat.FlatAst) bool {
 fn (mut tc TypeChecker) prepare_for_checks(a &flat.FlatAst) {
 	for name, _ in tc.structs {
 		// These two depend on the file and the module that ask.
-		if name !in ['Error', 'MessageError'] {
-			tc.named_type_compatible_with_ierror(flat.source_type_id(name))
+		if name !in [checker_source_error, checker_source_message_error] {
+			tc.named_type_compatible_with_ierror(name)
 		}
 	}
 	room := a.nodes.len + int_max(a.nodes.len, 1 << 20)
@@ -289,6 +289,7 @@ pub fn (mut tc TypeChecker) collect_continue(a &flat.FlatAst) bool {
 	tc.static_associated_signature_count = -1
 	tc.has_spawn_expr = -1
 	tc.direct_dependencies_by_fn = map[int][]SymbolId{}
+	tc.last_dependency_fn = -1
 	tc.cur_scope = tc.file_scope
 	tc.scope_pool_index = 0
 	tc.extend_collect_node_caches(n)
@@ -307,7 +308,11 @@ pub fn (mut tc TypeChecker) collect_continue(a &flat.FlatAst) bool {
 	// The user's code comes right after builtin in the logical order, so a
 	// loop that carries the module from file to file enters it from builtin.
 	start_module := 'builtin'
-	if tc.enclosing_generic_param_masks.len < n {
+	if tc.enclosing_generic_param_ranges.nodes > 0 {
+		if tc.enclosing_generic_param_ranges.nodes < n {
+			tc.enclosing_generic_param_ranges.nodes = n
+		}
+	} else if tc.enclosing_generic_param_masks.len < n {
 		tc.enclosing_generic_param_masks << []u32{len: n - tc.enclosing_generic_param_masks.len}
 	}
 	tc.index_enclosing_generic_params(a, new_entries)
@@ -383,7 +388,7 @@ fn (mut tc TypeChecker) extend_direct_parent_index(a &flat.FlatAst, start int) {
 	chunk := tc.fill_direct_parent_edges_range(a, start, a.nodes.len)
 	tc.merge_direct_parent_chunk(chunk)
 	for idx in chunk.metadata_node_ids {
-		tc.collect_direct_parent_node_metadata(a, idx, a.nodes[idx])
+		tc.collect_direct_parent_node_metadata(a, idx, a.node(flat.NodeId(idx)))
 	}
 	tc.preflight_index_nodes_len = a.nodes.len
 	tc.direct_parent_index_trusted = true

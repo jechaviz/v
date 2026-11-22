@@ -46,6 +46,7 @@ struct FastcGenericMethodSource {
 	first_param_is_type_param  bool
 	type_param_parameter_index int
 	source                     string
+	params_source              string
 }
 
 // fastc_collect_generic_method_source_chunk indexes the generic methods and free
@@ -82,7 +83,7 @@ fn fastc_collect_generic_method_source_chunk(sources []FastcSourceFile, prefs &p
 fn fastc_collect_generic_methods_in_file(source_file FastcSourceFile, prefs &pref.Preferences, i int, mut result map[string]FastcGenericMethodSource) {
 	module_name := source_file.header.module_name
 	for generic in fastc_scan_generic_fns(source_file.source, source_file.path, prefs, i) {
-		receiver_type := if generic.receiver_type_text() != '' {
+		receiver_type := if generic.receiver_type != 0 {
 			fastc_c_declared_type_name(fastc_type_key(module_name, generic.receiver_type_text()))
 		} else {
 			''
@@ -106,6 +107,7 @@ fn fastc_collect_generic_methods_in_file(source_file FastcSourceFile, prefs &pre
 			first_param_is_type_param:  generic.first_param_is_type_param
 			type_param_parameter_index: generic.type_param_parameter_index
 			source:                     source_file.source[generic.fn_start..generic.def_end]
+			params_source:              generic.params_source
 		}
 	}
 }
@@ -155,8 +157,29 @@ fn (g &Parser) mono_argument_type(mut look scanner.Scanner, is_mut_generic_value
 			return literal
 		}
 	}
-	inferred := g.infer_expression_type(argument_tokens) or { return u32(0) }
-	actual := fastc_normalize_inferred_type(inferred)
+	mut inferred := g.infer_expression_type(argument_tokens) or { u32(0) }
+	if inferred == 0 {
+		inferred = g.branching_argument_type(argument_tokens)
+		if inferred == 0 {
+			return u32(0)
+		}
+	}
+	mut actual := fastc_normalize_inferred_type(inferred)
+	if fastc_trim_pointer_type(actual) == fastc_type_option {
+		// Every Option shares one C type; a generic `?T` parameter needs the payload,
+		// also through `&option`.
+		depth := flat.source_type_syntax(actual).c_pointer_depth()
+		value_tokens := if depth > 0 && argument_tokens.len > 1 && argument_tokens[0].tok == .amp {
+			argument_tokens[1..]
+		} else {
+			argument_tokens
+		}
+		payload := g.option_value_type_for_expression(value_tokens)
+		if payload != u32(0) {
+			actual = fastc_with_pointer_depth(flat.source_type_id(fastc_typed_option_type(payload)),
+				depth)
+		}
+	}
 	if is_mut_generic_value && tokens[0].tok == .key_mut {
 		value_tokens := fastc_strip_paren_tokens(argument_tokens)
 		if value_tokens.len > 0 && value_tokens[0].tok in [.amp, .and] {
@@ -166,25 +189,114 @@ fn (g &Parser) mono_argument_type(mut look scanner.Scanner, is_mut_generic_value
 			if local := g.locals[value_tokens[0].lit] {
 				// A typed pointer can already refer to the mutable payload (`mut
 				// entry` with entry &u64), just like a forwarded mut parameter.
-				if local.is_reference || flat.source_type_name(actual).ends_with('*') {
+				if flat.source_type_query(actual).has(.c_pointer_suffix) {
 					return actual
+				}
+				if local.is_reference {
+					// A narrowed scalar variant reads through the pointer it holds.
+					return flat.source_type_composition_two(.concat, actual, flat.source_type_id('*'))
 				}
 			}
 		}
-		return flat.source_type_id(flat.source_type_name(actual) + '*')
+		return flat.source_type_composition_two(.concat, actual, flat.source_type_id('*'))
 	}
 	if tokens[0].tok != .key_mut {
 		value_tokens := fastc_strip_paren_tokens(argument_tokens)
 		if value_tokens.len == 1 && value_tokens[0].tok == .name {
 			if local := g.locals[value_tokens[0].lit] {
-				if local.is_reference && flat.source_type_name(actual).ends_with('*') {
-					actual_text := flat.source_type_name(actual)
-					return flat.source_type_id(actual_text[..actual_text.len - 1])
+				if local.is_reference && flat.source_type_query(actual).has(.c_pointer_suffix) {
+					return flat.source_type_syntax(actual).c_pointer_base()
 				}
 			}
 		}
 	}
 	return actual
+}
+
+// branching_argument_type infers a generic argument written as `value or { ... }`,
+// `match subject { ... }` or `if cond { ... } else { ... }`. The streaming renderer
+// learns their type only after the call has been named, so without this the call
+// would reach the erased placeholder, which exits when it runs. Like V, an if/match
+// value takes the type of its first branch that yields one.
+fn (g &Parser) branching_argument_type(tokens []FastcExpressionToken) u32 {
+	if tokens.len < 3 {
+		return u32(0)
+	}
+	mut depth := 0
+	for i, item in tokens {
+		match item.tok {
+			.lpar, .lsbr, .lcbr {
+				depth++
+			}
+			.rpar, .rsbr, .rcbr {
+				depth--
+			}
+			.key_or {
+				if depth == 0 && i > 0 && i + 1 < tokens.len && tokens[i + 1].tok == .lcbr {
+					close := fastc_matching_delimiter(tokens, i + 1, .lcbr, .rcbr) or { return u32(0) }
+					if close != tokens.len - 1 {
+						return u32(0)
+					}
+					return g.option_value_type_for_expression(tokens[..i])
+				}
+			}
+			else {}
+		}
+	}
+	blocks := match tokens[0].tok {
+		.key_if {
+			fastc_top_level_blocks(tokens, 0, tokens.len) or { return u32(0) }
+		}
+		.key_match {
+			// The first brace opens the arms; each arm's value is a block inside it.
+			mut body := 0
+			for body < tokens.len && tokens[body].tok != .lcbr {
+				body++
+			}
+			if body == tokens.len
+				|| (fastc_matching_delimiter(tokens, body, .lcbr, .rcbr) or { -1 }) != tokens.len - 1 {
+				return u32(0)
+			}
+			fastc_top_level_blocks(tokens, body + 1, tokens.len - 1) or { return u32(0) }
+		}
+		else {
+			return u32(0)
+		}
+	}
+	for open in blocks {
+		close := fastc_matching_delimiter(tokens, open, .lcbr, .rcbr) or { continue }
+		value := tokens[open + 1..close]
+		// A branch that leaves the expression (or holds statements) yields no value
+		// to infer from; another branch supplies the type.
+		if value.len == 0 || value[0].tok in [.key_return, .key_break, .key_continue, .key_go]
+			|| value.any(it.tok in [.decl_assign, .assign, .semicolon, .key_return]) {
+			continue
+		}
+		inferred := g.infer_expression_type(value) or { continue }
+		if inferred != 0 && inferred != flat.source_type_void {
+			return inferred
+		}
+	}
+	return u32(0)
+}
+
+// fastc_top_level_blocks lists the opening brace of each block directly inside
+// tokens[start..end], skipping parenthesized and bracketed groups.
+fn fastc_top_level_blocks(tokens []FastcExpressionToken, start int, end int) ?[]int {
+	mut blocks := []int{}
+	mut i := start
+	for i < end {
+		match tokens[i].tok {
+			.lpar { i = fastc_matching_delimiter(tokens, i, .lpar, .rpar)? + 1 }
+			.lsbr { i = fastc_matching_delimiter(tokens, i, .lsbr, .rsbr)? + 1 }
+			.lcbr {
+				blocks << i
+				i = fastc_matching_delimiter(tokens, i, .lcbr, .rcbr)? + 1
+			}
+			else { i++ }
+		}
+	}
+	return blocks
 }
 
 // A generic call is queued before the expression parser consumes transparent
@@ -244,16 +356,17 @@ fn (mut g Parser) queue_mono_method(receiver_type u32, method string, concrete u
 		base_key := '${flat.source_type_name(g.semantic_type_key(receiver_type))}.${method}'
 		base := g.functions[base_key] or { FastcFunctionSignature{} }
 		parameter_types := g.mono_parameter_types(source, concrete, base)
-		return_source := source.return_type_source_text().trim_space()
+		return_source_id := flat.source_type_syntax(source.return_type_source).trimmed()
 		mut return_type := base.return_type
 		mut return_types := base.return_types.ids.clone()
 		mut option_type := base.option_type
-		if fastc_generic_type_source_uses_parameter(return_source, source.type_param, g.prefs) {
-			return_type = fastc_specialized_generic_result_type(return_type, concrete)
-			return_types = fastc_specialized_generic_result_types(return_types, concrete)
-			option_type = fastc_specialized_generic_result_type(option_type, concrete)
+		if g.generic_type_source_uses_parameter(return_source_id, source.type_param) {
+			result_concrete := fastc_generic_result_concrete(source, concrete)
+			return_type = fastc_specialized_generic_result_type(return_type, result_concrete)
+			return_types = fastc_specialized_generic_result_types(return_types, result_concrete)
+			option_type = fastc_specialized_generic_result_type(option_type, result_concrete)
 		}
-		if return_source == '' {
+		if return_source_id == 0 {
 			return_type = flat.source_type_void
 		}
 		g.type_memo.clear()
@@ -313,7 +426,8 @@ fn (mut g Parser) queue_explicit_mono_method(tokens []FastcExpressionToken) ?str
 	dot_index := tokens.len - 2
 	receiver_start := fastc_method_receiver_start(tokens, dot_index)
 	receiver_type := g.infer_expression_type(tokens[receiver_start..dot_index]) or { return none }
-	receiver_base := flat.source_type_name(fastc_normalize_inferred_type(receiver_type)).trim_right('*')
+	receiver_base_id := fastc_trim_pointer_type(fastc_normalize_inferred_type(receiver_type))
+	receiver_base := flat.source_type_name(receiver_base_id)
 	method := tokens.last().lit
 	if '${receiver_base}.${method}' !in g.generic_method_sources {
 		return none
@@ -330,7 +444,7 @@ fn (mut g Parser) queue_explicit_mono_method(tokens []FastcExpressionToken) ?str
 	if next != .rsbr || after != .lpar {
 		return none
 	}
-	return g.queue_mono_method(flat.source_type_id(receiver_base), method, concrete)
+	return g.queue_mono_method(receiver_base_id, method, concrete)
 }
 
 // queue_implicit_mono_method recognizes `receiver.method(arg)` for generic methods and
@@ -346,20 +460,23 @@ fn (mut g Parser) queue_implicit_mono_method(tokens []FastcExpressionToken) ?str
 	dot_index := tokens.len - 2
 	receiver_start := fastc_method_receiver_start(tokens, dot_index)
 	receiver_type := g.infer_expression_type(tokens[receiver_start..dot_index]) or { return none }
-	receiver_base := flat.source_type_name(fastc_normalize_inferred_type(receiver_type)).trim_right('*')
+	receiver_base_id := fastc_trim_pointer_type(fastc_normalize_inferred_type(receiver_type))
+	receiver_base := flat.source_type_name(receiver_base_id)
 	method := tokens.last().lit
 	source_key := '${receiver_base}.${method}'
-	if receiver_base == '' || source_key !in g.generic_method_sources {
+	if receiver_base_id == 0 || source_key !in g.generic_method_sources {
 		return none
 	}
 	source := g.generic_method_sources[source_key] or { return none }
-	base_key := '${flat.source_type_name(g.semantic_type_key(flat.source_type_id(receiver_base)))}.${method}'
+	base_key := '${flat.source_type_name(g.semantic_type_key(receiver_base_id))}.${method}'
 	base := g.functions[base_key] or { return none }
 	parameter_index := source.type_param_parameter_index
 	signature_index := parameter_index + 1
 	parameter_is_mut := signature_index < base.parameter_mutability.len && base.parameter_mutability[signature_index]
 	argument_type := g.mono_argument_type_at(mut look, parameter_index, parameter_is_mut)
-	concrete := if parameter_index >= 0 && signature_index < base.parameter_types.ids.len {
+	concrete := if source.type_param.contains(',') {
+		g.infer_mono_map_arguments(source, argument_type)
+	} else if parameter_index >= 0 && signature_index < base.parameter_types.ids.len {
 		fastc_infer_generic_type_from_parameter(base.parameter_types.ids[signature_index], argument_type)
 	} else {
 		u32(0)
@@ -367,7 +484,7 @@ fn (mut g Parser) queue_implicit_mono_method(tokens []FastcExpressionToken) ?str
 	if concrete == 0 {
 		return none
 	}
-	return g.queue_mono_method(flat.source_type_id(receiver_base), method, concrete)
+	return g.queue_mono_method(receiver_base_id, method, concrete)
 }
 
 // queue_explicit_mono_function recognizes an explicit generic free-function call at the
@@ -404,7 +521,7 @@ fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?s
 	}
 	function_key := g.function_key_for_call(tokens, tokens.len - 1)
 	source := g.generic_method_sources[function_key] or { return none }
-	if source.receiver_type != 0 || source.type_param.contains(',') || source.type_param_parameter_index < 0 {
+	if source.receiver_type != 0 || source.type_param_parameter_index < 0 {
 		return none
 	}
 	mut look := g.s
@@ -418,7 +535,11 @@ fn (mut g Parser) queue_implicit_mono_function(tokens []FastcExpressionToken) ?s
 	}
 	parameter_is_mut := parameter_index < base.parameter_mutability.len && base.parameter_mutability[parameter_index]
 	argument_type := g.mono_argument_type_at(mut look, parameter_index, parameter_is_mut)
-	concrete := fastc_infer_generic_type_from_parameter(base.parameter_types.ids[parameter_index], argument_type)
+	concrete := if source.type_param.contains(',') {
+		g.infer_mono_map_arguments(source, argument_type)
+	} else {
+		fastc_infer_generic_type_from_parameter(base.parameter_types.ids[parameter_index], argument_type)
+	}
 	if concrete == 0 {
 		return none
 	}
@@ -432,14 +553,15 @@ fn (mut g Parser) queue_mono_function(function_key string, concrete u32) ?string
 	if mono_key !in g.mono_functions {
 		base := g.functions[function_key] or { return none }
 		parameter_types := g.mono_parameter_types(source, concrete, base)
-		return_source := source.return_type_source_text().trim_space()
+		return_source_id := flat.source_type_syntax(source.return_type_source).trimmed()
 		mut return_type := base.return_type
 		mut return_types := base.return_types.ids.clone()
 		mut option_type := base.option_type
-		if fastc_generic_type_source_uses_parameter(return_source, source.type_param, g.prefs) {
-			return_type = fastc_specialized_generic_result_type(return_type, concrete)
-			return_types = fastc_specialized_generic_result_types(return_types, concrete)
-			option_type = fastc_specialized_generic_result_type(option_type, concrete)
+		if g.generic_type_source_uses_parameter(return_source_id, source.type_param) {
+			result_concrete := fastc_generic_result_concrete(source, concrete)
+			return_type = fastc_specialized_generic_result_type(return_type, result_concrete)
+			return_types = fastc_specialized_generic_result_types(return_types, result_concrete)
+			option_type = fastc_specialized_generic_result_type(option_type, result_concrete)
 		}
 		g.type_memo.clear()
 		g.mono_functions[mono_key] = FastcFunctionSignature{
@@ -491,9 +613,9 @@ fn (g &Parser) mono_parameter_types(source FastcGenericMethodSource, concrete u3
 		mut parameters := signature.parameter_types.ids.clone()
 		for i, typ in parameters {
 			if i < base.parameter_generic_values.len && base.parameter_generic_values[i] && i < base.parameter_mutability.len && base.parameter_mutability[i] {
-				for concrete_type in flat.source_type_name(concrete).split(',') {
-					if concrete_type.ends_with('*') && typ == flat.source_type_id(concrete_type) {
-						parameters[i] = flat.source_type_id(flat.source_type_name(typ) + '*')
+				for concrete_type in flat.source_type_syntax(concrete).plain_comma_parts() {
+					if flat.source_type_query(concrete_type).has(.c_pointer_suffix) && typ == concrete_type {
+						parameters[i] = flat.source_type_composition_two(.concat, typ, flat.source_type_id('*'))
 					}
 				}
 			}
@@ -511,51 +633,125 @@ fn fastc_infer_generic_type_from_parameter(erased_id u32, actual_id u32) u32 {
 	if erased_id == 0 || actual_id == 0 {
 		return u32(0)
 	}
-	erased := flat.source_type_name(erased_id)
-	actual := flat.source_type_name(actual_id)
-	erased_base := erased.trim_right('*')
-	if erased_base == 'voidptr' {
-		pointers := erased.len - erased_base.len
-		if pointers > 0 {
-			if actual.len < pointers || !actual.ends_with('*'.repeat(pointers)) { return u32(0) }
-			return flat.source_type_id(actual[..actual.len - pointers])
+	erased := flat.source_type_syntax(erased_id)
+	if erased.c_pointer_raw_base() == flat.source_type_id('voidptr') {
+		mut concrete := actual_id
+		if flat.source_type_syntax(actual_id).c_pointer_depth() < erased.c_pointer_depth() {
+			return u32(0)
 		}
-		return actual_id
+		for _ in 0 .. erased.c_pointer_depth() {
+			concrete = flat.source_type_syntax(concrete).c_pointer_base()
+		}
+		return concrete
 	}
-	marker := 'voidptr'
-	marker_index := erased.index(marker) or { return u32(0) }
-	prefix := erased[..marker_index]
-	suffix := erased[marker_index + marker.len..]
-	if !actual.starts_with(prefix) || !actual.ends_with(suffix) || actual.len < prefix.len + suffix.len {
+	if erased.voidptr_parts().len < 2 {
 		return u32(0)
 	}
-	end := actual.len - suffix.len
-	mut concrete := actual[prefix.len..end]
+	prefix := erased.voidptr_parts()[0]
+	mut suffix_parts := []u32{}
+	for i in 1 .. erased.voidptr_parts().len {
+		if i > 1 { suffix_parts << flat.source_type_id('voidptr') }
+		suffix_parts << erased.voidptr_parts()[i]
+	}
+	suffix := flat.source_type_composition(.concat, suffix_parts)
+	mut concrete := flat.source_type_capture(actual_id, prefix, suffix) or { return u32(0) }
 	mut pointers := 0
-	for concrete.ends_with('_ptr') {
-		concrete = concrete[..concrete.len - '_ptr'.len]
+	for flat.source_type_syntax(concrete).c_ptr_name_suffix() {
+		concrete = flat.source_type_syntax(concrete).c_ptr_name_base()
 		pointers++
 	}
-	return flat.source_type_id(concrete + '*'.repeat(pointers))
+	mut parts := [concrete]
+	for _ in 0 .. pointers { parts << flat.source_type_id('*') }
+	return flat.source_type_composition(.concat, parts)
+}
+
+// Preserve the two distinct type parameters in map[K]V instead of trying to
+// infer them from Map_voidptr_voidptr, which has erased their identities.
+fn (g &Parser) infer_mono_map_arguments(source FastcGenericMethodSource, actual u32) u32 {
+	params := source.type_param.split(',')
+	if params.len != 2 { return u32(0) }
+	// A result naming K or V must be one of them (`get_map_element_type[U, V](m map[U]V) V`);
+	// `decode_map[K, V](mut val map[K]V) !` keeps its plain Result.
+	if source.return_type_source != 0
+		&& fastc_generic_type_source_uses_parameter(flat.source_type_name(source.return_type_source), source.type_param, g.prefs)
+		&& fastc_generic_result_parameter_index(source) < 0 {
+		return u32(0)
+	}
+	key, value := fastc_map_key_value_types(g.underlying_alias_type(fastc_trim_pointer_type(actual))) or { return u32(0) }
+	mut scan := scanner.new_scanner(g.prefs, .normal)
+	scan.init(token.File.unindexed(source.path, source.params_source.len), source.params_source)
+	mut tokens := []FastcExpressionToken{}
+	for {
+		tok := scan.scan()
+		if tok == .eof { break }
+		if tok == .semicolon { continue }
+		tokens << FastcExpressionToken{ tok: tok, lit: scan.lit }
+	}
+	arguments := fastc_call_arguments(tokens, 0, tokens.len - 1) or { return u32(0) }
+	if source.type_param_parameter_index < 0 || source.type_param_parameter_index >= arguments.len {
+		return u32(0)
+	}
+	argument := arguments[source.type_param_parameter_index]
+	if argument.len !in [6, 7] { return u32(0) }
+	pattern := argument[argument.len - 5..]
+	if pattern[0].lit != 'map' || pattern[1].tok != .lsbr || pattern[3].tok != .rsbr {
+		return u32(0)
+	}
+	if pattern[2].lit == params[0] && pattern[4].lit == params[1] {
+		return flat.source_type_id(flat.source_type_name(key) + ',' + flat.source_type_name(value))
+	}
+	if pattern[2].lit == params[1] && pattern[4].lit == params[0] {
+		return flat.source_type_id(flat.source_type_name(value) + ',' + flat.source_type_name(key))
+	}
+	return u32(0)
+}
+
+// fastc_generic_result_parameter_index returns which of several type parameters a result
+// spelled as just one of them (`V`, `?V`, `!V`) names, or -1.
+fn fastc_generic_result_parameter_index(source FastcGenericMethodSource) int {
+	params := source.type_param.split(',')
+	if params.len < 2 || source.return_type_source == 0 {
+		return -1
+	}
+	text := flat.source_type_name(source.return_type_source).trim_space().trim_left('?!').trim_space()
+	for i, param in params {
+		if param.trim_space() == text {
+			return i
+		}
+	}
+	return -1
+}
+
+// fastc_generic_result_concrete returns the concrete type a generic result is specialized
+// with: the argument of a single type parameter, or the part a multi-parameter result names.
+fn fastc_generic_result_concrete(source FastcGenericMethodSource, concrete u32) u32 {
+	index := fastc_generic_result_parameter_index(source)
+	if index < 0 {
+		return concrete
+	}
+	parts := flat.source_type_syntax(concrete).plain_comma_parts()
+	return if index < parts.len { parts[index] } else { concrete }
 }
 
 // fastc_specialized_generic_result_type replaces an erased generic placeholder at any
 // depth in FastC's composite C spelling. For example, `Array_voidptr` becomes
 // `Array_int`, while a direct `voidptr*` preserves its pointer depth as `int*`.
 fn fastc_specialized_generic_result_type(erased_id u32, concrete_id u32) u32 {
-	if erased_id == 0 {
-		return erased_id
+	if erased_id == 0 { return erased_id }
+	erased := flat.source_type_syntax(erased_id)
+	if erased.voidptr_parts().len < 2 { return erased_id }
+	if erased.c_pointer_raw_base() == flat.source_type_id('voidptr') {
+		mut parts := [concrete_id]
+		for _ in 0 .. erased.c_pointer_depth() { parts << flat.source_type_id('*') }
+		return flat.source_type_composition(.concat, parts)
 	}
-	erased := flat.source_type_name(erased_id)
-	if !erased.contains('voidptr') {
-		return erased_id
+	concrete_part := flat.source_type_composition_one(.fastc_composite_part, concrete_id)
+	mut parts := []u32{cap: erased.voidptr_parts().len * 2 - 1}
+	for i, part in erased.voidptr_parts() {
+		if i > 0 { parts << concrete_part }
+		parts << part
 	}
-	concrete := flat.source_type_name(concrete_id)
-	base := erased.trim_right('*')
-	if base == 'voidptr' {
-		return flat.source_type_id(concrete + '*'.repeat(erased.len - base.len))
-	}
-	return flat.source_type_id(erased.replace('voidptr', fastc_composite_type_part(concrete)))
+	return flat.source_type_composition(.concat, parts)
 }
 
 fn fastc_specialized_generic_result_types(erased []u32, concrete u32) []u32 {
@@ -564,6 +760,21 @@ fn fastc_specialized_generic_result_types(erased []u32, concrete u32) []u32 {
 		specialized << fastc_specialized_generic_result_type(typ, concrete)
 	}
 	return specialized
+}
+
+// generic_type_source_uses_parameter preserves scanner token rules on the first query.
+// Later specializations reuse the result by exact return-source and parameter IDs.
+fn (mut g Parser) generic_type_source_uses_parameter(source_id u32, type_params string) bool {
+	if source_id == 0 {
+		return false
+	}
+	key := (u64(source_id) << 32) | u64(flat.source_type_id(type_params))
+	if result := g.generic_return_parameter_memo[key] {
+		return result
+	}
+	result := fastc_generic_type_source_uses_parameter(flat.source_type_name(source_id), type_params, g.prefs)
+	g.generic_return_parameter_memo[key] = result
+	return result
 }
 
 fn fastc_generic_type_source_uses_parameter(source string, type_params string, prefs &pref.Preferences) bool {
@@ -621,7 +832,11 @@ fn (g &Parser) erase_mono_generic_type_arguments(source_file FastcSourceFile, sr
 			continue
 		}
 		first_name := scan.lit
-		mut type_key := fastc_resolve_declared_type_key(src.module_name, first_name, src.imports, g.declared_types) or { '' }
+		if first_name == 'map' {
+			tok = scan.scan()
+			continue
+		}
+		mut type_key := fastc_resolve_declared_type_key(src.module_name, first_name, src.imports, g.declared_types) or { u32(0) }
 		tok = scan.scan()
 		if tok == .dot {
 			qualified_module := src.imports[first_name] or { '' }
@@ -629,10 +844,10 @@ fn (g &Parser) erase_mono_generic_type_arguments(source_file FastcSourceFile, sr
 			if qualified_module == '' || tok != .name {
 				continue
 			}
-			type_key = fastc_type_key(qualified_module, scan.lit)
+			type_key = flat.source_type_existing_id(fastc_type_key(qualified_module, scan.lit)) or { u32(0) }
 			tok = scan.scan()
 		}
-		if tok != .lsbr || type_key == '' || type_key !in g.declared_types {
+		if tok != .lsbr || type_key == 0 || type_key !in g.declared_types {
 			continue
 		}
 		bracket_start := scan.pos
@@ -660,6 +875,7 @@ fn (g &Parser) erase_mono_generic_type_arguments(source_file FastcSourceFile, sr
 struct FastcGenericFn {
 	name                       string
 	type_param                 string
+	params_source              string
 	source_index               int
 	fn_start                   int // offset of `fn` (or a leading `pub`/`static`)
 	def_end                    int // offset just past the body `}`
@@ -721,6 +937,9 @@ struct FastcGenericMethod {
 	def_end            int // offset just past the body `}`
 	receiver_ref_start int // offset of `S` in the receiver type `S[T]`
 	receiver_ref_end   int // offset just past `]`
+	// self_refs holds start/end offset pairs of further `S[T]` references in the
+	// parameters, return type and body; they become `S_mono_<C>` like the receiver.
+	self_refs []int
 }
 
 // fastc_monomorphize_sources monomorphizes entry-module generic functions and
@@ -746,7 +965,7 @@ fn fastc_is_entry_module(sources []FastcSourceFile, module_name string, prefs &p
 
 fn fastc_monomorphize_sources(sources []FastcSourceFile, prefs &pref.Preferences) ![]FastcSourceFile {
 	after_functions := fastc_monomorphize_functions(sources, prefs)!
-	return fastc_monomorphize_structs(after_functions, prefs)
+	return fastc_monomorphize_structs(after_functions, prefs)!
 }
 
 // fastc_monomorphize_functions repeatedly applies one monomorphization pass until
@@ -771,14 +990,15 @@ fn fastc_monomorphize_functions(sources []FastcSourceFile, prefs &pref.Preferenc
 // fastc_monomorphize_functions_once rewrites `sources` for one round, returning the
 // new sources and whether any generic was monomorphized (so the caller can iterate).
 fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Preferences) !([]FastcSourceFile, bool) {
-	mut generics := []FastcGenericFn{}
+	mut entry_indexes := []int{}
 	for i, source_file in sources {
-		if !fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
-			continue
+		if fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
+			entry_indexes << i
 		}
-		for generic in fastc_scan_generic_fns(source_file.source, source_file.path, prefs, i) {
-			generics << generic
-		}
+	}
+	mut generics := []FastcGenericFn{}
+	for file_generics in fastc_scan_generic_fns_of_files(sources, prefs, entry_indexes) {
+		generics << file_generics
 	}
 	if generics.len == 0 {
 		return sources, false
@@ -801,7 +1021,7 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 		// monomorphization (see the drain in run()), not the source-level pass — their
 		// bodies recurse through comptime `$for`, which the source-level scanner cannot
 		// follow (it would blank the method and leave the `$for`-unrolled call dangling).
-		if generic.receiver_type_text() != '' {
+		if generic.receiver_type != 0 {
 			continue
 		}
 		by_name[generic.name] = generic
@@ -815,11 +1035,19 @@ fn fastc_monomorphize_functions_once(sources []FastcSourceFile, prefs &pref.Pref
 	mut pairs := []FastcConcretePair{}
 	mut seen_pair := map[string]bool{}
 	mut has_concrete := map[string]bool{}
-	for i, source_file in sources {
-		if !fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
-			continue
+	// Files are scanned apart and merged in source order, as one in-order scan would
+	// record them.
+	for scan in fastc_scan_generic_calls_of_files(sources, prefs, entry_indexes, by_name) {
+		if scan.error_message != '' {
+			return error(scan.error_message)
 		}
-		fastc_scan_generic_calls(source_file.source, source_file.path, prefs, i, by_name, mut calls, mut unresolvable, mut pairs, mut seen_pair, mut has_concrete)!
+		calls << scan.calls
+		for name, _ in scan.unresolvable {
+			unresolvable[name] = true
+		}
+		for pair in scan.pairs {
+			fastc_record_concrete(pair.name, pair.concrete, mut pairs, mut seen_pair, mut has_concrete)
+		}
 	}
 	// A generic is monomorphized only when every call resolves.
 	mut active := map[string]bool{}
@@ -1009,16 +1237,25 @@ fn fastc_read_bracket_names(mut s scanner.Scanner) (string, token.Token) {
 // fastc_type_param_substitutions builds the map from each comma-joined type
 // parameter to its corresponding concrete type argument.
 fn fastc_type_param_substitutions(type_param string, concrete string) map[string]string {
-	type_params := type_param.split(',')
-	concretes := concrete.split(',')
+	type_params := flat.source_type_syntax(flat.source_type_id(type_param)).plain_comma_parts()
+	concretes := flat.source_type_syntax(flat.source_type_id(concrete)).plain_comma_parts()
 	mut substitutions := map[string]string{}
 	for index, name in type_params {
 		if index < concretes.len {
 			concrete_type := concretes[index]
 			// On-demand inference uses C type names. Reparse pointer arguments
-			// with V's prefix spelling instead of inserting a C `T*` token pair.
-			base := concrete_type.trim_right('*')
-			substitutions[name] = '&'.repeat(concrete_type.len - base.len) + base
+			// with V's prefix spelling and canonical platform integer names.
+			syntax := flat.source_type_syntax(concrete_type)
+			base_type := syntax.c_pointer_raw_base()
+			mut v_type := match base_type {
+				flat.source_type_usize { flat.source_type_uint }
+				flat.source_type_isize { flat.source_type_int }
+				else { base_type }
+			}
+			for _ in 0 .. syntax.c_pointer_depth() {
+				v_type = flat.source_type_composition_one(.pointer, v_type)
+			}
+			substitutions[flat.source_type_name(name)] = flat.source_type_name(v_type)
 		}
 	}
 	return substitutions
@@ -1057,7 +1294,27 @@ fn fastc_render_mapped_generic_instance(source_file FastcSourceFile, generic Fas
 	substitutions := fastc_type_param_substitutions(generic.type_param, concrete)
 	mut tok := s.scan()
 	mut renamed := false
+	mut previous := token.Token.unknown
 	for tok != .eof {
+		if tok == .name && previous != .dot && !(s.pos >= bracket_low && s.pos < bracket_high)
+			&& s.lit in substitutions {
+			// `T.name` is the concrete type's V name, as with the C backend.
+			mut look := s
+			if look.scan() == .dot && look.scan() == .name && look.lit == 'name'
+				&& look.scan() != .lpar {
+				concrete_type := fastc_type_param_concrete(generic.type_param, concrete, s.lit)
+				edits << FastcSourceEdit{
+					start:       s.pos
+					end:         s.offset + '.name'.len
+					replacement: fastc_string_literal(fastc_c_type_display_name(flat.source_type_id(concrete_type)))
+				}
+				s.scan()
+				s.scan()
+				previous = .name
+				tok = s.scan()
+				continue
+			}
+		}
 		if !renamed && tok in [.name, .key_shared] && s.lit == generic.name {
 			edits << FastcSourceEdit{
 				start:       s.pos
@@ -1069,13 +1326,22 @@ fn fastc_render_mapped_generic_instance(source_file FastcSourceFile, generic Fas
 			// Substitute each type parameter everywhere except inside `[...]`, which
 			// is removed by the edit above (overlapping edits would corrupt it).
 			if replacement := substitutions[s.lit] {
+				mut look := s
+				option_cast := look.scan() == .lpar
+					&& fastc_typed_option_payload(flat.source_type_id(replacement)) != none
 				edits << FastcSourceEdit{
 					start:       s.pos
 					end:         s.offset
-					replacement: replacement
+					// `F(none)` with an option `F` is the option cast `?Payload(none)`.
+					replacement: if option_cast {
+						fastc_c_type_display_name(flat.source_type_id(replacement))
+					} else {
+						replacement
+					}
 				}
 			}
 		}
+		previous = tok
 		tok = s.scan()
 	}
 	return fastc_apply_mapped_source_edits(FastcSourceFile{
@@ -1083,6 +1349,39 @@ fn fastc_render_mapped_generic_instance(source_file FastcSourceFile, generic Fas
 		source:        definition
 		source_offset: source_file.source_offset + base
 	}, edits)
+}
+
+// fastc_type_param_concrete returns the C spelling of the concrete argument of `name`.
+fn fastc_type_param_concrete(type_param string, concrete string, name string) string {
+	type_params := flat.source_type_syntax(flat.source_type_id(type_param)).plain_comma_parts()
+	concretes := flat.source_type_syntax(flat.source_type_id(concrete)).plain_comma_parts()
+	for index, param in type_params {
+		if flat.source_type_name(param) == name && index < concretes.len {
+			return flat.source_type_name(concretes[index])
+		}
+	}
+	return name
+}
+
+// fastc_c_type_display_name spells a FastC C type the way V names it (`json2__Any` is
+// `json2.Any`, `Array_int` is `[]int`, `Point*` is `&Point`).
+fn fastc_c_type_display_name(typ_id u32) string {
+	syntax := flat.source_type_syntax(typ_id)
+	if syntax.c_pointer_depth() > 0 {
+		return '&' + fastc_c_type_display_name(syntax.c_pointer_base())
+	}
+	if payload := fastc_typed_option_payload(typ_id) {
+		return '?' + fastc_c_type_display_name(payload)
+	}
+	if element := fastc_array_element_type(typ_id) {
+		if !flat.source_type_query(typ_id).has(.c_fixed_array_prefix) {
+			return '[]' + fastc_c_type_display_name(element)
+		}
+	}
+	if key, value := fastc_map_key_value_types(typ_id) {
+		return 'map[${fastc_c_type_display_name(key)}]${fastc_c_type_display_name(value)}'
+	}
+	return flat.source_type_name(typ_id).replace('__', '.')
 }
 
 // fastc_scan_generic_fns finds free functions with a single type parameter whose
@@ -1209,6 +1508,7 @@ fn fastc_scan_generic_fns(source string, path string, prefs &pref.Preferences, s
 		result << FastcGenericFn{
 			name:                        name
 			type_param:                  type_param
+			params_source:               source[params_open..params_close]
 			source_index:                source_index
 			fn_start:                    fn_start
 			def_end:                     def_end
@@ -1231,9 +1531,9 @@ fn fastc_scan_generic_fns(source string, path string, prefs &pref.Preferences, s
 // fastc_params_type_param_index returns the first parameter whose type contains a
 // generic type parameter, including composite uses such as `[]T` and `map[string]T`.
 fn fastc_params_type_param_index(params_source string, type_param string, prefs &pref.Preferences) int {
-	mut type_params := map[string]bool{}
+	mut type_params := map[u32]bool{}
 	for name in type_param.split(',') {
-		type_params[name] = true
+		type_params[flat.source_type_id(name)] = true
 	}
 	no_imports := map[string]string{}
 	file := token.File.unindexed('params', params_source.len)
@@ -1258,7 +1558,7 @@ fn fastc_params_type_param_index(params_source string, type_param string, prefs 
 		mut brackets := 0
 		mut parens := 0
 		for tok != .eof {
-			if tok == .name && s.lit in type_params {
+			if tok == .name && fastc_source_type_key_exists(type_params, s.lit) {
 				uses_type_param = true
 			}
 			if tok == .lsbr {
@@ -1451,6 +1751,12 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 				concrete, bracket_next := fastc_read_bracket_names(mut s)
 				tok = bracket_next
 				if tok == .rsbr {
+					if fastc_source_type_arguments_use_removed_integer(concrete) {
+						previous = .rsbr
+						previous_lit = ''
+						tok = s.scan()
+						continue
+					}
 					after := s.offset
 					if concrete in type_param_names {
 						unresolvable[name] = true
@@ -1592,7 +1898,7 @@ fn fastc_scan_generic_calls(source string, path string, prefs &pref.Preferences,
 // type that is itself a function type.
 fn fastc_collect_params(mut s scanner.Scanner, mut var_types map[string]u32, mut locals map[string]bool, prefs &pref.Preferences) token.Token {
 	no_imports := map[string]string{}
-	no_declared_types := map[string]bool{}
+	no_declared_types := map[u32]bool{}
 	mut tok := s.scan()
 	if tok == .lsbr {
 		// A closure's captures `[a, mut b]`; its parameter list follows.
@@ -1780,6 +2086,40 @@ fn fastc_record_var(name string, typ u32, mut var_types map[string]u32, mut var_
 	}
 }
 
+// FastcGenericCallScan is what fastc_scan_generic_calls records for one file.
+struct FastcGenericCallScan {
+mut:
+	calls         []FastcGenericCall
+	unresolvable  map[string]bool
+	pairs         []FastcConcretePair
+	seen_pair     map[string]bool
+	has_concrete  map[string]bool
+	error_message string
+}
+
+// fastc_scan_generic_calls_of_file scans one file's generic calls on their own.
+fn fastc_scan_generic_calls_of_file(sources []FastcSourceFile, prefs &pref.Preferences, index int, by_name map[string]FastcGenericFn) FastcGenericCallScan {
+	source_file := sources[index]
+	mut calls := []FastcGenericCall{}
+	mut unresolvable := map[string]bool{}
+	mut pairs := []FastcConcretePair{}
+	mut seen_pair := map[string]bool{}
+	mut has_concrete := map[string]bool{}
+	fastc_scan_generic_calls(source_file.source, source_file.path, prefs, index, by_name, mut calls, mut
+		unresolvable, mut pairs, mut seen_pair, mut has_concrete) or {
+		return FastcGenericCallScan{
+			error_message: err.msg()
+		}
+	}
+	return FastcGenericCallScan{
+		calls:        calls
+		unresolvable: unresolvable
+		pairs:        pairs
+		seen_pair:    seen_pair
+		has_concrete: has_concrete
+	}
+}
+
 fn fastc_record_concrete(name string, concrete u32, mut pairs []FastcConcretePair, mut seen_pair map[string]bool, mut has_concrete map[string]bool) {
 	pair_key := '${name}#${concrete}'
 	if pair_key !in seen_pair {
@@ -1796,7 +2136,7 @@ fn fastc_record_concrete(name string, concrete u32, mut pairs []FastcConcretePai
 // as functions: it emits a concrete copy per instantiation `S[Concrete]` and
 // rewrites every reference. A struct is left untouched unless every reference is
 // a concrete instantiation and its body has no nested generic type references.
-fn fastc_monomorphize_structs(sources []FastcSourceFile, prefs &pref.Preferences) []FastcSourceFile {
+fn fastc_monomorphize_structs(sources []FastcSourceFile, prefs &pref.Preferences) ![]FastcSourceFile {
 	mut structs := []FastcGenericFn{}
 	for i, source_file in sources {
 		if !fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
@@ -1849,7 +2189,7 @@ fn fastc_monomorphize_structs(sources []FastcSourceFile, prefs &pref.Preferences
 		if !fastc_is_entry_module(sources, source_file.header.module_name, prefs) {
 			continue
 		}
-		fastc_scan_generic_struct_instances(source_file.source, source_file.path, prefs, i, by_name, receiver_skip, mut refs, mut unresolvable, mut pairs, mut seen_pair, mut has_concrete)
+		fastc_scan_generic_struct_instances(source_file.source, source_file.path, prefs, i, by_name, receiver_skip, mut refs, mut unresolvable, mut pairs, mut seen_pair, mut has_concrete)!
 	}
 	for name in method_problematic.keys() {
 		unresolvable[name] = true
@@ -2050,11 +2390,27 @@ fn fastc_body_has_nested_generic(body string, prefs &pref.Preferences) bool {
 	return false
 }
 
+// fastc_source_type_arguments_use_removed_integer keeps legacy arguments out of
+// source-level specialization. The parser rejects active uses after selecting
+// compile-time branches, before their spellings can become internal C types.
+fn fastc_source_type_arguments_use_removed_integer(concrete string) bool {
+	// Ordinary arguments need no type-registry lookup or comma-part materialization.
+	if !concrete.contains('size') {
+		return false
+	}
+	for part in flat.source_type_syntax(flat.source_type_id(concrete)).plain_comma_parts() {
+		if part == flat.source_type_isize || part == flat.source_type_usize {
+			return true
+		}
+	}
+	return false
+}
+
 // fastc_all_concrete_type_args reports whether every comma-joined argument of a
 // (possibly multi-parameter) instantiation is a concrete type.
 fn fastc_all_concrete_type_args(concrete string) bool {
-	for part in concrete.split(',') {
-		if !fastc_is_concrete_type_arg(part) {
+	for part in flat.source_type_syntax(flat.source_type_id(concrete)).plain_comma_parts() {
+		if !fastc_is_concrete_type_arg_id(part) {
 			return false
 		}
 	}
@@ -2065,23 +2421,22 @@ fn fastc_all_concrete_type_args(concrete string) bool {
 // concrete type (a primitive, or a multi-character capitalized type name) rather
 // than a single-letter type parameter like `T`.
 fn fastc_is_concrete_type_arg(name string) bool {
-	if fastc_primitive_c_type(name) != none {
+	return fastc_is_concrete_type_arg_id(flat.source_type_id(name))
+}
+
+fn fastc_is_concrete_type_arg_id(name_id u32) bool {
+	if fastc_primitive_c_type_id(name_id) != none {
 		return true
 	}
-	if name.len > 1 {
-		first := name[0]
-		if first >= u8(65) && first <= u8(90) {
-			return true
-		}
-	}
-	return false
+	syntax := flat.source_type_syntax(name_id)
+	return syntax.byte_len() > 1 && syntax.first_capital()
 }
 
 // fastc_scan_generic_struct_instances records each `S[Concrete]` reference to a
 // known generic struct, or marks the struct unresolvable when a reference is not
 // a plain concrete instantiation (a type-parameter argument, a complex type
 // argument, or a bare reference).
-fn fastc_scan_generic_struct_instances(source string, path string, prefs &pref.Preferences, source_index int, by_name map[string]FastcGenericFn, receiver_skip map[string]bool, mut refs []FastcGenericCall, mut unresolvable map[string]bool, mut pairs []FastcConcretePair, mut seen_pair map[string]bool, mut has_concrete map[string]bool) {
+fn fastc_scan_generic_struct_instances(source string, path string, prefs &pref.Preferences, source_index int, by_name map[string]FastcGenericFn, receiver_skip map[string]bool, mut refs []FastcGenericCall, mut unresolvable map[string]bool, mut pairs []FastcConcretePair, mut seen_pair map[string]bool, mut has_concrete map[string]bool) ! {
 	file := token.File.unindexed(path, source.len)
 	mut s := scanner.new_scanner(prefs, .normal)
 	s.init(file, source)
@@ -2119,6 +2474,11 @@ fn fastc_scan_generic_struct_instances(source string, path string, prefs &pref.P
 		if tok != .rsbr {
 			unresolvable[name] = true
 			previous = tok
+			continue
+		}
+		if fastc_source_type_arguments_use_removed_integer(concrete) {
+			previous = .rsbr
+			tok = s.scan()
 			continue
 		}
 		after := s.offset
@@ -2199,7 +2559,8 @@ fn fastc_scan_generic_methods(source string, path string, prefs &pref.Preference
 			continue
 		}
 		tok = s.scan()
-		if tok != .name {
+		// The method name, or the operator of an operator overload (`fn (a S[T]) + (b S[T])`).
+		if tok != .name && tok !in fastc_overloadable_operators {
 			continue
 		}
 		tok = s.scan()
@@ -2209,8 +2570,10 @@ fn fastc_scan_generic_methods(source string, path string, prefs &pref.Preference
 			continue
 		}
 		mut has_nested := false
+		mut self_refs := []int{}
 		mut prev_body := token.Token.unknown
 		mut prev_lit := ''
+		mut prev_pos := 0
 		mut depth := 0
 		for {
 			if tok == .lpar {
@@ -2223,19 +2586,37 @@ fn fastc_scan_generic_methods(source string, path string, prefs &pref.Preference
 			} else if tok == .eof {
 				break
 			} else if tok == .lsbr && prev_body == .name && prev_lit in by_name {
-				has_nested = true
+				is_self, next := fastc_read_method_self_ref(mut s, prev_lit == struct_name, type_param)
+				tok = next
+				if !is_self {
+					has_nested = true
+					prev_body = .unknown
+					continue
+				}
+				self_refs << prev_pos
+				self_refs << s.offset
 			}
 			prev_body = tok
 			prev_lit = s.lit
+			prev_pos = s.pos
 			tok = s.scan()
 		}
 		tok = s.scan()
 		for tok !in [.lcbr, .eof] {
 			if tok == .lsbr && prev_body == .name && prev_lit in by_name {
-				has_nested = true
+				is_self, next := fastc_read_method_self_ref(mut s, prev_lit == struct_name, type_param)
+				tok = next
+				if !is_self {
+					has_nested = true
+					prev_body = .unknown
+					continue
+				}
+				self_refs << prev_pos
+				self_refs << s.offset
 			}
 			prev_body = tok
 			prev_lit = s.lit
+			prev_pos = s.pos
 			tok = s.scan()
 		}
 		if tok != .lcbr {
@@ -2255,10 +2636,19 @@ fn fastc_scan_generic_methods(source string, path string, prefs &pref.Preference
 				ok = false
 				break
 			} else if tok == .lsbr && prev_body == .name && prev_lit in by_name {
-				has_nested = true
+				is_self, next := fastc_read_method_self_ref(mut s, prev_lit == struct_name, type_param)
+				tok = next
+				if !is_self {
+					has_nested = true
+					prev_body = .unknown
+					continue
+				}
+				self_refs << prev_pos
+				self_refs << s.offset
 			}
 			prev_body = tok
 			prev_lit = s.lit
+			prev_pos = s.pos
 			tok = s.scan()
 		}
 		if !ok {
@@ -2276,8 +2666,12 @@ fn fastc_scan_generic_methods(source string, path string, prefs &pref.Preference
 				def_end:            def_end
 				receiver_ref_start: receiver_ref_start
 				receiver_ref_end:   receiver_ref_end
+				self_refs:          self_refs
 			}
 			receiver_skip['${source_index}#${receiver_ref_start}'] = true
+			for i := 0; i < self_refs.len; i += 2 {
+				receiver_skip['${source_index}#${self_refs[i]}'] = true
+			}
 		}
 		previous = .rcbr
 		previous_pos = def_end
@@ -2285,19 +2679,45 @@ fn fastc_scan_generic_methods(source string, path string, prefs &pref.Preference
 	}
 }
 
+// fastc_overloadable_operators lists the operator tokens that can name an
+// operator overload method.
+const fastc_overloadable_operators = [token.Token.plus, .minus, .mul, .div, .mod, .eq, .ne, .lt,
+	.gt, .le, .ge, .xor, .pipe, .power]
+
+// fastc_read_method_self_ref reads the `[...]` type arguments that follow a
+// generic struct name inside a generic method (the current token is `[`). It
+// reports whether the reference is the method's own struct with its own type
+// parameters (`S[T]` in a method of `S[T]`), leaving the scanner on `]`;
+// otherwise it returns the token it stopped on.
+fn fastc_read_method_self_ref(mut s scanner.Scanner, is_own_struct bool, type_param string) (bool, token.Token) {
+	tok := s.scan()
+	if tok != .name {
+		return false, tok
+	}
+	names, next := fastc_read_bracket_names(mut s)
+	return is_own_struct && next == .rsbr && names == type_param, next
+}
+
 // fastc_render_mapped_generic_method produces the concrete source of one method
-// instance: the receiver reference `S[T]` becomes `S__mono_<C>` and the type
-// parameter is substituted everywhere else (parameters, return type, body).
+// instance: the receiver reference `S[T]`, and every other `S[T]` in the method,
+// becomes `S_mono_<C>`, and the type parameter is substituted everywhere else
+// (parameters, return type, body).
 fn fastc_render_mapped_generic_method(source_file FastcSourceFile, method FastcGenericMethod, concrete string, prefs &pref.Preferences) FastcSourceFile {
 	definition := source_file.source[method.fn_start..method.def_end]
 	base := method.fn_start
-	receiver_low := method.receiver_ref_start - base
-	receiver_high := method.receiver_ref_end - base
+	mono_name := fastc_monomorphized_name(method.struct_name_text(), concrete)
+	// ranges holds start/end pairs, relative to `definition`, of the `S[T]` references.
+	mut ranges := [method.receiver_ref_start - base, method.receiver_ref_end - base]
+	for offset in method.self_refs {
+		ranges << offset - base
+	}
 	mut edits := []FastcSourceEdit{}
-	edits << FastcSourceEdit{
-		start:       receiver_low
-		end:         receiver_high
-		replacement: fastc_monomorphized_name(method.struct_name_text(), concrete)
+	for i := 0; i < ranges.len; i += 2 {
+		edits << FastcSourceEdit{
+			start:       ranges[i]
+			end:         ranges[i + 1]
+			replacement: mono_name
+		}
 	}
 	file := token.File.unindexed('method', definition.len)
 	mut s := scanner.new_scanner(prefs, .normal)
@@ -2305,7 +2725,7 @@ fn fastc_render_mapped_generic_method(source_file FastcSourceFile, method FastcG
 	substitutions := fastc_type_param_substitutions(method.type_param, concrete)
 	mut tok := s.scan()
 	for tok != .eof {
-		if tok == .name && !(s.pos >= receiver_low && s.pos < receiver_high) {
+		if tok == .name && !fastc_offset_in_ranges(ranges, s.pos) {
 			if replacement := substitutions[s.lit] {
 				edits << FastcSourceEdit{
 					start:       s.pos
@@ -2321,6 +2741,16 @@ fn fastc_render_mapped_generic_method(source_file FastcSourceFile, method FastcG
 		source:        definition
 		source_offset: source_file.source_offset + base
 	}, edits)
+}
+
+// fastc_offset_in_ranges reports whether `offset` lies in one of the start/end pairs.
+fn fastc_offset_in_ranges(ranges []int, offset int) bool {
+	for i := 0; i < ranges.len; i += 2 {
+		if offset >= ranges[i] && offset < ranges[i + 1] {
+			return true
+		}
+	}
+	return false
 }
 
 // struct_name_text resolves the indexed source type spelling.
