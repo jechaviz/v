@@ -28,7 +28,7 @@ fn audit() { ... }
 The error shows the chain of calls:
 
 ```
-@[needs] `champions.signal` reaches `clock` without declaring it: champions.signal -> champions.probe: time.now (file:line)
+@[needs] `strategy.signal` reaches `clock` without declaring it: strategy.signal -> strategy.probe: time.now (file:line)
 ```
 
 ## What it does not track
