@@ -17657,7 +17657,7 @@ pub fn run(args []string) {
 			finish_meta_expressions(mut a)
 			pre_tc.refresh_node_indexes(a)
 		}
-		needs_bodies := require_allocator || pre_tc.has_noalloc_contracts()
+		needs_bodies := require_allocator || pre_tc.has_noalloc_contracts() || pre_tc.has_needs_contracts()
 			|| pre_tc.has_nosuspend_contracts()
 		if needs_bodies || pre_tc.has_ffi_lifetime_contracts() {
 			if cache_state.manager.enabled && !cache_state.force_source
@@ -17667,6 +17667,7 @@ pub fn run(args []string) {
 				restart_v_with_args([v_internal_force_cache_source_flag], '')
 			}
 			pre_tc.check_noalloc_contracts(false, noalloc_unsupported_modes)
+			pre_tc.check_needs_contracts(false)
 			if require_allocator {
 				pre_tc.check_required_allocators(false, os.join_path(prefs.vroot, 'vlib'), allocator_unsupported_modes)
 			}
@@ -17712,6 +17713,7 @@ pub fn run(args []string) {
 			// operators, string interpolation) themselves, so this scan
 			// agrees with the lowered one a build runs.
 			pre_tc.check_noalloc_contracts(true, noalloc_unsupported_modes)
+			pre_tc.check_needs_contracts(true)
 			if require_allocator {
 				pre_tc.check_required_allocators(true, os.join_path(prefs.vroot, 'vlib'), allocator_unsupported_modes)
 			}
@@ -18793,8 +18795,9 @@ pub fn run(args []string) {
 	// map may have been replaced inside a transform or specialization arena.
 	pre_tc.reset_codegen_smartcasts()
 	if require_allocator || pre_tc.has_noalloc_contracts() || pre_tc.has_ffi_lifetime_contracts()
-		|| pre_tc.has_nosuspend_contracts() {
+		|| pre_tc.has_nosuspend_contracts() || pre_tc.has_needs_contracts() {
 		pre_tc.check_noalloc_contracts(true, noalloc_unsupported_modes)
+		pre_tc.check_needs_contracts(true)
 		if require_allocator {
 			pre_tc.check_required_allocators(true, os.join_path(prefs.vroot, 'vlib'), allocator_unsupported_modes)
 		}
