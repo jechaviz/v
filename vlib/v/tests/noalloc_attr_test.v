@@ -16,9 +16,9 @@ fn test_noalloc_attr_rejects_detected_allocations() {
 		action:  'inspect noalloc attr diagnostics'
 	)
 
-	assert res.output.contains('allocation (array initialization) is not allowed inside `@[noalloc]` function `make_values`'), res.output
+	assert res.output.contains('@[noalloc] `make_values` may allocate: make_values: dynamic array initialization allocates'), res.output
 
-	assert res.output.contains('allocation (array clone of `[]int`) is not allowed inside `@[noalloc]` function `clone_values`'), res.output
+	assert res.output.contains('@[noalloc] `clone_values` may allocate: clone_values -> array.clone'), res.output
 }
 
 fn test_noalloc_attr_allows_non_allocating_function() {
