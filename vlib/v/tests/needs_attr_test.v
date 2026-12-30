@@ -7,6 +7,8 @@ const helper = 'module feed
 
 import os
 
+pub const latest = read("future.txt")
+
 pub fn read(path string) f64 {
 	return (os.read_file(path) or { "0" }).f64()
 }
@@ -396,6 +398,73 @@ fn main() {
 @[needs: "fs"]
 fn signal() int {
 	return os.system("echo")
+}
+
+fn main() {
+	println(signal())
+}
+'
+	},
+	NeedsCase{
+		name:  'file_data_kept_in_a_constant'
+		wants: 'fs'
+		code:  'import feed
+
+const future = feed.read("future.txt")
+
+@[needs]
+fn signal() f64 {
+	return future
+}
+
+fn main() {
+	println(signal())
+}
+'
+	},
+	NeedsCase{
+		name:  'constant_of_another_module'
+		wants: 'fs'
+		code:  'import feed
+
+@[needs]
+fn signal() f64 {
+	return feed.latest
+}
+
+fn main() {
+	println(signal())
+}
+'
+	},
+	NeedsCase{
+		name: 'computed_constants_stay_free'
+		code: 'const base = 2.0
+const scaled = twice(base)
+const table = [scaled, base]!
+
+fn twice(x f64) f64 {
+	return x * 2
+}
+
+@[needs]
+fn signal() f64 {
+	return scaled + table[0]
+}
+
+fn main() {
+	println(signal())
+}
+'
+	},
+	NeedsCase{
+		name:  'command_line_arguments'
+		wants: 'env'
+		code:  'import os
+
+@[needs]
+fn signal() int {
+	return os.args.len
 }
 
 fn main() {

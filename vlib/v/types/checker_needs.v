@@ -6,13 +6,14 @@ import v.flat
 // it reaches, directly or through other functions, has to stay inside that list.
 //   @[needs]                touches nothing outside its arguments (printing is allowed)
 //   @[needs: 'clock,fs']    may also read the clock and use the file system
-// State that already sits in constants or globals is not tracked.
+// Constants are followed to the expression that fills them; globals are not tracked.
 
 const needs_capabilities = ['fs', 'net', 'clock', 'env', 'proc', 'rand', 'ffi', 'unsafe', 'dynamic']
 // Capabilities read from the source text only: lowering adds its own unsafe and C code.
 const needs_source_capabilities = ['ffi', 'unsafe', 'dynamic']
 
-const needs_env_functions = ['getenv', 'getenv_opt', 'setenv', 'unsetenv', 'environ']
+const needs_env_functions = ['getenv', 'getenv_opt', 'setenv', 'unsetenv', 'environ',
+	'startup_arguments']
 const needs_proc_functions = ['execute', 'execute_or_exit', 'execute_or_panic', 'execute_opt',
 	'exec', 'exec_opt', 'system', 'execvp', 'execve', 'fork', 'new_process']
 const needs_pure_os_functions = ['join_path', 'join_path_single', 'base', 'dir', 'file_name', 'file_ext',
@@ -26,6 +27,7 @@ mut:
 	allowed  []string
 	visited  map[int]bool
 	reported map[string]bool
+	consts   map[string]flat.NodeId // `module.name` of every constant
 }
 
 struct NeedsSite {
@@ -86,6 +88,7 @@ pub fn (mut tc TypeChecker) check_needs_contracts(lowered bool) {
 			lowered: lowered
 		}
 	}
+	scan.index_constants()
 	for decl in scan.index.index_functions() {
 		node := tc.a.node(decl.id)
 		key := noalloc_position_key(*node)
@@ -184,6 +187,8 @@ fn (mut s NeedsScan) walk(id flat.NodeId, site NeedsSite, callee_position bool) 
 			if !callee_position && !(node.kind == .ident && node.value in site.locals) {
 				if name := s.index.tc.resolved_fn_value_name(id) {
 					s.follow(name, id, site)
+				} else {
+					s.follow_const(id, node, site)
 				}
 			}
 		}
@@ -348,4 +353,65 @@ fn (mut s NeedsScan) use(capability string, reason string, id flat.NodeId, site 
 	at := if s.index.tc.valid_node_id(site.anchor) { site.anchor } else { id }
 	s.index.tc.record_transform_error(at, s.index.tc.a.node(at).pos,
 		'@[needs] `${s.root.name}` reaches `${capability}` without declaring it: ${site.chain.join(' -> ')}: ${reason} (${position})')
+}
+
+fn (mut s NeedsScan) index_constants() {
+	for index, node in s.index.tc.a.nodes {
+		if node.kind != .const_field {
+			continue
+		}
+		file := s.index.tc.a.source_files[node.pos.id] or { continue }
+		module_name := s.index.tc.file_modules[file.name] or { 'main' }
+		name := node.value.all_after_last('.')
+		s.consts['${module_name}.${name}'] = flat.NodeId(index)
+		s.consts['${module_name.all_after_last('.')}.${name}'] = flat.NodeId(index)
+	}
+}
+
+// follow_const checks the expression that fills a constant: reading it hands the
+// function whatever that expression reached for when the program started.
+fn (mut s NeedsScan) follow_const(id flat.NodeId, node flat.Node, site NeedsSite) {
+	mut key := ''
+	if node.kind == .ident {
+		key = if node.value.contains('.') {
+			node.value
+		} else {
+			'${site.decl.module}.${node.value}'
+		}
+	} else if node.kind == .selector && node.children_count > 0 {
+		base := s.index.tc.a.child_node(&node, 0)
+		if base.kind != .ident || base.value in site.locals {
+			return
+		}
+		key = '${base.value}.${node.value}'
+	}
+	field_id := s.consts[key] or { return }
+	if s.visited[int(field_id)] {
+		return
+	}
+	s.visited[int(field_id)] = true
+	field := s.index.tc.a.node(field_id)
+	file := s.index.tc.a.source_files[field.pos.id] or { return }
+	old_module := s.index.tc.cur_module
+	old_file := s.index.tc.cur_file
+	module_name := s.index.tc.file_modules[file.name] or { 'main' }
+	s.index.tc.cur_module = module_name
+	s.index.tc.cur_file = file.name
+	defer {
+		s.index.tc.cur_module = old_module
+		s.index.tc.cur_file = old_file
+	}
+	mut chain := site.chain.clone()
+	chain << 'const ${key}'
+	inner := NeedsSite{
+		decl:   NoAllocFunction{
+			module: module_name
+		}
+		chain:  chain
+		anchor: if s.index.tc.valid_node_id(site.anchor) { site.anchor } else { id }
+		user:   s.library_path(*field) == ''
+	}
+	for i in 0 .. field.children_count {
+		s.walk(s.index.tc.a.child(field, i), inner, false)
+	}
 }

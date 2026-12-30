@@ -18,7 +18,7 @@ fn audit() { ... }
 | `fs` | files and directories, through `os` or `db` |
 | `net` | `net` and `db` |
 | `clock` | `time.now`, `utc`, `ticks`, `sleep`, stopwatches (calendar math is free) |
-| `env` | environment variables |
+| `env` | environment variables and `os.args` |
 | `proc` | starting processes |
 | `rand` | random numbers |
 | `ffi` | calls into C and inline assembly |
@@ -33,9 +33,8 @@ The error shows the chain of calls:
 
 ## What it does not track
 
-- Data already stored in constants or globals.
+- Data already stored in globals. Constants are followed to the expression that fills them.
 - What a `dynamic` call does once the capability is granted.
-- `os.args`, which is read without a call.
 - Standard library modules that reach outside through their own C code, other than
   `os`, `net`, `db`, `time`, `rand` and `crypto.rand`.
 
