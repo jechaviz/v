@@ -37,7 +37,7 @@ fn test_cuid2() {
 	// successive calls
 	// default prng(wyrand), default id length = 24
 	mut g := new()
-	mut ids := []string{}
+	mut ids := []string{cap: 5}
 	for id in g {
 		eprintln(id)
 		// id length should be default length(24)
@@ -61,4 +61,14 @@ fn test_cuid2() {
 	assert ids[2] != ids[3]
 	assert ids[2] != ids[4]
 	assert ids[3] != ids[4]
+}
+
+fn test_environment_fingerprint_uses_only_names() {
+	mut env := {
+		'FIRST':  'alpha=beta'
+		'SECOND': 'gamma'
+	}
+	assert get_environment_key_string(env) == 'FIRSTSECOND'
+	env['FIRST'] = 'changed'
+	assert get_environment_key_string(env) == 'FIRSTSECOND'
 }

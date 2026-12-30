@@ -1,13 +1,5 @@
 module sync
 
-// ThreadLocalStorage provides thread-local storage for values of type T
-@[noinit]
-struct ThreadLocalStorage[T] {
-mut:
-	key    u64  // TLS key identifier. Note: While Linux uses unsigned int, Darwin requires unsigned long. u64 accommodates both.
-	in_use bool // Allocation status flag
-}
-
 // DataConversion convert voidptr to/from type T
 union DataConversion {
 mut:
@@ -66,7 +58,7 @@ fn convert_t_to_voidptr[T](value T) !voidptr {
 	} $else {
 		return error('Unsupported data type `${T.name}` to voidptr')
 	}
-	return unsafe { f.f_voidptr }
+	return f.f_voidptr
 }
 
 // convert_voidptr_to_t convert value from voidptr to type T
@@ -76,35 +68,35 @@ fn convert_voidptr_to_t[T](value voidptr) !T {
 		f_voidptr: value
 	}
 	$if T is i8 {
-		return unsafe { f.f_i8 }
+		return f.f_i8
 	} $else $if T is i16 {
-		return unsafe { f.f_i16 }
+		return f.f_i16
 	} $else $if T is i32 {
-		return unsafe { f.f_i32 }
+		return f.f_i32
 	} $else $if T is i64 {
-		return unsafe { f.f_i64 }
+		return f.f_i64
 	} $else $if T is u8 {
-		return unsafe { f.f_u8 }
+		return f.f_u8
 	} $else $if T is u16 {
-		return unsafe { f.f_u16 }
+		return f.f_u16
 	} $else $if T is u32 {
-		return unsafe { f.f_u32 }
+		return f.f_u32
 	} $else $if T is u64 {
-		return unsafe { f.f_u64 }
+		return f.f_u64
 	} $else $if T is $pointer {
-		return unsafe { f.f_voidptr }
+		return f.f_voidptr
 	} $else $if T is isize {
-		return T(unsafe { f.f_int })
+		return T(f.f_int)
 	} $else $if T is uint {
-		return unsafe { f.f_usize }
+		return f.f_usize
 	} $else $if T is int {
-		return unsafe { f.f_int }
+		return f.f_int
 	} $else $if T is f32 {
-		return unsafe { f.f_f32 }
+		return f.f_f32
 	} $else $if T is f64 {
-		return unsafe { f.f_f64 }
+		return f.f_f64
 	} $else $if T is rune {
-		return unsafe { f.f_rune }
+		return f.f_rune
 	}
 	return error('Unsupported data type `${T.name}` from voidptr')
 }

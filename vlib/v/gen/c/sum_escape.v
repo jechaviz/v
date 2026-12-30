@@ -86,7 +86,7 @@ fn (mut g FlatGen) gen_sum_local_transfer_return(node flat.Node, id flat.NodeId)
 	if node.children_count != 1 || g.cur_fn_ret_is_optional { return false }
 	sum := unalias_type(g.cur_fn_ret)
 	if sum !is types.SumType { return false }
-	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
+	fn_name := ownership_cleanup_fn_name(g.tc.cur_module, g.cur_fn_name)
 	source_id := transformed_return_source_id(node.value) or { id }
 	sources := g.tc.ownership_sum_return_sources(fn_name, source_id)
 	if sources.len == 0 { return false }
@@ -144,10 +144,14 @@ fn (mut g FlatGen) gen_sum_local_transfer_return(node flat.Node, id flat.NodeId)
 	for transfer in transfers { g.writeln(transfer) }
 	// Defers see the original live value. Destruction retains its existing order,
 	// except that the allocation acquired above is left for the caller to drop.
+	// The loop temporaries are released after those drops, as in gen_return_cleanup.
 	drops := g.cur_return_drops
+	loop_cleanups := g.loop_early_exit_cleanups
 	g.cur_return_drops = []types.OwnershipDropEntry{}
+	g.loop_early_exit_cleanups = []LoopEarlyExitCleanup{}
 	g.gen_return_cleanup_with_result(tmp)
 	g.cur_return_drops = drops
+	g.loop_early_exit_cleanups = loop_cleanups
 	for entry in drops {
 		if guard := guards[entry.name] {
 			g.writeln('if (!${guard}) {')
@@ -159,6 +163,7 @@ fn (mut g FlatGen) gen_sum_local_transfer_return(node flat.Node, id flat.NodeId)
 			g.gen_ownership_drops([entry])
 		}
 	}
+	g.gen_all_loop_early_exit_cleanups()
 	g.writeln('return ${tmp};')
 	return true
 }

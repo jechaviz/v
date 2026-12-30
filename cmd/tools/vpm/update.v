@@ -57,6 +57,8 @@ fn vpm_update(query []string) {
 }
 
 // detached_project_pin finds an exact project ref for the installed checkout.
+// Inside a workspace every member manifest is checked, with `file://` relatives
+// resolved against the manifest that declares them.
 fn detached_project_pin(name string, path string) string {
 	dir := project_lockfile_dir()
 	if dir == '' {
@@ -64,25 +66,38 @@ fn detached_project_pin(name string, path string) string {
 	}
 	origin := normalized_clone_source(checkout_origin_url(path))
 	if manifest := vmod.from_file(os.join_path(dir, 'v.mod')) {
-		mut dependencies := manifest.dependencies.clone()
-		dependencies << manifest.unknown['dev_dependencies']
-		for dependency in dependencies {
-			pin := requirement_version(dependency)
-			if pin == '' || is_version_range(pin) {
-				continue
-			}
-			key := lockfile_module_key(dependency)
-			mut source := key
-			if is_local_repository(key) {
-				local_path := os.expand_tilde_to_home(key.trim_string_left('file://'))
-				source = if os.is_abs_path(local_path) {
-					local_path
-				} else {
-					os.join_path(dir, local_path)
+		mut bases := [dir]
+		mut dep_groups := [project_dependencies(manifest)]
+		if manifest.workspaces.len > 0 {
+			for member_dir in vmod.workspace_member_dirs(dir, manifest) {
+				member_manifest := vmod.from_file(os.join_path(member_dir, 'v.mod')) or {
+					vpm_error('failed to read workspace member `${member_dir}`: ${err.msg()}')
+					exit(1)
 				}
+				bases << member_dir
+				dep_groups << project_dependencies(member_manifest)
 			}
-			if key == name || (origin != '' && normalized_clone_source(source) == origin) {
-				return pin
+		}
+		for gi, dependencies in dep_groups {
+			base := bases[gi]
+			for dependency in dependencies {
+				pin := requirement_version(dependency)
+				if pin == '' || is_version_range(pin) {
+					continue
+				}
+				key := lockfile_module_key(dependency)
+				mut source := key
+				if is_local_repository(key) {
+					local_path := os.expand_tilde_to_home(key.trim_string_left('file://'))
+					source = if os.is_abs_path(local_path) {
+						local_path
+					} else {
+						os.join_path(base, local_path)
+					}
+				}
+				if key == name || (origin != '' && normalized_clone_source(source) == origin) {
+					return pin
+				}
 			}
 		}
 	}
@@ -198,17 +213,13 @@ fn update_module(mut pp pool.PoolProcessor, idx int, _wid int) &UpdateResult {
 		return &UpdateResult{}
 	}
 	update_committed = true
-	if old_revision != '' {
-		if head_revision(install_path) == old_revision {
-			println('Skipped module `${ident}`. Already up to date.')
-		} else {
-			println('Updated module `${ident}`.')
-		}
-	} else {
+	changed := old_revision == '' || head_revision(install_path) != old_revision
+	if changed {
 		println('Updated module `${ident}`.')
+	} else {
+		println('Skipped module `${ident}`. Already up to date.')
 	}
-	// Don't bail if the download count increment has failed.
-	increment_module_download_count(name, '') or { vpm_error(err.msg(), verbose: true) }
+	report_module_download(name, '', changed)
 	ctx := unsafe { &UpdateSession(pp.get_shared_context()) }
 	vpm_log(@FILE_LINE, @FN, 'ident: ${ident}; ctx: ${ctx}')
 	resolve_dependencies(get_manifest(install_path), ctx.idents)
@@ -236,9 +247,11 @@ fn dry_run_update(query []string) ! {
 			fields := line.split('\t')
 			if fields.len == 2 && fields[1] == 'HEAD' { revision = fields[0] }
 		}
-		if revision.len != 40 { return error('origin for `${ident}` has no HEAD revision') }
+		if !is_git_object_id(revision) {
+			return error('origin for `${ident}` has no HEAD revision')
+		}
 		local := head_revision(path)
-		if local.len != 40 { return error('failed to read HEAD for `${ident}`') }
+		if !is_git_object_id(local) { return error('failed to read HEAD for `${ident}`') }
 		if local == revision {
 			println('${ident}: up to date')
 		} else {

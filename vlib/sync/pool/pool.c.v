@@ -1,9 +1,8 @@
 module pool
 
-import sync
 import runtime
 
-@[trusted]
+@[noalloc; trusted]
 fn C.atomic_fetch_add_u32(voidptr, u32) u32
 
 pub const no_result = unsafe { nil }
@@ -11,11 +10,13 @@ pub const no_result = unsafe { nil }
 pub struct PoolProcessor {
 	thread_cb voidptr
 mut:
-	njobs           int
-	items           []voidptr
-	results         shared []voidptr
+	njobs int
+	items []voidptr
+	// results is written by the workers at disjoint indices, each obtained
+	// once from ntask, and read by the main thread only after all workers finish,
+	// so no lock is needed on it.
+	results         []voidptr
 	ntask           u32 // reading/writing to this should be atomic
-	waitgroup       sync.WaitGroup
 	shared_context  voidptr
 	thread_contexts []voidptr
 }
@@ -35,6 +36,7 @@ pub:
 }
 
 // new_pool_processor returns a new PoolProcessor instance.
+// For scope cleanup under -ownership, use new_owned_pool_processor instead.
 // The parameters of new_pool_processor are:
 // - `context.maxjobs`: when 0 (the default), the PoolProcessor will use a
 //   number of threads, that is optimal for your system to process your items.
@@ -60,7 +62,6 @@ pub fn new_pool_processor(context PoolProcessorConfig) &PoolProcessor {
 		ntask:           0
 		thread_cb:       voidptr(context.callback)
 	}
-	pool.waitgroup.init()
 	return &pool
 }
 
@@ -78,34 +79,52 @@ pub fn (mut pool PoolProcessor) set_max_jobs(njobs int) {
 // by the number of available cores on the system.
 // work_on_items returns *after* all threads finish.
 // You can optionally call get_results after that.
+@[manualfree]
 pub fn (mut pool PoolProcessor) work_on_items[T](items []T) {
-	pool.work_on_pointers(unsafe { items.pointers() })
+	pointers := unsafe { items.pointers() }
+	pool.work_on_pointers(pointers)
+	// work_on_pointers copies the pointers into the processor's own buffer.
+	unsafe { pointers.free() }
 }
 
+fn (pool &PoolProcessor) free_buffers() {
+	// Only the pointer arrays belong to the processor, never their pointees.
+	unsafe {
+		pool.items.free()
+		pool.results.free()
+		pool.thread_contexts.free()
+	}
+}
+
+// work_on_pointers processes caller-owned pointers and waits for all workers.
+@[manualfree]
 pub fn (mut pool PoolProcessor) work_on_pointers(items []voidptr) {
 	mut njobs := runtime.nr_jobs()
 	if pool.njobs > 0 {
 		njobs = pool.njobs
 	}
+	pool.free_buffers()
+	pool.ntask = 0
+	// Callbacks use worker IDs, and existing callers also use item indices.
+	ncontexts := if njobs > items.len { njobs } else { items.len }
+	// Unused contexts and pending results start as nil pointers.
 	unsafe {
-		pool.ntask = 0
-		pool.thread_contexts = []voidptr{len: items.len}
-		lock pool.results {
-			pool.results = []voidptr{len: items.len}
-		}
-		pool.items = []voidptr{cap: items.len}
-		pool.items << items
-		pool.waitgroup.add(njobs)
-		for i := 0; i < njobs; i++ {
-			if njobs > 1 {
-				spawn process_in_thread(mut pool, i)
-			} else {
-				// do not run concurrently, just use the same thread:
-				process_in_thread(mut pool, i)
-			}
-		}
+		pool.thread_contexts = []voidptr{len: ncontexts}
+		pool.results = []voidptr{len: items.len}
 	}
-	pool.waitgroup.wait()
+	pool.items = []voidptr{cap: items.len}
+	pool.items << items
+	if njobs == 1 {
+		process_in_thread(mut pool, 0)
+		return
+	}
+	mut workers := []thread{cap: njobs}
+	for i in 0 .. njobs {
+		workers << spawn process_in_thread(mut pool, i)
+	}
+	workers.wait()
+	// The batch owns the handle array until all workers have joined.
+	unsafe { workers.free() }
 }
 
 // process_in_thread does the actual work of worker thread.
@@ -120,11 +139,10 @@ fn process_in_thread(mut pool PoolProcessor, task_id int) {
 			break
 		}
 		res := cb(mut pool, idx, task_id)
-		lock pool.results {
-			pool.results[idx] = res
-		}
+		// idx is unique to this worker for the whole run, so this write
+		// cannot race with another worker's write.
+		pool.results[idx] = res
 	}
-	pool.waitgroup.done()
 }
 
 // get_item - called by the worker callback.
@@ -141,18 +159,14 @@ pub fn (pool &PoolProcessor) get_item_ptr(idx int) voidptr {
 // get_result - called by the main thread to get a specific result.
 // Retrieves a type safe instance of the produced result.
 pub fn (pool &PoolProcessor) get_result[T](idx int) T {
-	rlock pool.results {
-		return unsafe { *(&T(pool.results[idx])) }
-	}
+	return unsafe { *(&T(pool.results[idx])) }
 }
 
 // get_results - get a list of type safe results in the main thread.
 pub fn (pool &PoolProcessor) get_results[T]() []T {
 	mut res := []T{cap: pool.results.len}
 	for i in 0 .. pool.results.len {
-		rlock pool.results {
-			res << unsafe { *(&T(pool.results[i])) }
-		}
+		res << unsafe { *(&T(pool.results[i])) }
 	}
 	return res
 }
@@ -161,22 +175,18 @@ pub fn (pool &PoolProcessor) get_results[T]() []T {
 pub fn (pool &PoolProcessor) get_results_ref[T]() []&T {
 	mut res := []&T{cap: pool.results.len}
 	for i in 0 .. pool.results.len {
-		rlock pool.results {
-			res << unsafe { &T(pool.results[i]) }
-		}
+		res << unsafe { &T(pool.results[i]) }
 	}
 	return res
 }
 
 // get_result_pointers returns the raw result pointers in input order.
 pub fn (pool &PoolProcessor) get_result_pointers() []voidptr {
-	rlock pool.results {
-		mut res := []voidptr{cap: pool.results.len}
-		for result in pool.results {
-			res << result
-		}
-		return res
+	mut res := []voidptr{cap: pool.results.len}
+	for result in pool.results {
+		res << result
 	}
+	return res
 }
 
 // set_shared_context - can be called during the setup so that you can

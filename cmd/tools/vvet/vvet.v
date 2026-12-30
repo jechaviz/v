@@ -17,18 +17,23 @@ import arrays
 @[heap]
 struct Vet {
 mut:
-	opt            Options
-	errors         []VetError
-	warns          []VetError
-	notices        []VetError
-	file           string
-	mod            string
-	filtered_lines FilteredLines
-	analyze        VetAnalyze
-	regex_vars     map[string]bool
-	string_vars    map[string]bool
-	a              &flat.FlatAst = unsafe { nil }
-	source         string
+	opt             Options
+	errors          []VetError
+	warns           []VetError
+	notices         []VetError
+	file            string
+	mod             string
+	filtered_lines  FilteredLines
+	fn_attrs        map[int][]string
+	fn_lines        map[int]bool
+	inline_fns      map[int]bool
+	analyze         VetAnalyze
+	regex_vars      map[string]bool
+	string_vars     map[string]bool
+	a               &flat.FlatAst = unsafe { nil }
+	source          string
+	prefs           ?&pref.Preferences
+	unsafe_trial_id int
 }
 
 struct Options {
@@ -41,6 +46,9 @@ struct Options {
 	fn_sizing           bool
 	repeated_code       bool
 	fn_inlining         bool
+	check_unsafe        bool
+	fix_unsafe          bool
+	check_module        bool
 mut:
 	is_vfmt_off bool
 }
@@ -48,6 +56,15 @@ mut:
 const term_colors = term.can_show_color_on_stderr()
 const clean_seq = ['[', '', ']', '', ' ', '']
 const exclude_dirs = ['test', 'slow_test', 'testdata']
+
+// is_excluded_path checks only directories below the walk root, not the file name.
+fn is_excluded_path(path string, root_prefix string) bool {
+	if !path.starts_with(root_prefix) {
+		return false
+	}
+	parts := path[root_prefix.len..].split(os.path_separator)
+	return parts.len > 1 && parts[..parts.len - 1].any(it in exclude_dirs)
+}
 
 fn main() {
 	vet_options := cmdline.options_after(os.args, ['vet'])
@@ -62,6 +79,9 @@ fn main() {
 			repeated_code:       '-r' in vet_options
 			fn_sizing:           '-F' in vet_options
 			fn_inlining:         '-I' in vet_options
+			check_unsafe:        '-u' in vet_options || '-unsafe' in vet_options
+			fix_unsafe:          '-fix' in vet_options
+			check_module:        '-module' in vet_options
 		}
 	}
 	mut paths := cmdline.only_non_options(vet_options)
@@ -78,24 +98,17 @@ fn main() {
 			eprintln('File/folder ${path} does not exist')
 			continue
 		}
-		if os.is_file(path) {
-			vt.vet_file(path)
-		}
 		if os.is_dir(path) {
 			vt.vprintln("vetting folder: '${path}' ...")
-			overwrite_exclude := exclude_dirs.any(path.contains(it))
-			os.walk(path, fn [mut vt, overwrite_exclude] (p string) {
-				if p.ends_with('.v') || p.ends_with('.vv') {
-					if !overwrite_exclude {
-						for d in exclude_dirs {
-							if p.contains(d) {
-								return
-							}
-						}
-					}
+			walk_root := $if windows { path.replace('/', '\\') } $else { path }
+			root_prefix := walk_root.trim_right(os.path_separator) + os.path_separator
+			os.walk(path, fn [mut vt, root_prefix] (p string) {
+				if (p.ends_with('.v') || p.ends_with('.vv')) && !is_excluded_path(p, root_prefix) {
 					vt.vet_file(p)
 				}
 			})
+		} else {
+			vt.vet_file(path)
 		}
 	}
 	vt.vet_code_analyze()
@@ -123,25 +136,64 @@ fn main() {
 // vet_file vets the file read from `path`.
 fn (mut vt Vet) vet_file(path string) {
 	vt.file = path
-	mut prefs := pref.new_preferences()
-	prefs.is_fmt = true
-	// Keep every `$if` branch, like vfmt does, so that the vetted AST matches the
-	// source on every host. Otherwise the parser drops the branches for other
-	// platforms, and the lines of their multi-line strings are vetted as code.
-	prefs.preserve_comptime_conditionals = true
+	vt.opt.is_vfmt_off = false
 	vt.vprintln("vetting file '${path}'...")
 	vt.source = os.read_file(path) or { return }
+	prefs := vt.prefs or {
+		mut defaults := pref.new_preferences()
+		defaults.is_fmt = true
+		// Keep every `$if` branch, like vfmt does, so that the vetted AST matches the
+		// source on every host. Otherwise the parser drops the branches for other
+		// platforms, and the lines of their multi-line strings are vetted as code.
+		defaults.preserve_comptime_conditionals = true
+		vt.prefs = defaults
+		defaults
+	}
 	mut p := parser.Parser.new(prefs)
+	p.preload_source(path, vt.source)
 	vt.a = p.parse_file(path)
 	vt.mod = 'main'
 	vt.filtered_lines = {
 		.space_indent:   map[int]bool{}
 		.trailing_space: map[int]bool{}
 	}
+	// Only parsed comments can change the mode, not lookalikes in multiline strings.
+	mut vfmt_directives := map[int]bool{}
 	for comment in vt.a.comments {
 		start, end := vt.span_lines(comment.pos)
+		if comment.text.starts_with('// vfmt off') {
+			vfmt_directives[start] = true
+		} else if comment.text.starts_with('// vfmt on') {
+			vfmt_directives[start] = false
+		}
 		is_multi := vt.source[int(comment.pos.offset)..int(comment.pos.end)].starts_with('/*')
 		vt.filtered_lines.comments(is_multi, start, end)
+	}
+	vt.fn_attrs.clear()
+	vt.fn_lines.clear()
+	vt.inline_fns.clear()
+	// Use the parser's attribute text so brackets and blank lines inside a
+	// multiline string cannot be mistaken for declaration boundaries.
+	for id, source in vt.a.formatter_sources {
+		if !source.starts_with('@[') {
+			continue
+		}
+		directive := vt.a.nodes[id]
+		if directive.kind != .directive || !directive.value.starts_with('@attributes:') {
+			continue
+		}
+		decl_id := directive.value.all_after('@attributes:').int()
+		decl := vt.a.nodes[decl_id]
+		if decl.kind != .fn_decl {
+			continue
+		}
+		if vt.opt.fn_inlining && 'inline' in directive.generic_params() {
+			vt.inline_fns[decl_id] = true
+		}
+		if source.contains('\n') {
+			line, _ := vt.span_lines(decl.pos)
+			vt.fn_attrs[line] = source.split_into_lines()
+		}
 	}
 	vt.regex_vars = map[string]bool{}
 	vt.string_vars = map[string]bool{}
@@ -158,9 +210,17 @@ fn (mut vt Vet) vet_file(path string) {
 			vt.visit(child)
 		}
 	}
-	source_lines := os.read_lines(vt.file) or { []string{} }
+	source_lines := vt.source.split_into_lines()
 	for ln, line in source_lines {
+		if off := vfmt_directives[ln] {
+			if line.trim_space_left().starts_with('//') {
+				vt.opt.is_vfmt_off = off
+			}
+		}
 		vt.vet_line(source_lines, line, ln)
+	}
+	if vt.opt.check_unsafe {
+		vt.check_unsafe_blocks()
 	}
 }
 
@@ -169,16 +229,13 @@ fn (mut vt Vet) vet_line(lines []string, line string, lnumber int) {
 	if line == '' {
 		return
 	}
-	vt.vet_fn_documentation(lines, line, lnumber)
+	if lnumber in vt.fn_lines {
+		vt.vet_fn_documentation(lines, line, lnumber)
+	}
 	vt.vet_space_usage(line, lnumber)
 }
 
 fn (mut vt Vet) vet_space_usage(line string, lnumber int) {
-	if line.starts_with('// vfmt off') {
-		vt.opt.is_vfmt_off = true
-	} else if line.starts_with('// vfmt on') {
-		vt.opt.is_vfmt_off = false
-	}
 	if vt.opt.is_vfmt_off {
 		return
 	}
@@ -201,7 +258,7 @@ fn collect_tags(line string) []string {
 }
 
 fn ident_fn_name(line string) string {
-	mut fn_idx := line.index(' fn ') or { return '' }
+	mut fn_idx := if line.starts_with('fn ') { -1 } else { line.index(' fn ') or { return '' } }
 	if line.len < fn_idx + 5 {
 		return ''
 	}
@@ -238,11 +295,17 @@ fn (mut vt Vet) vet_fn_documentation(lines []string, line string, lnumber int) {
 		return
 	}
 	// Scan function declarations for missing documentation
-	mut line_above := lines[lnumber - 1] or { return }
+	mut line_above := lines[lnumber - 1] or { '' }
 	mut tags := []string{}
 	if !line_above.starts_with('//') {
 		mut grab := true
-		for j := lnumber - 1; j >= 0; j-- {
+		mut start := lnumber
+		if attrs := vt.fn_attrs[lnumber] {
+			if lnumber >= attrs.len && lines[lnumber - attrs.len..lnumber] == attrs {
+				start -= attrs.len
+			}
+		}
+		for j := start - 1; j >= 0; j-- {
 			prev_line := lines[j]
 			if prev_line.contains('}') { // We've looked back to the above scope, stop here
 				break
@@ -251,6 +314,8 @@ fn (mut vt Vet) vet_fn_documentation(lines []string, line string, lnumber int) {
 				continue
 			} else if prev_line.starts_with('//') { // Single-line comment
 				grab = false
+				break
+			} else {
 				break
 			}
 		}
@@ -288,6 +353,8 @@ fn (mut vt Vet) vet_fn_documentation(lines []string, line string, lnumber int) {
 			} else if prev_line.starts_with('@[') {
 				tags << collect_tags(prev_line)
 				continue
+			} else {
+				break
 			}
 		}
 		if grab {
@@ -300,6 +367,7 @@ fn (mut vt Vet) vet_fn_documentation(lines []string, line string, lnumber int) {
 fn (mut vt Vet) visit(id flat.NodeId) {
 	node := vt.a.node(id)
 	if node.kind == .fn_decl {
+		vt.fn_lines[vt.node_line(node) - 1] = true
 		old_fn := vt.analyze.cur_fn
 		old_regex_vars := vt.regex_vars.clone()
 		old_string_vars := vt.string_vars.clone()
@@ -528,22 +596,23 @@ fn (mut vt Vet) vet_empty_str(expr &flat.Node) {
 	}
 	left := vt.a.child_node(expr, 0)
 	right := vt.a.child_node(expr, 1)
-	op := flat_op_string(expr.op)
-	if name := vt.string_len_name(left) {
-		if right.kind == .int_literal && right.value == '0' && expr.op != .lt {
-			replacement_op := if expr.op == .gt { '!=' } else { op }
+	if right.kind == .int_literal && right.value in ['0', '1'] {
+		name := vt.string_len_name(left) or { return }
+		if right.value == '0' && expr.op in [.eq, .ne, .gt, .le] {
+			op := flat_op_string(expr.op)
+			replacement_op := if expr.op in [.gt, .ne] { '!=' } else { '==' }
 			vt.notice("Use `${name} ${replacement_op} ''` instead of `${name}.len ${op} 0`", vt.node_line(expr) - 1, .unknown)
-		} else if right.kind == .int_literal && right.value == '1' && expr.op == .lt {
-			vt.notice("Use `${name} == ''` instead of `${name}.len ${op} 1`", vt.node_line(expr) - 1, .unknown)
+		} else if right.value == '1' && expr.op == .lt {
+			vt.notice("Use `${name} == ''` instead of `${name}.len < 1`", vt.node_line(expr) - 1, .unknown)
 		}
-		return
-	}
-	if name := vt.string_len_name(right) {
-		if left.kind == .int_literal && left.value == '0' && expr.op != .gt {
-			replacement_op := if expr.op == .lt { '!=' } else { op }
+	} else if left.kind == .int_literal && left.value in ['0', '1'] {
+		name := vt.string_len_name(right) or { return }
+		if left.value == '0' && expr.op in [.eq, .ne, .lt, .ge] {
+			op := flat_op_string(expr.op)
+			replacement_op := if expr.op in [.lt, .ne] { '!=' } else { '==' }
 			vt.notice("Use `'' ${replacement_op} ${name}` instead of `0 ${op} ${name}.len`", vt.node_line(expr) - 1, .unknown)
-		} else if left.kind == .int_literal && left.value == '1' && expr.op == .gt {
-			vt.notice("Use `'' == ${name}` instead of `1 ${op} ${name}.len`", vt.node_line(expr) - 1, .unknown)
+		} else if left.value == '1' && expr.op == .gt {
+			vt.notice("Use `'' == ${name}` instead of `1 > ${name}.len`", vt.node_line(expr) - 1, .unknown)
 		}
 	}
 }
@@ -563,6 +632,8 @@ fn flat_op_string(op flat.Op) string {
 	return match op {
 		.lt { '<' }
 		.gt { '>' }
+		.le { '<=' }
+		.ge { '>=' }
 		.eq { '==' }
 		.ne { '!=' }
 		else { '${op}' }

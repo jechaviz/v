@@ -1,28 +1,6 @@
 import os
 import v.tempname
 
-const c_variadic_vexe = @VEXE
-const c_variadic_tests_dir = os.dir(@FILE)
-const c_variadic_v3_dir = os.dir(c_variadic_tests_dir)
-const c_variadic_vlib_dir = os.dir(c_variadic_v3_dir)
-const c_variadic_v3_src = os.join_path(c_variadic_v3_dir, 'v.v')
-
-const c_variadic_fixture_dir = os.join_path(os.vtmp_dir(), 'v3_c_variadic_fixtures_${tempname.unique_token()}')
-const c_variadic_compiler = os.join_path(c_variadic_fixture_dir, 'v3') + $if windows { '.exe' } $else { '' }
-
-fn testsuite_begin() {
-	os.mkdir_all(c_variadic_fixture_dir) or { panic(err) }
-	build :=
-		os.exec([c_variadic_vexe, '-gc', 'none', '-path',
-			'${c_variadic_vlib_dir}' + '|@vlib|@vmodules', '-o', c_variadic_compiler,
-			'${c_variadic_v3_src}'])
-	assert build.exit_code == 0, build.output
-}
-
-fn testsuite_end() {
-	os.rmdir_all(c_variadic_fixture_dir) or {}
-}
-
 fn c_variadic_call_lines(generated string, names []string) []string {
 	mut lines := []string{}
 	for line in generated.split_into_lines() {
@@ -36,8 +14,20 @@ fn c_variadic_call_lines(generated string, names []string) []string {
 	return lines
 }
 
-fn test_c_variadic_calls_emit_real_args_without_v_pack_array() {
-	src := os.join_path(c_variadic_fixture_dir, 'v3_c_variadic.v')
+const c_variadic_root = os.join_path(os.vtmp_dir(), 'v_c_variadic_${tempname.unique_token()}')
+
+fn testsuite_end() {
+	os.rmdir_all(c_variadic_root) or {}
+}
+
+// Build on first use so either test can run independently.
+fn c_variadic_binary() !string {
+	bin := os.join_path(c_variadic_root, 'v_c_variadic') + $if windows { '.exe' } $else { '' }
+	if os.is_file(bin) {
+		return bin
+	}
+	os.mkdir_all(c_variadic_root)!
+	src := os.join_path(c_variadic_root, 'v_c_variadic.v')
 	os.write_file(src, "module main
 
 import time
@@ -59,7 +49,22 @@ fn sum(xs ...int) int {
 	return total
 }
 
+type Small = u8
+type Floaty = f32
+
+fn sink(args ...voidptr) int {
+	return args.len
+}
+
+fn check_aliases() {
+	println(int_str(sink(Small(7), Floaty(1.5))))
+}
+
 fn main() {
+	if arguments().contains('alias') {
+		check_aliases()
+		return
+	}
 	C.printf(c'plain\\n')
 	C.printf(c'name=%s count=%d\\n', c'ok', 7)
 	C.fprintf(C.stderr, c'err=%d\\n', 9)
@@ -71,12 +76,14 @@ fn main() {
 	parsed := time.parse_iso8601('2026-07-17T17:03:15.000Z')!
 	println(int_str(parsed.year))
 }
-") or {
-		panic(err)
-	}
-	bin := os.join_path(c_variadic_fixture_dir, 'v3_c_variadic')
-	compile := os.exec([c_variadic_compiler, '-enable-globals', '${src}', '-b', 'c', '-o', bin])
+")!
+	compile := os.exec([@VEXE, '-enable-globals', src, '-b', 'c', '-o', bin])
 	assert compile.exit_code == 0, compile.output
+	return bin
+}
+
+fn test_c_variadic_calls_emit_real_args_without_v_pack_array() {
+	bin := c_variadic_binary()!
 	run := os.exec([bin])
 	assert run.exit_code == 0, run.output
 	assert run.output.contains('plain'), run.output
@@ -99,36 +106,22 @@ fn main() {
 	// address rather than `&a`/`&b` directly.
 	assert generated.contains('sscanf("12 34", "%d %d", &_cabi_out_val_'), generated
 	assert !generated.contains('sscanf("12 34", "%d %d", &a, &b);'), generated
-	assert generated.contains('__varargs_'), generated
+	assert generated.contains('sum(__varargs_'), generated
 }
 
 fn test_voidptr_variadic_alias_scalars_promote_before_boxing() {
-	src := os.join_path(c_variadic_fixture_dir, 'v3_c_variadic_alias.v')
-	os.write_file(src, 'module main
-
-type Small = u8
-type Floaty = f32
-
-fn sink(args ...voidptr) int {
-	return args.len
-}
-
-fn main() {
-	println(int_str(sink(Small(7), Floaty(1.5))))
-}
-') or {
-		panic(err)
-	}
-	bin := os.join_path(c_variadic_fixture_dir, 'v3_c_variadic_alias')
-	compile := os.exec([c_variadic_compiler, '${src}', '-b', 'c', '-o', bin])
-	assert compile.exit_code == 0, compile.output
-	run := os.exec([bin])
+	bin := c_variadic_binary()!
+	run := os.exec([bin, 'alias'])
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space() == '2', run.output
 
-	generated := os.read_file(bin + '.c') or { panic(err) }
-	assert generated.contains('i64 __vararg_storage_'), generated
-	assert generated.contains('double __vararg_storage_'), generated
-	assert !generated.contains('Small __vararg_storage_'), generated
-	assert !generated.contains('Floaty __vararg_storage_'), generated
+	generated := os.read_file(bin + '.c')!
+	_, definition := generated.split_once('\nvoid check_aliases(void) {') or {
+		panic('missing generated check_aliases function')
+	}
+	body := definition.all_before('\n}')
+	assert body.contains('i64 __vararg_storage_'), body
+	assert body.contains('double __vararg_storage_'), body
+	assert !body.contains('Small __vararg_storage_'), body
+	assert !body.contains('Floaty __vararg_storage_'), body
 }

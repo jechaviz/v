@@ -91,7 +91,7 @@ fn test_windows_stack_overflow_in_main_and_spawned_threads() ! {
 	for build_mode in ['normal', 'no_backtrace', 'parallel'] {
 		binary := os.join_path(dir, 'child_${build_mode}.exe')
 		// The test runner clears VFLAGS; keep child diagnostics on this compiler.
-		mut flags := [@VEXE, '-new-compiler', '-no-retry-compilation', '-nocache', '-cc', @CCOMPILER]
+		mut flags := [@VEXE, '-no-retry-compilation', '-nocache', '-cc', @CCOMPILER]
 		if build_mode == 'no_backtrace' {
 			flags << ['-d', 'no_backtrace']
 		} else if build_mode == 'parallel' {
@@ -102,10 +102,9 @@ fn test_windows_stack_overflow_in_main_and_spawned_threads() ! {
 		compile := os.exec(flags)
 		assert compile.exit_code == 0, '${build_mode}: ${compile.output}'
 		if build_mode == 'parallel' {
-			// The opaque helper header cannot prove split safety, so -parallel-cc
-			// falls back to one C unit while preserving runtime exception handling.
-			assert compile.output.contains('src.c'), compile.output
-			assert !compile.output.contains('unit_1.c'), compile.output
+			// V's own Windows headers have no shared state, and the helper header is included
+			// with `<>`, so the build is split. The exception handling must work across units.
+			assert compile.output.contains('unit_1.c'), compile.output
 		}
 		for mode in ['main', 'thread'] {
 			result := os.exec([binary, mode])

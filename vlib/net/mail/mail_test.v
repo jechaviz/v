@@ -112,6 +112,12 @@ fn test_mail_boundaries_match_whole_lines_and_ignore_preamble_epilogue() {
 	assert parsed.attachments.len == 0
 }
 
+fn assert_attachment_payload(data []u8, expected string) {
+	// Borrow the expected bytes only for this comparison, including any embedded NULs.
+	expected_bytes := unsafe { expected.str.vbytes(expected.len) }
+	assert data == expected_bytes
+}
+
 fn test_mail_binary_attachment_payload_is_preserved() {
 	payload := 'binary\x00\r\nbytes\rbare\nend'
 	raw := 'Content-Type: multipart/mixed; boundary="x"\r\n\r\n' +
@@ -120,7 +126,7 @@ fn test_mail_binary_attachment_payload_is_preserved() {
 		'Content-Transfer-Encoding: binary\r\n\r\n${payload}\r\n--x--\r\n'
 	parsed := parse(raw)!
 	assert parsed.attachments.len == 1
-	assert parsed.attachments[0].data == payload.bytes()
+	assert_attachment_payload(parsed.attachments[0].data, payload)
 }
 
 fn test_mail_encoding_rejects_header_injection_and_bad_boundaries() {
@@ -171,7 +177,7 @@ fn test_mail_mixed_body_uses_nested_alternatives() {
 fn test_mail_lf_headers_do_not_consume_binary_body_separator() {
 	payload := 'first\r\n\r\nlast'
 	parsed := parse('Content-Type: application/octet-stream\nContent-Disposition: attachment; filename="x"\nContent-Transfer-Encoding: binary\n\n${payload}')!
-	assert parsed.attachments[0].data == payload.bytes()
+	assert_attachment_payload(parsed.attachments[0].data, payload)
 }
 
 fn test_mail_multiline_base64_attachment_roundtrip() {
@@ -201,4 +207,30 @@ fn test_mail_headerless_multipart_parts_default_to_plain_text() {
 			'--x${newline}${newline}--x--${newline}'
 		assert parse(empty)!.text_body == ''
 	}
+}
+
+fn test_mail_preserves_additional_inline_text_parts() {
+	raw := 'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+		'--b\r\nContent-Type: text/plain\r\n\r\none\r\n' +
+		'--b\r\nContent-Type: text/html\r\n\r\n<p>one</p>\r\n' +
+		'--b\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\ndHdv\r\n' +
+		'--b\r\nContent-Type: text/html\r\nContent-Disposition: inline\r\n\r\n<p>two</p>\r\n' +
+		'--b--\r\n'
+	parsed := parse(raw)!
+	assert parsed.text_body == 'one'
+	assert parsed.html_body == '<p>one</p>'
+	assert parsed.attachments.len == 2
+	assert parsed.attachments[0].mime_type == 'text/plain'
+	assert parsed.attachments[0].data.bytestr() == 'two'
+	assert parsed.attachments[1].mime_type == 'text/html'
+	assert parsed.attachments[1].data.bytestr() == '<p>two</p>'
+}
+
+fn test_mail_empty_part_does_not_displace_nonempty_body() {
+	raw := 'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+		'--b\r\n\r\n--b\r\n\r\nbody\r\n--b\r\n\r\nfooter\r\n--b--\r\n'
+	parsed := parse(raw)!
+	assert parsed.text_body == 'body'
+	assert parsed.attachments.len == 1
+	assert parsed.attachments[0].data.bytestr() == 'footer'
 }

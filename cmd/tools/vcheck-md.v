@@ -6,8 +6,14 @@ module main
 import os
 import os.cmdline
 import rand
+import strings
 import term
+import time
 import v.help
+import v.pref
+import v.scanner
+import v.token
+import v.cmdexec
 import regex
 
 const too_long_line_length_example = 120
@@ -22,7 +28,27 @@ const non_option_args = cmdline.only_non_options(os.args[2..])
 const is_verbose = os.getenv('VERBOSE') != ''
 const vcheckfolder = os.join_path(os.vtmp_dir(), 'vcheck_${os.getpid()}')
 const should_autofix = os.getenv('VAUTOFIX') != '' || '-fix' in os.args
-const vexe = @VEXE
+// compile the examples, but run none of them
+const compile_only = '-compile-only' in os.args
+const vexe = os.getenv_opt('VEXE') or { @VEXE }
+const default_example_run_timeout_ms = i64(60_000)
+// how long an example that asserts may run, before it is killed and reported
+const example_run_timeout_ms = example_run_timeout()
+
+// example_run_timeout reads the limit from VCHECK_MD_RUN_TIMEOUT_MS. A value that is not a whole
+// number above 0 is refused: read as 0, it would mean that an example can run forever.
+fn example_run_timeout() i64 {
+	value := os.getenv('VCHECK_MD_RUN_TIMEOUT_MS').trim_space()
+	if value == '' || compile_only {
+		return default_example_run_timeout_ms
+	}
+	ms := value.i64()
+	if ms <= 0 || ms.str() != value {
+		eprintln('check-md: VCHECK_MD_RUN_TIMEOUT_MS must be a whole number of milliseconds above 0, not `${value}`')
+		exit(1)
+	}
+	return ms
+}
 
 struct CheckResult {
 pub mut:
@@ -97,8 +123,8 @@ fn main() {
 		}
 		real_path := os.real_path(file_path)
 		lines := os.read_lines(real_path) or {
-			println('"${file_path}" does not exist')
-			res.warnings++
+			eprintln('Could not read "${file_path}": ${err}')
+			res.errors++
 			continue
 		}
 		all_mdfiles << MDFile{
@@ -147,9 +173,9 @@ fn md_file_paths(dir string) MDPathScanResult {
 		if nfile.contains_any_substr(['/thirdparty/', 'CHANGELOG', '/testdata/']) {
 			continue
 		}
-		if skip_match := vcheckignore.skip_match(file) {
+		if skip_match := vcheckignore.skip_match(file.clone()) {
 			if is_verbose {
-				println('SKIP: ${vcheckignore.repo_relative_path(file)} (from ${vcheckignore.repo_relative_path(skip_match.ignore_file)}: ${skip_match.pattern})')
+				println('SKIP: ${vcheckignore.repo_relative_path(file.clone())} (from ${vcheckignore.repo_relative_path(skip_match.ignore_file)}: ${skip_match.pattern})')
 			}
 			skipped++
 			continue
@@ -175,7 +201,7 @@ fn find_repo_root(cwd string) string {
 		if os.exists(os.join_path(dir, '.git')) {
 			return dir
 		}
-		parent := os.dir(dir)
+		parent := os.dir(dir.clone())
 		if parent == dir || parent == '' {
 			return dir
 		}
@@ -184,9 +210,9 @@ fn find_repo_root(cwd string) string {
 	return dir
 }
 
-fn (ctx VCheckIgnoreContext) skip_match(file_path string) ?VCheckIgnoreMatch {
+fn (ctx &VCheckIgnoreContext) skip_match(file_path string) ?VCheckIgnoreMatch {
 	file := os.real_path(file_path).replace('\\', '/')
-	mut dir := os.dir(file)
+	mut dir := os.dir(file.clone())
 	repo_root := ctx.repo_root.replace('\\', '/')
 	for {
 		ignore_path := os.join_path(dir, '.vcheckignore')
@@ -197,8 +223,8 @@ fn (ctx VCheckIgnoreContext) skip_match(file_path string) ?VCheckIgnoreMatch {
 				if pattern == '' || pattern.starts_with('#') {
 					continue
 				}
-				if matches_vcheckignore_rule(file, VCheckIgnoreRule{
-					base_dir: dir
+				if matches_vcheckignore_rule(file.clone(), VCheckIgnoreRule{
+					base_dir: dir.clone()
 					pattern:  pattern
 				}) {
 					return VCheckIgnoreMatch{
@@ -211,7 +237,7 @@ fn (ctx VCheckIgnoreContext) skip_match(file_path string) ?VCheckIgnoreMatch {
 		if dir.replace('\\', '/') == repo_root {
 			break
 		}
-		parent := os.dir(dir)
+		parent := os.dir(dir.clone())
 		if parent == dir || parent == '' {
 			break
 		}
@@ -231,7 +257,7 @@ fn normalize_vcheckignore_line(line string) string {
 	return trimmed
 }
 
-fn (ctx VCheckIgnoreContext) repo_relative_path(file_path string) string {
+fn (ctx &VCheckIgnoreContext) repo_relative_path(file_path string) string {
 	file := os.real_path(file_path).replace('\\', '/')
 	root := ctx.repo_root.replace('\\', '/')
 	root_prefix := root + '/'
@@ -326,14 +352,10 @@ fn eline(file_path string, lnumber int, column int, message string) string {
 }
 
 const default_command = 'compile'
-// fence languages that begin with `v` but hold something other than V source
-const non_v_fence_languages = ['vml']
-
-// fence_language returns the first token of a code fence's info string.
-fn fence_language(line string) string {
-	fields := line.replace('```', '').fields()
-	return if fields.len > 0 { fields[0] } else { '' }
-}
+// keywords that change how an example is checked, without being a check themselves
+const example_modifiers = ['nofmt', 'norun']
+const formatted_commands = ['compile', 'cgen', 'globals', 'meta', 'live', 'shared', 'failcompile',
+	'oksyntax', 'okfmt']
 
 struct VCodeExample {
 mut:
@@ -353,12 +375,13 @@ struct MDFile {
 	path                   string
 	skip_line_length_check bool
 mut:
-	idx      int
-	nfiles   int
-	lines    []string
-	examples []VCodeExample
-	current  VCodeExample
-	state    MDFileParserState = .markdown
+	idx       int
+	nfiles    int
+	lines     []string
+	examples  []VCodeExample
+	current   VCodeExample
+	state     MDFileParserState = .markdown
+	fence_len int
 
 	oks      int
 	warnings int
@@ -382,7 +405,7 @@ struct CheckResultContext {
 fn (mut f MDFile) wcheck(actual int, limit int, ctx CheckResultContext, msg_template string) {
 	if actual > limit {
 		final := msg_template.replace('@', limit.str()) + ', actual: ' + actual.str()
-		wprintln(wline(ctx.path, ctx.line_number, ctx.line.len, final))
+		wprintln(wline(ctx.path, ctx.line_number, ctx.line.runes().len, final))
 		wprintln(ctx.line)
 		wprintln(ftext('-'.repeat(limit) + '^', term.gray))
 		f.warnings++
@@ -392,7 +415,7 @@ fn (mut f MDFile) wcheck(actual int, limit int, ctx CheckResultContext, msg_temp
 fn (mut f MDFile) echeck(actual int, limit int, ctx CheckResultContext, msg_template string) {
 	if actual > limit {
 		final := msg_template.replace('@', limit.str()) + ', actual: ' + actual.str()
-		eprintln(eline(ctx.path, ctx.line_number, ctx.line.len, final))
+		eprintln(eline(ctx.path, ctx.line_number, ctx.line.runes().len, final))
 		eprintln(ctx.line)
 		eprintln(ftext('-'.repeat(limit) + '^', term.gray))
 		f.errors++
@@ -404,24 +427,24 @@ fn (mut f MDFile) check() CheckResult {
 	for j, line in f.lines {
 		// f.progress('line: ${j}')
 		if !f.skip_line_length_check {
-			ctx := CheckResultContext{f.path, j, line}
+			ctx := CheckResultContext{f.path.clone(), j, line.clone()}
 			if f.state == .vexample {
-				f.wcheck(line.len, too_long_line_length_example, ctx, 'example lines must be less than @ characters')
+				f.wcheck(line.runes().len, too_long_line_length_example, ctx, 'example lines must be less than @ characters')
 			} else if f.state == .codeblock {
-				f.wcheck(line.len, too_long_line_length_codeblock, ctx, 'code lines must be less than @ characters')
+				f.wcheck(line.runes().len, too_long_line_length_codeblock, ctx, 'code lines must be less than @ characters')
 			} else if line.starts_with('|') {
-				f.wcheck(line.len, too_long_line_length_table, ctx, 'table lines must be less than @ characters')
+				f.wcheck(line.runes().len, too_long_line_length_table, ctx, 'table lines must be less than @ characters')
 			} else if line.contains('http') {
 				// vfmt off
-				f.wcheck(line.all_after('https').len, too_long_line_length_link, ctx,	'link lines must be less than @ characters')
+				f.wcheck(line.all_after('https').runes().len, too_long_line_length_link, ctx,	'link lines must be less than @ characters')
 				// vfmt on
 			} else {
-				f.echeck(line.len, too_long_line_length_other, ctx, 'must be less than @ characters')
+				f.echeck(line.runes().len, too_long_line_length_other, ctx, 'must be less than @ characters')
 			}
 		}
 		if f.state == .markdown {
-			anchor_data.add_links(j, line)
-			anchor_data.add_link_targets(j, line)
+			anchor_data.add_links(j, line.clone())
+			anchor_data.add_link_targets(j, line.clone())
 		}
 
 		f.parse_line(j, line)
@@ -440,44 +463,42 @@ fn (mut f MDFile) check() CheckResult {
 }
 
 fn (mut f MDFile) parse_line(lnumber int, line string) {
-	// Only the first word of a fence info string names the language; anything after it
-	// (e.g. `title=example`) is metadata and must not affect the decision.
-	if line.starts_with('```v') && fence_language(line) !in non_v_fence_languages {
-		if f.state == .markdown {
-			f.state = .vexample
-			mut command := line.replace('```v', '').trim_space()
-			if command == '' {
-				command = default_command
-			} else if command == 'nofmt' {
-				command += ' ${default_command}'
-			}
-			f.current = VCodeExample{
-				sline:   lnumber
-				command: command
-			}
+	mut ticks := 0
+	for ticks < line.len && line[ticks] == `\`` {
+		ticks++
+	}
+	if f.state == .markdown {
+		if ticks < 3 {
+			return
+		}
+		f.fence_len = ticks
+		info := line[ticks..].trim_space()
+		fields := info.fields()
+		if fields.len == 0 || fields[0] != 'v' {
+			f.state = .codeblock
+			return
+		}
+		f.state = .vexample
+		mut command := info[1..].trim_space()
+		if command == '' {
+			command = default_command
+		} else if command.fields().all(it in example_modifiers) {
+			command += ' ${default_command}'
+		}
+		f.current = VCodeExample{
+			sline:   lnumber
+			command: command
 		}
 		return
 	}
-	if line.starts_with('```') {
-		match f.state {
-			.vexample {
-				f.state = .markdown
-				f.current.eline = lnumber
-				f.examples << f.current
-				f.current = VCodeExample{}
-				return
-			}
-			.codeblock {
-				f.state = .markdown
-				return
-			}
-			.markdown {
-				f.state = .codeblock
-				return
-			}
+	if ticks >= f.fence_len && line[ticks..].trim_space() == '' {
+		if f.state == .vexample {
+			f.current.eline = lnumber
+			f.examples << f.current
+			f.current = VCodeExample{}
 		}
-	}
-	if f.state == .vexample {
+		f.state = .markdown
+	} else if f.state == .vexample {
 		f.current.text << line
 	}
 }
@@ -501,8 +522,9 @@ struct AnchorLink {
 
 struct AnchorData {
 mut:
-	links   map[string][]AnchorLink
-	anchors map[string][]AnchorTarget
+	links            map[string][]AnchorLink
+	anchors          map[string][]AnchorTarget
+	heading_suffixes map[string]int
 }
 
 fn (mut ad AnchorData) add_links(line_number int, line string) {
@@ -511,8 +533,8 @@ fn (mut ad AnchorData) add_links(line_number int, line string) {
 	res := re.find_all_str(line)
 
 	for elem in res {
-		re.match_string(elem)
-		link := re.get_group_by_name(elem, 'link')
+		re.match_string(elem.clone())
+		link := re.get_group_by_name(elem.clone(), 'link')
 		if link !in ad.links {
 			ad.links[link] = []AnchorLink{}
 		}
@@ -527,7 +549,13 @@ fn (mut ad AnchorData) add_link_targets(line_number int, line string) {
 	if line.trim_space().starts_with('#') {
 		if headline_start_pos := line.index(' ') {
 			headline := line.substr(headline_start_pos + 1, line.len)
-			link := create_ref_link(headline)
+			base := create_ref_link(headline.clone())
+			mut link := base.clone()
+			for (link in ad.heading_suffixes) {
+				ad.heading_suffixes[base]++
+				link = '${base}-${ad.heading_suffixes[base]}'
+			}
+			ad.heading_suffixes[link] = 0
 			if link !in ad.anchors {
 				ad.anchors[link] = []AnchorTarget{}
 			}
@@ -543,8 +571,8 @@ fn (mut ad AnchorData) add_link_targets(line_number int, line string) {
 		res := re.find_all_str(line)
 
 		for elem in res {
-			re.match_string(elem)
-			link := re.get_group_by_name(elem, 'link')
+			re.match_string(elem.clone())
+			link := re.get_group_by_name(elem.clone(), 'link')
 			if link !in ad.anchors {
 				ad.anchors[link] = []AnchorTarget{}
 			}
@@ -560,7 +588,7 @@ fn (mut f MDFile) check_link_target_match(ad AnchorData) {
 	mut found_error_warning := false
 	for link, linkdata in ad.links {
 		if link in ad.anchors {
-			checked_headlines << link
+			checked_headlines << link.clone()
 			if ad.anchors[link].len > 1 {
 				found_error_warning = true
 				f.errors++
@@ -605,7 +633,37 @@ fn (mut f MDFile) check_link_target_match(ad AnchorData) {
 // https://github.com/aheissenberger/vlang-markdown-module/blob/master/test.md
 fn create_ref_link(s string) string {
 	mut result := ''
-	for c in s.trim_space() {
+	heading := s.trim_space()
+	mut label := false
+	mut code_ticks := 0
+	mut skip_until := 0
+	for i, c in heading {
+		if i < skip_until {
+			continue
+		}
+		if c == `\`` {
+			skip_until = i + 1
+			for skip_until < heading.len && heading[skip_until] == `\`` {
+				skip_until++
+			}
+			ticks := skip_until - i
+			if code_ticks == 0 {
+				code_ticks = ticks
+			} else if code_ticks == ticks {
+				code_ticks = 0
+			}
+		} else if code_ticks == 0 && c == `[` {
+			label = true
+		} else if code_ticks == 0 && label && c == `]` {
+			label = false
+			// Keep the link text but omit the destination, including balanced parentheses.
+			if i + 1 < heading.len && heading[i + 1] == `(` {
+				dest := strings.find_between_pair_u8(heading[i + 1..], `(`, `)`)
+				if dest.len > 0 {
+					skip_until = i + dest.len + 3
+				}
+			}
+		}
 		result += match c {
 			`a`...`z`, `0`...`9` {
 				c.ascii_str()
@@ -651,6 +709,32 @@ fn silent_cmdexecute(cmd string) int {
 	return res.exit_code
 }
 
+// example_has_assert skips comments and string contents, including multiline text.
+fn example_has_assert(source string) bool {
+	if !source.contains('assert') {
+		return false
+	}
+	mut files := token.FileSet.new()
+	file := files.add_file('example.v', source.len)
+	mut scan := scanner.new_scanner(pref.new_preferences(), .normal)
+	scan.init(file, source)
+	for {
+		match scan.scan() {
+			.key_assert { return true }
+			.eof { return false }
+			else {}
+		}
+	}
+	return false
+}
+
+// run_example runs a compiled example in the folder of the check, with an empty stdin, and
+// kills it after example_run_timeout_ms, so an example that never ends fails instead of hanging.
+fn run_example(efile string) os.Result {
+	verbose_println(efile)
+	return cmdexec.run_in_with_timeout(efile, []string{}, vcheckfolder, example_run_timeout_ms)
+}
+
 fn get_fmt_exit_code(vfile string, vexe string) int {
 	return silent_cmdexecute('${os.quoted_path(vexe)} fmt -verify ${os.quoted_path(vfile)}')
 }
@@ -672,12 +756,21 @@ fn (mut f MDFile) check_examples() {
 		// eprintln('>>> checking example ${vfile} ...')
 		vcontent := e.text.join('\n') + '\n'
 		os.write_file(vfile, vcontent) or { panic(err) }
-		mut acommands := e.command.split(' ')
-		nofmt := 'nofmt' in acommands
+		mut acommands := e.command.fields()
+		mut fmt_res := 0
+		if 'nofmt' !in acommands && acommands.any(it in formatted_commands) {
+			fmt_res = get_fmt_exit_code(vfile, vexe)
+			if fmt_res != 0 {
+				f.ferrors++
+			}
+		}
+		should_run := !compile_only && 'norun' !in acommands
 		for command in acommands {
+			if command in example_modifiers {
+				// they change how the other keywords are checked, and are no check themselves
+				continue
+			}
 			f.progress('OK: ${f.oks:3}, W: ${f.warnings:2}, E: ${f.errors:2}, F: ${f.ferrors:2}, ex. ${eidx + 1:3}/${f.examples.len:-3}, from line ${e.sline:4} to line ${e.eline:-4} of ${f.lines.len:-4}, command: ${command:12s}')
-			fmt_res := if nofmt { 0 } else { get_fmt_exit_code(vfile, vexe) }
-			f.ferrors += fmt_res
 			match command {
 				'compile' {
 					res :=
@@ -695,6 +788,31 @@ fn (mut f MDFile) check_examples() {
 						should_cleanup_vfile = false
 						f.errors++
 						continue
+					}
+					if should_run && example_has_assert(vcontent) {
+						// The example makes a claim with `assert`; a claim that is only
+						// compiled can stop being true without anyone noticing.
+						if !os.exists(efile) {
+							eprintln(eline(f.path, e.sline, 0, 'example has an `assert`, but compiling it produced no executable to run; use `-compile-only` for a build that cannot run here'))
+							eprintln(vcontent)
+							should_cleanup_vfile = false
+							f.errors++
+							continue
+						}
+						run_time := time.new_stopwatch()
+						run_res := run_example(efile)
+						if run_res.exit_code != 0 {
+							if run_time.elapsed().milliseconds() >= example_run_timeout_ms {
+								eprintln(eline(f.path, e.sline, 0, 'example compiled, but did not finish within ${example_run_timeout_ms} ms when it was run, and was stopped (VCHECK_MD_RUN_TIMEOUT_MS changes the limit); if it cannot be run by the check, mark it `v norun`'))
+							} else {
+								eprintln(eline(f.path, e.sline, 0, 'example compiled, but failed when it was run (exit code ${run_res.exit_code}); if it cannot be run by the check, mark it `v norun`'))
+							}
+							eprint(run_res.output)
+							eprintln(vcontent)
+							should_cleanup_vfile = false
+							f.errors++
+							continue
+						}
 					}
 					f.oks++
 				}
@@ -723,6 +841,25 @@ fn (mut f MDFile) check_examples() {
 					if res != 0 || fmt_res != 0 {
 						if res != 0 {
 							eprintln(eline(f.path, e.sline, 0, '`example failed to compile with -enable-globals'))
+						}
+						f.report_not_formatted_example_if_needed(e, fmt_res, vfile) or {
+							unsafe {
+								goto recheck_all_examples
+							}
+						}
+						eprintln(vcontent)
+						should_cleanup_vfile = false
+						f.errors++
+						continue
+					}
+					f.oks++
+				}
+				'meta' {
+					res :=
+						cmdexecute('${os.quoted_path(vexe)} -w -Wfatal-errors -o ${os.quoted_path(efile)} ${os.quoted_path(vfile)}')
+					if res != 0 || fmt_res != 0 {
+						if res != 0 {
+							eprintln(eline(f.path, e.sline, 0, 'example failed to compile'))
 						}
 						f.report_not_formatted_example_if_needed(e, fmt_res, vfile) or {
 							unsafe {
@@ -838,15 +975,13 @@ fn (mut f MDFile) check_examples() {
 					}
 					f.oks++
 				}
-				'nofmt' {}
 				// mark the example as playable inside docs
 				'play' {}
 				// same as play, but run example as a test
 				'play-test' {}
-				// when ```vmod
 				'mod' {}
 				else {
-					eprintln(eline(f.path, e.sline, 0, 'unrecognized command: "${command}", use one of: wip/ignore/compile/failcompile/okfmt/nofmt/oksyntax/badsyntax/cgen/globals/live/shared'))
+					eprintln(eline(f.path, e.sline, 0, 'unrecognized command: "${command}", use one of: wip/ignore/compile/failcompile/okfmt/nofmt/norun/oksyntax/badsyntax/cgen/globals/live/meta/shared'))
 					should_cleanup_vfile = false
 					f.errors++
 				}
@@ -894,26 +1029,48 @@ struct ExampleWasRewritten {
 	Error
 }
 
-fn (mut f MDFile) autofix_example(e VCodeExample, vfile string) ! {
+fn (mut f MDFile) autofix_example(e &VCodeExample, vfile string) ! {
 	eprintln('>>> AUTOFIXING f.path: ${f.path} | e.sline: ${e.sline} | vfile: ${vfile}')
 	res := cmdexecute('${os.quoted_path(vexe)} fmt -w ${os.quoted_path(vfile)}')
 	if res != 0 {
 		return error('could not autoformat the example')
 	}
 	formatted_content_lines := os.read_lines(vfile) or { return }
-	mut new_lines := []string{}
-	new_lines << f.lines#[0..e.sline + 1]
-	new_lines << formatted_content_lines
-	new_lines << f.lines#[e.eline..]
-	f.update_examples(new_lines)!
+	// Preserve untouched lines verbatim, including the final newline if present.
+	raw := os.read_file(f.path)!
+	mut pos := 0
+	mut start := 0
+	mut newline := ''
+	for i in 0 .. e.eline {
+		pos += f.lines[i].len
+		if pos >= raw.len || raw[pos] !in [`\r`, `\n`] {
+			return error('Markdown line boundaries changed')
+		}
+		end := if raw[pos] == `\r` && pos + 1 < raw.len && raw[pos + 1] == `\n` {
+			pos + 2
+		} else {
+			pos + 1
+		}
+		if i == e.sline {
+			newline = raw[pos..end]
+			start = end
+		}
+		pos = end
+	}
+	replacement := if formatted_content_lines.len == 0 {
+		''
+	} else {
+		formatted_content_lines.join(newline) + newline
+	}
+	f.update_examples(raw[..start] + replacement + raw[pos..])!
 	os.rm(vfile) or {}
 	f.examples = f.examples.filter(it.sline >= e.sline)
 	return ExampleWasRewritten{}
 }
 
-fn (mut f MDFile) update_examples(new_lines []string) ! {
-	os.write_file(f.path, new_lines.join('\n'))!
-	f.lines = new_lines
+fn (mut f MDFile) update_examples(contents string) ! {
+	os.write_file(f.path, contents)!
+	f.lines = contents.split_into_lines()
 	f.examples = []
 	f.current = VCodeExample{}
 	f.state = .markdown

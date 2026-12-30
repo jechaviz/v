@@ -3,6 +3,52 @@
 // that can be found in the LICENSE file.
 module markdown
 
+fn test_typographic_quotes_use_both_neighboring_runes() {
+	assert smart_punctuate('("...hello")') == '(“…hello”)'
+	assert to_html('She said "Hello."', typographer: true).contains('She said “Hello.”')
+	assert to_html("voilà's", typographer: true).contains('voilà’s')
+	assert smart_punctuate('("hello!")') == '(“hello!”)'
+	assert smart_punctuate('你好 "世界"') == '你好 “世界”'
+}
+
+fn test_uri_autolinks_keep_schemes_and_bare_links_need_payloads() {
+	assert to_html('<sip:user@example.com>').contains('href="sip:user@example.com"')
+	assert to_html('<user@example.com>').contains('href="mailto:user@example.com"')
+	for scheme in ['http://', 'https://', 'ftp://', 'mailto:'] {
+		assert !to_html('prefix ${scheme} here', linkify: true).contains('<a ')
+		assert !to_html('prefix ${scheme}.', linkify: true).contains('<a ')
+	}
+	assert to_html('http://example.com', linkify: true).contains('href="http://example.com"')
+}
+
+fn test_unindented_blocks_after_list_items() {
+	assert to_html('- item\n> quote').contains('</ul>\n<blockquote>')
+	assert to_html('- item\n~~~\ncode\n~~~\n\nafter').contains('</ul>\n<pre><code>code\n</code></pre>\n<p>after</p>')
+	assert to_html('- see issue\n#123 for more').contains('<li>see issue\n#123 for more</li>')
+}
+
+fn test_definition_colon_requires_whitespace() {
+	html := to_html('Term\n: description\n:smile: thanks', definition_list: true)
+	assert html.contains('</dl>\n<p>:smile: thanks</p>'), html
+	assert to_html('Good work\n:smile: thanks', definition_list: true) == '<p>Good work\n:smile: thanks</p>\n'
+	assert to_html('Term\n: description', definition_list: true).contains('<dl>')
+}
+
+fn test_text_content_keeps_unexpanded_blocks_and_image_breaks() {
+	mut md := Markdown.new(Options{})
+	doc := md.parse('# Title\n\nSome text')
+	assert doc.text_content() == 'TitleSome text'
+	mut defs := Markdown.new(Options{ definition_list: true })
+	assert defs.parse('Term\n: description').text_content() == 'Termdescription'
+	assert to_html('![red\ncar](car.png)').contains('alt="red car"')
+	assert to_html('![red  \ncar](car.png)').contains('alt="red car"')
+}
+
+fn test_plaintext_zero_start_is_not_a_bullet() {
+	assert to_plaintext('0. zero\n1. one').trim_space() == '0. zero\n1. one'
+	assert to_plaintext('- zero\n- one').trim_space() == '- zero\n- one'
+}
+
 fn test_to_html_heading() {
 	assert to_html('# Hello') == '<h1>Hello</h1>\n'
 	assert to_html('## World') == '<h2>World</h2>\n'
@@ -143,6 +189,20 @@ fn test_gfm_table_header_uses_th_cells() {
 	assert html.contains('<th>b</th>')
 }
 
+fn test_table_final_escaped_pipe_is_cell_content() {
+	src := 'x | y\n--- | ---\na | b \\|'
+	html := to_html(src, tables: true)
+	assert html.contains('<td>b |</td>')
+}
+
+fn test_table_trailing_pipe_escapes() {
+	assert split_table_cells(r'|a|b\|  ') == ['a', 'b|']
+	assert split_table_cells(r'a|b\||') == ['a', 'b|']
+	assert split_table_cells(r'a|b\\|') == ['a', r'b\\']
+	assert split_table_cells(r'a|b\\\|') == ['a', r'b\\|']
+	assert split_table_cells('|a||') == ['a', '']
+}
+
 fn test_emphasis_underscore_intraword_does_not_emphasize() {
 	assert to_html('foo_bar_baz') == '<p>foo_bar_baz</p>\n'
 	assert to_html('foo_bar_') == '<p>foo_bar_</p>\n'
@@ -260,9 +320,10 @@ fn test_footnote_definition_inside_list_item_is_preserved() {
 	src := '- item[^note]\n\n  [^note]: footnote in list\n\noutside[^note]'
 	html := to_html(src, footnotes: true)
 	assert html.contains('item<sup><a href="#fn-note" id="fnref-note">1</a></sup>')
-	assert html.contains('outside<sup><a href="#fn-note" id="fnref-note">1</a></sup>')
+	assert html.contains('outside<sup><a href="#fn-note" id="fnref-note-2">1</a></sup>')
 	assert html.contains('<li id="fn-note">footnote in list')
-	assert html.contains('<a href="#fnref-note">&#x21A9;</a></li>')
+	assert html.contains('<a href="#fnref-note">&#x21A9;</a>')
+	assert html.contains('<a href="#fnref-note-2">&#x21A9;</a></li>')
 }
 
 fn test_footnote_definition_inside_blockquote_is_preserved() {
@@ -360,6 +421,9 @@ fn test_to_plaintext_blockquote_footnotes_share_global_order() {
 	assert text.contains('[1] note body')
 }
 
+const test_list_indents = [' ', '  ', '   ']!
+const test_bullet_markers = ['-', '*', '+']!
+
 fn test_indented_list_item_is_not_nested() {
 	// an indented list item is still one item: the marker must be matched
 	// after the item's own indentation, not re-parsed as a nested list.
@@ -367,8 +431,8 @@ fn test_indented_list_item_is_not_nested() {
 	assert to_html('  - item') == '<ul>\n<li>item</li>\n</ul>\n'
 	assert to_html('  1. item') == '<ol>\n<li>item</li>\n</ol>\n'
 	assert to_html('- item') == '<ul>\n<li>item</li>\n</ul>\n'
-	for spaces in [' ', '  ', '   '] {
-		for marker in ['-', '*', '+'] {
+	for spaces in test_list_indents {
+		for marker in test_bullet_markers {
 			assert to_html('${spaces}${marker} item') == '<ul>\n<li>item</li>\n</ul>\n'
 		}
 		assert to_html('${spaces}1) item') == '<ol>\n<li>item</li>\n</ol>\n'
@@ -376,6 +440,19 @@ fn test_indented_list_item_is_not_nested() {
 	assert to_html('  - first\n    second') == '<ul>\n<li>first\nsecond</li>\n</ul>\n'
 	// A tight list emits a newline between its paragraph and nested list.
 	assert to_html('  - outer\n    - inner') == '<ul>\n<li>outer\n<ul>\n<li>inner</li>\n</ul>\n</li>\n</ul>\n'
+}
+
+fn test_line_that_starts_with_inline_code_in_three_backticks_continues_a_block() {
+	// The info string of a backtick fence cannot contain a backtick.
+	line := '```x``` y'
+	assert to_html('a\n${line}\nb') == '<p>a\n<code>x</code> y\nb</p>\n'
+	assert to_html('1. a\n${line}\nb\n2. c') == '<ol>\n<li>a\n<code>x</code> y\nb</li>\n<li>c</li>\n</ol>\n'
+	assert to_html('> a\n${line}\nb') == '<blockquote>\n<p>a\n<code>x</code> y\nb</p>\n</blockquote>\n'
+	assert to_html('- ${line}\n\n  b') == '<ul>\n<li>\n<p><code>x</code> y</p>\n<p>b</p>\n</li>\n</ul>\n'
+	table := to_html('| a | b |\n|---|---|\n${line} | 2', tables: true)
+	assert table.contains('<tr>\n<td><code>x</code> y</td>\n<td>2</td>\n</tr>'), table
+	// That of a tilde fence can.
+	assert to_html('a\n~~~ x`y`\nb\n~~~') == '<p>a</p>\n<pre><code class="language-x`y`">b\n</code></pre>\n'
 }
 
 fn test_expand_tabs_preserves_interior_tabs() {
@@ -393,11 +470,14 @@ fn test_expand_tabs_preserves_interior_tabs() {
 }
 
 fn test_fenced_code_preserves_literal_tabs() {
-	// a tab inside a code line is literal content and must survive byte
-	// for byte; only leading tabs expand (see test_expand_tabs_...).
 	html := to_html('```\na\tb\n```\n')
 	assert html.contains('a\tb')
 	assert to_html('    a\tb\n').contains('a\tb')
+	assert to_html('```make\nall:\n\techo hi\n```').contains('all:\n\techo hi\n')
+	// Remove two columns, preserving each tab beyond the opening fence's indent.
+	assert to_html('  ~~~\n  \tx\n\t\ty\n  ~~~') == '<pre><code>\tx\n  \ty\n</code></pre>\n'
+	// A tab puts this apparent closing fence at column four.
+	assert to_html('~~~\n\t~~~\n~~~') == '<pre><code>\t~~~\n</code></pre>\n'
 }
 
 fn test_linkify_leaves_out_a_closing_parenthesis_that_is_not_part_of_the_url() {
@@ -425,4 +505,769 @@ fn test_linkify_follows_the_gfm_boundaries_of_a_url() {
 	// Trailing emphasis markers are not part of the URL.
 	assert md.convert('*https://vlang.io*') == '<p><em><a href="https://vlang.io">https://vlang.io</a></em></p>\n'
 	assert md.convert('see https://vlang.io: it') == '<p>see <a href="https://vlang.io">https://vlang.io</a>: it</p>\n'
+}
+
+const test_invalid_unicode_entities = ['&#0;', '&#x0;', '&#55296;', '&#xDFFF;', '&#1114112;',
+	'&#9999999;', '&#x110000;', '&#xFFFFFF;']!
+
+fn test_numeric_entities_replace_invalid_unicode_values() {
+	for source in test_invalid_unicode_entities {
+		assert to_html(source) == '<p>�</p>\n', source
+	}
+	assert to_html('&#1114111; &#x10FFFF;') == '<p>${rune(0x10ffff)} ${rune(0x10ffff)}</p>\n'
+	assert to_html('&#0000065; &#x000041; &#X000041;') == '<p>A A A</p>\n'
+}
+
+const test_malformed_numeric_entities = ['&#00000065;', '&#11141110;', '&#x0000041;', '&#x1000000;',
+	'&#;', '&#x;', '&#-1;', '&#+65;', '&#xG;', '&#12z;', '&# 65;', '&#65', '&#x41']!
+
+fn test_numeric_entity_digit_limits_and_malformed_controls() {
+	for source in test_malformed_numeric_entities {
+		assert to_html(source) == '<p>${source.replace('&', '&amp;')}</p>\n', source
+	}
+}
+
+const test_valid_uri_schemes = ['ab:', 'http:', 'a+.-:', 'abcdefghijklmnopqrstuvwxyzabcdef:']!
+const test_invalid_uri_schemes = ['a:', 'abcdefghijklmnopqrstuvwxyzabcdefg:', '1a:', 'a_:', ':']!
+
+fn test_uri_autolinks_allow_empty_payload_and_validate_schemes() {
+	for source in test_valid_uri_schemes {
+		assert to_html('<${source}>') == '<p><a href="${source}">${source}</a></p>\n', source
+	}
+	for source in test_invalid_uri_schemes {
+		assert to_html('<${source}>') == '<p>&lt;${source}&gt;</p>\n', source
+	}
+}
+
+const test_autolink_controls = [u8(1), u8(11), u8(31), u8(127)]!
+
+fn test_uri_autolinks_reject_ascii_controls() {
+	for c in 0 .. 33 {
+		assert try_autolink('<ab:${u8(c).ascii_str()}payload>') == -1, c.str()
+	}
+	assert try_autolink('<ab:${u8(127).ascii_str()}payload>') == -1
+	for c in test_autolink_controls {
+		control := c.ascii_str()
+		assert to_html('<ab:${control}payload>') == '<p>&lt;ab:${control}payload&gt;</p>\n'
+	}
+	assert to_html('<ab:foo>') == '<p><a href="ab:foo">ab:foo</a></p>\n'
+}
+
+fn highlight_for_renderer_hook_test(lang string, code string) string {
+	return '<b>${lang}:${code}</b>'
+}
+
+fn resolve_for_renderer_hook_test(base string, url string) string {
+	return '${base}/${url}'
+}
+
+fn test_renderer_code_highlighter_preserves_commonmark_block_boundaries() {
+	mut r := HTMLRenderer{
+		code_highlighter: highlight_for_renderer_hook_test
+	}
+	assert render('- first\n  ```v ignored\n  <&\n  ```', mut r) == '<ul>\n<li>first\n<pre><code class="language-v"><b>v:<&\n</b></code></pre>\n</li>\n</ul>\n'
+	assert render('    <&', mut r) == '<pre><code><b>:<&\n</b></code></pre>\n'
+	assert render('```\ntext\n```', mut r) == '<pre><code><b>:text\n</b></code></pre>\n'
+}
+
+fn test_renderer_link_resolver_preserves_commonmark_image_alt_text() {
+	mut r := HTMLRenderer{
+		link_base:     '/docs'
+		link_resolver: resolve_for_renderer_hook_test
+	}
+	assert render('![*label* <https://example.com>](image.png "Title")', mut r) == '<p><img src="/docs/image.png" alt="label https://example.com" title="Title"></p>\n'
+	assert render('[link](other.md)', mut r) == '<p><a href="/docs/other.md">link</a></p>\n'
+}
+
+// Coverage for the `x/markdown` surface that `markdown_test.v` leaves out:
+// the `Markdown` processor entry points (`convert`, `convert_plaintext`,
+// `parse`), the AST walkers (`walk`, `new_node`, `append_child`,
+// `text_content`), the `HTMLRenderer` entry point, `parse_inline` and the
+// `Extension.extend` interface itself.
+//
+// `markdown_test.v` drives everything through `to_html`, which builds and
+// throws away a processor internally. These tests build one and reuse it, use
+// `parse` to reach the tree, and reach the two members that are unreachable
+// from outside the module: `HTMLRenderer.render`, and `parse_inline`, whose
+// `ref_map` parameter has an unexported type.
+//
+// Every value below was read off the running library. There is no clock, no
+// file and no network: the inputs are literals and the outputs are HTML or
+// plain text.
+
+const heading_doc = '# Hi\n\nWorld'
+
+// WalkRecorder accumulates the nodes `walk` visits, and can stop the walk.
+// `walk` takes a plain `fn` value, and a `fn [mut x]` closure captures a *copy*
+// in this compiler — the same limitation `vlib/arrays/arrays_test.v` works
+// around with a pointer — so the state lives on a heap receiver and `visit` is
+// passed as a method value.
+@[heap]
+struct WalkRecorder {
+mut:
+	kinds []NodeKind
+	stop  ?NodeKind
+}
+
+// visit records `n` and returns false once the node named by `stop` is seen.
+fn (mut w WalkRecorder) visit(n &Node) bool {
+	w.kinds << n.kind
+	if kind := w.stop {
+		if n.kind == kind {
+			return false
+		}
+	}
+	return true
+}
+
+fn new_markdown() Markdown {
+	return Markdown.new(Options{})
+}
+
+fn collect_kinds(doc &Node) []NodeKind {
+	mut recorder := &WalkRecorder{}
+	doc.walk(recorder.visit)
+	return recorder.kinds
+}
+
+// ---------------------------------------------------------------------
+// Markdown.convert
+// ---------------------------------------------------------------------
+
+fn test_convert_renders_the_same_html_to_html_does() {
+	mut md := new_markdown()
+	// `to_html` is a one-shot wrapper around this exact path, so it is the
+	// strongest available control on `convert` itself.
+	assert md.convert('# Hi') == to_html('# Hi', Options{})
+	assert md.convert('hello') == to_html('hello', Options{})
+	assert md.convert('- a\n- b') == to_html('- a\n- b', Options{})
+	assert md.convert(heading_doc) == to_html(heading_doc, Options{})
+}
+
+fn test_convert_of_empty_input_is_empty() {
+	mut md := new_markdown()
+	// Measured: an empty source produces no document at all, so there is no
+	// trailing newline either.
+	assert md.convert('') == ''
+	assert md.convert('   \n\n  ') == ''
+}
+
+fn test_convert_of_an_empty_source_has_no_blocks() {
+	mut md := new_markdown()
+	doc := md.parse('')
+	assert doc.children.len == 0
+	assert doc.kind == .document
+}
+
+fn test_convert_is_stable_across_calls_on_one_instance() {
+	mut md := new_markdown()
+	first := md.convert(heading_doc)
+	assert md.convert(heading_doc) == first
+	assert md.convert(heading_doc) == '<h1>Hi</h1>\n<p>World</p>\n'
+	assert md.convert('- a\n- b') == '<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n'
+}
+
+fn test_convert_shares_the_reference_definitions_the_parser_collected() {
+	mut md := new_markdown()
+	// Measured: the definition is written in the same document as its use,
+	// and the parse pass that collected it feeds the render pass that follows.
+	assert md.convert('[a]\n\n[a]: /x "T"') == '<p><a href="/x" title="T">a</a></p>\n'
+}
+
+// ---------------------------------------------------------------------
+// Markdown.parse
+// ---------------------------------------------------------------------
+
+fn test_parse_returns_a_document_root_holding_the_blocks_in_order() {
+	mut md := new_markdown()
+	doc := md.parse(heading_doc)
+	assert doc.kind == .document
+	// Measured: the heading's own level is on the heading node; the document
+	// root itself carries level 0.
+	assert doc.level == 0
+	assert doc.children.len == 2
+	assert doc.children[0].kind == .heading
+	assert doc.children[1].kind == .paragraph
+}
+
+fn test_parse_puts_block_text_in_literal_rather_than_in_children() {
+	mut md := new_markdown()
+	doc := md.parse(heading_doc)
+	// Measured: block-level text is stored in `literal`; the inline tree is
+	// rebuilt by the renderer, so a parsed heading has no children at all.
+	heading := doc.children[0]
+	assert heading.level == 1
+	assert heading.literal == 'Hi'
+	assert heading.children.len == 0
+	paragraph := doc.children[1]
+	assert paragraph.literal == 'World'
+	assert paragraph.children.len == 0
+}
+
+fn test_parse_of_a_list_keeps_the_items_as_children() {
+	mut md := new_markdown()
+	doc := md.parse('- a\n- b')
+	assert doc.children.len == 1
+	list := doc.children[0]
+	assert list.kind == .list
+	assert !list.is_ordered
+	assert list.children.len == 2
+	// Measured: a list item holds a paragraph, and the item's own text is the
+	// paragraph's `literal` rather than a text grandchild.
+	assert list.children[0].kind == .list_item
+	assert list.children[0].children.len == 1
+	assert list.children[0].children[0].kind == .paragraph
+	assert list.children[0].children[0].literal == 'a'
+	assert list.children[0].children[0].children.len == 0
+	assert list.children[1].children[0].literal == 'b'
+}
+
+fn test_parse_marks_an_ordered_list_and_its_start() {
+	mut md := new_markdown()
+	doc := md.parse('3. a\n4. b')
+	list := doc.children[0]
+	assert list.is_ordered
+	assert list.list_start == 3
+	assert list.children.len == 2
+}
+
+fn test_parse_of_a_document_with_one_paragraph_has_one_child() {
+	mut md := new_markdown()
+	doc := md.parse('hello')
+	assert doc.children.len == 1
+	assert doc.children[0].kind == .paragraph
+	assert doc.children[0].literal == 'hello'
+}
+
+fn test_parse_is_repeatable_and_consumes_a_link_reference_definition() {
+	mut md := new_markdown()
+	first := md.parse('# Hi')
+	assert first.children.len == 1
+	second := md.parse('# Hi')
+	assert second.children.len == 1
+	assert second.children[0].literal == 'Hi'
+
+	// Measured: the definition line is consumed rather than kept as a child,
+	// so the paragraph above it has exactly one child.
+	defined := md.parse('[a]\n\n[a]: /x')
+	assert defined.children.len == 1
+	assert defined.children[0].kind == .paragraph
+	assert defined.children[0].children.len == 0
+
+	// The definition collected above still resolves a later `[a]`; the link is
+	// built by the renderer rather than by `parse`.
+	assert md.convert('[a]') == '<p><a href="/x">a</a></p>\n'
+}
+
+// ---------------------------------------------------------------------
+// Node.walk
+// ---------------------------------------------------------------------
+
+fn test_walk_visits_the_root_then_each_block_in_pre_order() {
+	mut md := new_markdown()
+	doc := md.parse(heading_doc)
+	// Measured: pre-order, root first. Inline content is not part of the
+	// parsed tree, so the walk is exactly the three block nodes.
+	assert collect_kinds(doc) == [NodeKind.document, .heading, .paragraph]
+}
+
+fn test_walk_descends_into_nested_blocks() {
+	mut md := new_markdown()
+	doc := md.parse('- a\n- b')
+	// list > item > paragraph, twice, under the document root.
+	assert collect_kinds(doc) == [NodeKind.document, .list, .list_item, .paragraph, .list_item,
+		.paragraph]
+}
+
+fn test_walk_stops_early_when_the_callback_returns_false() {
+	mut md := new_markdown()
+	doc := md.parse('# a\n\nb\n\nc')
+	assert doc.children.len == 3
+	mut recorder := &WalkRecorder{
+		stop: .paragraph
+	}
+	// Measured: `walk` reports the callback's decision, so a document it did
+	// not finish returns false. The node the callback said false on is still
+	// recorded, because it is recorded before the decision is returned.
+	assert !doc.walk(recorder.visit)
+	assert recorder.kinds == [NodeKind.document, .heading, .paragraph]
+}
+
+fn test_walk_of_a_document_with_no_children_visits_only_the_root() {
+	mut md := new_markdown()
+	doc := md.parse('')
+	assert collect_kinds(doc) == [NodeKind.document]
+}
+
+fn test_walk_reports_true_when_it_visits_everything() {
+	mut md := new_markdown()
+	doc := md.parse('- a\n- b')
+	completed := doc.walk(collector_visit_always_true)
+	assert completed
+	assert collect_kinds(doc).len == 6
+}
+
+// ---------------------------------------------------------------------
+// new_node / append_child / text_content
+// ---------------------------------------------------------------------
+
+const test_node_kinds = [NodeKind.document, .heading, .paragraph, .text, .emphasis, .strong,
+	.code_span]!
+
+fn test_new_node_has_the_requested_kind_and_no_children() {
+	for kind in test_node_kinds {
+		mut node := new_node(kind)
+		assert node.kind == kind
+		assert node.children.len == 0
+		assert node.literal == ''
+		assert node.level == 0
+		assert node.list_start == 1
+		assert !node.is_ordered
+		assert node.align == .none_
+	}
+}
+
+fn test_append_child_appends_in_call_order() {
+	root := new_node(.document)
+	mut first := new_node(.text)
+	first.literal = 'a'
+	mut second := new_node(.text)
+	second.literal = 'b'
+	mut third := new_node(.text)
+	third.literal = 'c'
+	root.append_child(first)
+	root.append_child(second)
+	root.append_child(third)
+	assert root.children.len == 3
+	assert root.children[0].literal == 'a'
+	assert root.children[1].literal == 'b'
+	assert root.children[2].literal == 'c'
+	// A child may itself have children, and the parent's own count is
+	// unchanged by that.
+	second.append_child(new_node(.emphasis))
+	assert second.children.len == 1
+	assert root.children.len == 3
+}
+
+fn test_text_content_concatenates_descendants_in_document_order() {
+	root := new_node(.document)
+	emphasis := new_node(.emphasis)
+	mut inside := new_node(.text)
+	inside.literal = 'a '
+	emphasis.append_child(inside)
+	strong := new_node(.strong)
+	mut second := new_node(.text)
+	second.literal = 'b'
+	strong.append_child(second)
+	root.append_child(emphasis)
+	root.append_child(strong)
+	assert root.text_content() == 'a b'
+	assert emphasis.text_content() == 'a '
+	assert strong.text_content() == 'b'
+}
+
+const test_leaf_kinds = [NodeKind.text, .code_span, .raw_html]!
+
+fn test_text_content_of_a_leaf_node_is_its_literal() {
+	// Measured: `text`, `code_span` and `raw_html` are the three kinds the
+	// match arm treats as leaves.
+	for kind in test_leaf_kinds {
+		mut node := new_node(kind)
+		node.literal = 'x'
+		assert node.text_content() == 'x'
+	}
+}
+
+const test_container_kinds = [NodeKind.document, .heading, .paragraph, .emphasis]!
+
+fn test_text_content_of_a_childless_container_is_empty() {
+	// Measured: the `else` arm builds a string from the children, so a
+	// container with none yields the empty string rather than a literal.
+	for kind in test_container_kinds {
+		assert new_node(kind).text_content() == ''
+	}
+}
+
+fn test_text_content_ignores_the_literal_of_a_container_that_has_children() {
+	mut root := new_node(.document)
+	// Measured: the container arm reads only the children, so its own
+	// `literal` is not part of the answer even when set.
+	root.literal = 'ignored'
+	mut child := new_node(.text)
+	child.literal = 'kept'
+	root.append_child(child)
+	assert root.text_content() == 'kept'
+}
+
+// ---------------------------------------------------------------------
+// HTMLRenderer.render
+// ---------------------------------------------------------------------
+
+fn test_html_renderer_renders_a_parsed_document() {
+	mut md := new_markdown()
+	doc := md.parse(heading_doc)
+	mut r := HTMLRenderer{
+		opts: md.opts
+	}
+	// Measured: `convert` is exactly this, so the renderer called directly
+	// agrees with the processor.
+	assert r.render(doc) == md.convert(heading_doc)
+	assert r.render(doc) == '<h1>Hi</h1>\n<p>World</p>\n'
+}
+
+fn test_html_renderer_is_reusable_across_documents() {
+	mut md := new_markdown()
+	mut r := HTMLRenderer{
+		opts:    md.opts
+		ref_map: map[string]LinkRef{}
+	}
+	first := r.render(md.parse('# a'))
+	assert first == '<h1>a</h1>\n'
+	// Measured: the builder is reset on every call, so nothing leaks from the
+	// previous document.
+	assert r.render(md.parse('# b')) == '<h1>b</h1>\n'
+	assert r.render(md.parse('# a')) == first
+}
+
+fn test_html_renderer_omits_raw_html_unless_unsafe_is_set() {
+	mut md := new_markdown()
+	doc := md.parse('<b>x</b>')
+	mut default_r := HTMLRenderer{
+		opts: md.opts
+	}
+	// Measured: the default renderer replaces raw HTML with a comment.
+	assert default_r.render(doc) == '<p><!-- raw HTML omitted -->x<!-- raw HTML omitted --></p>\n'
+	mut unsafe_r := HTMLRenderer{
+		opts: Options{
+			renderer_opts: RendererOptions{
+				unsafe_: true
+			}
+		}
+	}
+	assert unsafe_r.render(doc) == '<p><b>x</b></p>\n'
+	mut plain := new_markdown()
+	assert plain.convert('<b>x</b>') == default_r.render(doc)
+}
+
+// ---------------------------------------------------------------------
+// parse_inline
+// ---------------------------------------------------------------------
+
+fn test_parse_inline_returns_the_inline_nodes_of_a_line() {
+	nodes := parse_inline('plain text', Options{}, map[string]LinkRef{})
+	assert nodes.len == 1
+	assert nodes[0].kind == .text
+	assert nodes[0].literal == 'plain text'
+}
+
+fn test_parse_inline_resolves_emphasis_into_a_nested_node() {
+	nodes := parse_inline('a *b*', Options{}, map[string]LinkRef{})
+	// Measured: the text before the run is one node, and the run becomes an
+	// `emphasis` whose child is the emphasised text.
+	assert nodes.len == 2
+	assert nodes[0].kind == .text
+	assert nodes[0].literal == 'a '
+	assert nodes[1].kind == .emphasis
+	assert nodes[1].children.len == 1
+	assert nodes[1].children[0].kind == .text
+	assert nodes[1].children[0].literal == 'b'
+}
+
+fn test_parse_inline_reads_a_code_span_as_one_node() {
+	nodes := parse_inline('`x`', Options{}, map[string]LinkRef{})
+	assert nodes.len == 1
+	assert nodes[0].kind == .code_span
+	assert nodes[0].literal == 'x'
+}
+
+fn test_parse_inline_applies_the_strikethrough_option() {
+	// Measured: without the flag the `~` run is literal text.
+	plain := parse_inline('~~x~~', Options{}, map[string]LinkRef{})
+	assert plain.len == 1
+	assert plain[0].kind == .text
+	assert plain[0].literal == '~~x~~'
+
+	struck := parse_inline('~~x~~', Options{
+		strikethrough: true
+	}, map[string]LinkRef{})
+	assert struck.len == 1
+	assert struck[0].kind == .strikethrough
+	assert struck[0].children.len == 1
+	assert struck[0].children[0].literal == 'x'
+	words := parse_inline('~~one two~~', Options{ strikethrough: true }, map[string]LinkRef{})
+	assert words[0].children.len == 1
+	assert words[0].children[0].literal == 'one two'
+}
+
+fn test_parse_inline_of_an_empty_string_has_no_nodes() {
+	assert parse_inline('', Options{}, map[string]LinkRef{}).len == 0
+}
+
+fn test_parse_inline_resolves_a_reference_the_ref_map_already_holds() {
+	mut refs := map[string]LinkRef{}
+	refs['a'] = LinkRef{
+		dest: '/x'
+	}
+	nodes := parse_inline('[a]', Options{}, refs)
+	// Measured: `parse_inline` consults the map it is handed, so a reference
+	// defined elsewhere resolves to a `link`.
+	assert nodes.len == 1
+	assert nodes[0].kind == .link
+	assert nodes[0].dest == '/x'
+}
+
+// ---------------------------------------------------------------------
+// convert_plaintext and to_plaintext
+// ---------------------------------------------------------------------
+
+fn test_convert_plaintext_strips_the_markup() {
+	mut md := new_markdown()
+	// Measured: the same document goes in, and the markup comes out as the
+	// text that was written rather than as HTML.
+	assert md.convert_plaintext(heading_doc) == '# Hi\n\nWorld\n'
+	assert md.convert_plaintext('- a\n- b') == '- a\n- b\n'
+	assert md.convert_plaintext('**b**') == '**b**\n'
+}
+
+fn test_convert_plaintext_agrees_with_to_plaintext() {
+	mut heading := new_markdown()
+	mut items := new_markdown()
+	assert heading.convert_plaintext(heading_doc) == to_plaintext(heading_doc, Options{})
+	assert items.convert_plaintext('- a\n- b') == to_plaintext('- a\n- b', Options{})
+}
+
+fn test_convert_plaintext_of_an_empty_source_is_one_newline() {
+	// Measured: the plain text renderer always terminates with a newline, so
+	// an empty document is a single one.
+	mut md := new_markdown()
+	assert md.convert_plaintext('') == '\n'
+}
+
+// ---------------------------------------------------------------------
+// Extension.extend
+// ---------------------------------------------------------------------
+
+fn test_extend_sets_only_the_flag_it_owns() {
+	mut md := new_markdown()
+	assert !md.opts.tables
+	TableExt{}.extend(mut md)
+	assert md.opts.tables
+	// Measured: `extend` writes one flag and leaves every other one alone.
+	assert !md.opts.strikethrough
+	assert !md.opts.linkify
+	assert !md.opts.task_list
+	assert !md.opts.footnotes
+	assert !md.opts.typographer
+	assert !md.opts.definition_list
+}
+
+fn test_extend_runs_when_an_extension_is_passed_to_new() {
+	mut md := Markdown.new(Options{
+		extensions: [Extension(TableExt{})]
+	})
+	assert md.opts.tables
+	// Measured: the table only renders once the extension has set the flag.
+	assert md.convert('| a | b |\n|---|---|\n| 1 | 2 |').contains('<table>')
+	mut plain := new_markdown()
+	assert !plain.convert('| a | b |\n|---|---|\n| 1 | 2 |').contains('<table>')
+}
+
+fn test_table_helper_sets_the_flag_when_extend_is_called_by_hand() {
+	mut by_helper := new_markdown()
+	table().extend(mut by_helper)
+	// Measured: applying `table()` directly by hand gives the same flags as
+	// passing it to `new`.
+	assert by_helper.opts.tables
+	assert !by_helper.opts.strikethrough
+}
+
+fn test_gfm_extension_reaches_the_parser_through_extend() {
+	mut md := Markdown.new(Options{
+		extensions: gfm()
+	})
+	// Measured: `gfm` is four extensions, and the strikethrough and task
+	// list ones are visible in the rendered output.
+	assert md.opts.tables
+	assert md.opts.strikethrough
+	assert md.opts.linkify
+	assert md.opts.task_list
+	assert md.convert('~~x~~').contains('<del>')
+	assert md.convert('- [x] done').contains('checkbox')
+}
+
+// ---------------------------------------------------------------------
+
+// collector_visit_always_true is a plain `fn` value with no state, used where
+// the return value of `walk` is what is under test.
+fn collector_visit_always_true(_ &Node) bool {
+	return true
+}
+
+fn test_html_renderer_clears_footnote_state_between_documents() {
+	mut r := HTMLRenderer{
+		opts: Options{ footnotes: true }
+	}
+	first := render('First[^a]\n\n[^a]: first note', mut r)
+	assert first.contains('<li id="fn-a">first note')
+	second := render('Second[^b]\n\n[^b]: second note', mut r)
+	assert second.contains('<sup><a href="#fn-b" id="fnref-b">1</a></sup>')
+	assert second.contains('<li id="fn-b">second note')
+	assert !second.contains('fn-a')
+	assert render('First[^a]\n\n[^a]: first note', mut r) == first
+	assert !second.contains('first note')
+}
+
+fn test_plaintext_renderer_clears_footnote_state_between_documents() {
+	mut md := Markdown.new(Options{ footnotes: true })
+	mut r := PlainTextRenderer{
+		opts: md.opts
+	}
+	first := r.render(md.parse('First[^a]\n\n[^a]: first note'))
+	assert first.contains('[1] first note')
+	second := r.render(md.parse('Second[^b]\n\n[^b]: second note'))
+	assert second.contains('[1] second note')
+	assert !second.contains('[1] first note')
+	assert !second.contains('first note')
+}
+
+fn test_strikethrough_delimiters_need_flanking_text() {
+	for src in ['about ~~ 5 and ~~ 6', '~~ text~~', '~~text ~~', '~~\ttext~~', '~~text\u00a0~~',
+		'a~~~b~~~c', 'a ~~ b ~~ c'] {
+		assert to_html(src, strikethrough: true) == '<p>${src}</p>\n'
+	}
+	assert to_html('~~*ok*~~ and ~~好~~', strikethrough: true) == '<p><del><em>ok</em></del> and <del>好</del></p>\n'
+}
+
+fn test_strikethrough_ignores_code_and_escaped_tildes() {
+	assert to_html('~~use `a~~b` here~~', strikethrough: true) == '<p><del>use <code>a~~b</code> here</del></p>\n'
+	assert to_html('~~use ``a`~~b`` here~~', strikethrough: true) == '<p><del>use <code>a`~~b</code> here</del></p>\n'
+	assert to_html(r'~~a\~~b~~', strikethrough: true) == '<p><del>a~~b</del></p>\n'
+	assert to_html('~~use `a~~b`', strikethrough: true) == '<p>~~use <code>a~~b</code></p>\n'
+}
+
+fn test_one_word_footnote_takes_precedence_over_link_reference() {
+	src := 'Text[^1]\n\n[^1]: Source'
+	assert to_html(src, footnotes: true).contains('<li id="fn-1">Source')
+	assert to_html(src).contains('<a href="Source">^1</a>')
+	assert to_plaintext(src, footnotes: true).contains('[1] Source')
+}
+
+fn test_undefined_footnotes_do_not_consume_numbers() {
+	src := 'A[^x] and B[^ok]\n\n[^ok]: note text here'
+	html := to_html(src, footnotes: true)
+	assert html.contains('A[^x] and B<sup><a href="#fn-ok" id="fnref-ok">1</a></sup>')
+	assert to_html('A[^x&y]', footnotes: true) == '<p>A[^x&amp;y]</p>\n'
+	assert to_plaintext(src, footnotes: true).contains('A[^x] and B[1]')
+}
+
+fn test_footnotes_preserve_block_structure() {
+	src := 'Text[^1]\n\n[^1]: First paragraph.\n\n    - a\n    - b\n\n    Second paragraph.\n\n        code\n'
+	html := to_html(src, footnotes: true)
+	assert html.contains('<p>First paragraph.</p>')
+	assert html.contains('<ul>\n<li>a</li>\n<li>b</li>\n</ul>')
+	assert html.contains('<p>Second paragraph.</p>')
+	assert html.contains('<pre><code>code\n</code></pre>')
+	text := to_plaintext(src, footnotes: true)
+	assert text.contains('- a\n- b')
+	assert text.contains('```\ncode\n```')
+}
+
+fn test_repeated_footnote_references_have_distinct_backlinks() {
+	html := to_html('A[^n] B[^n]\n\n[^n]: note text here', footnotes: true)
+	assert html.count('id="fnref-n"') == 1
+	assert html.contains('id="fnref-n-2">1</a>')
+	assert html.contains('href="#fnref-n"')
+	assert html.contains('href="#fnref-n-2"')
+}
+
+fn test_footnote_reference_ids_avoid_label_collisions() {
+	html := to_html('A[^n] B[^n] C[^n-2]\n\n[^n]: first note\n[^n-2]: second note', footnotes: true)
+	assert html.count('id="fnref-n-2"') == 1
+	assert html.count('id="fnref-n"') == 1
+	assert html.count('href="#fnref-') == 3
+}
+
+fn test_footnotes_can_refer_to_one_another() {
+	src := 'A[^a]\n\n[^a]: see [^b]\n[^b]: see [^a]'
+	html := to_html(src, footnotes: true)
+	assert html.count('<li id="fn-') == 2
+	assert html.contains('href="#fnref-a-2"')
+	assert to_plaintext(src, footnotes: true).contains('[2] see [1]')
+}
+
+fn test_auto_heading_ids_use_inline_text() {
+	mut md := Markdown.new(parser_opts: ParserOptions{ auto_heading_id: true })
+	src := '# See [docs](https://example.com)\n\n' +
+		'**Read** [more][ref] ![Alt](image.png) <i>Now</i> `x y` &amp; test\n===\n\n' +
+		'[ref]: /other'
+	doc := md.parse(src)
+	assert doc.children[0].id == 'see-docs'
+	assert doc.children[1].id == 'read-more-alt-now-x-y-test'
+	assert md.convert(src).contains('<h1 id="see-docs">See <a href="https://example.com">docs</a></h1>')
+}
+
+fn test_auto_heading_ids_preserve_unicode() {
+	mut md := Markdown.new(parser_opts: ParserOptions{ auto_heading_id: true })
+	assert md.convert('# Привет') == '<h1 id="привет">Привет</h1>\n'
+	assert md.convert('# Größe 中文 Δ ٣').contains('id="größe-中文-δ-٣"')
+	assert md.convert('# Cafe\u0301').contains('id="cafe\u0301"')
+}
+
+fn test_auto_heading_ids_are_unique_per_document() {
+	mut md := Markdown.new(parser_opts: ParserOptions{ auto_heading_id: true })
+	html := md.convert('# Example\n\n# Example\n\n# Example-2\n\n> example\n> ===\n\n- # Example')
+	assert html.count('id="example"') == 1
+	for n in 1 .. 5 {
+		assert html.count('id="example-${n}"') == 1
+	}
+	assert md.convert('# Example') == '<h1 id="example">Example</h1>\n'
+	assert to_html('# Example') == '<h1>Example</h1>\n'
+}
+
+fn test_auto_heading_ids_include_undefined_footnote_text() {
+	mut md := Markdown.new(footnotes: true, parser_opts: ParserOptions{ auto_heading_id: true })
+	html := md.convert('# [^missing]\n\n# Title[^known]\n\n[^known]: Source')
+	assert html.contains('<h1 id="missing">[^missing]</h1>')
+	assert html.contains('<h1 id="title">Title<sup>')
+}
+
+fn test_table_header_must_match_separator_width() {
+	assert to_html('a | b\n---', tables: true) == '<h2>a | b</h2>\n'
+	for sep in ['|---|', '|---|---|---|', '|---||---|'] {
+		assert !to_html('a | b\n${sep}', tables: true).contains('<table>')
+	}
+	assert to_html('a \\| b | c\n--- | ---', tables: true).contains('<th>a | b</th>')
+}
+
+fn test_table_body_rows_use_header_width_and_alignment() {
+	src := '| a | b |\n|---|---:|\n| 1 |\n| 1 | 2 | 3 |'
+	html := to_html(src, tables: true)
+	assert html.contains('<tr>\n<td>1</td>\n<td align="right"></td>\n</tr>')
+	assert html.contains('<tr>\n<td>1</td>\n<td align="right">2</td>\n</tr>')
+}
+
+fn test_table_rows_without_pipes_continue_until_blank_or_block() {
+	header := '| a | b |\n|---|---|\n| 1 | 2 |\n'
+	html := to_html(header + 'last\n\ntext', tables: true)
+	assert html.contains('<td>last</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n<p>text</p>')
+	assert to_html(header + '> quote | text', tables: true).contains('</table>\n<blockquote>')
+	assert to_html(header + '# head | text', tables: true).contains('</table>\n<h1>head | text</h1>')
+	assert to_html(header + '- list', tables: true).contains('</table>\n<ul>')
+}
+
+fn test_table_ends_before_footnote_definitions() {
+	footnote := to_html('| a[^n] |\n|---|\n[^n]: note', tables: true, footnotes: true)
+	assert footnote.contains('<th>a<sup><a href="#fn-n"')
+	assert footnote.contains('<li id="fn-n">note')
+	assert !footnote.contains('<tbody>')
+}
+
+fn test_table_ends_before_link_definitions() {
+	link := to_html('| [ref] |\n|---|\n  [ref]: /url\nafter', tables: true)
+	assert link.contains('<th><a href="/url">ref</a></th>')
+	assert link.contains('</table>\n<p>after</p>')
+	assert !link.contains('<tbody>')
+	rows := to_html('| a |\n|---|\n[ref]: not a definition\n[label](/url)', tables: true)
+	assert rows.contains('<td>[ref]: not a definition</td>')
+	assert rows.contains('<td><a href="/url">label</a></td>')
 }

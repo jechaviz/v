@@ -36,6 +36,7 @@ pub fn (mut q Quadtree) create(x f64, y f64, width f64, height f64, capacity int
 }
 
 // insert recursively adds a particle in the correct index of the tree.
+// Points exactly on a dividing line go to the east or south child.
 pub fn (mut q Quadtree) insert(p AABB) {
 	mut indexes := []int{}
 
@@ -89,7 +90,7 @@ pub fn (mut q Quadtree) clear() {
 }
 
 // get_nodes recursively returns the subdivisions the tree has.
-pub fn (q Quadtree) get_nodes() []Quadtree {
+pub fn (q &Quadtree) get_nodes() []Quadtree {
 	mut nodes := []Quadtree{}
 	if q.nodes.len > 0 {
 		for j in 0 .. q.nodes.len {
@@ -178,9 +179,9 @@ fn (mut q Quadtree) get_index(p AABB) []int {
 	mut h_midpoint := q.perimeter.y + (q.perimeter.height / 2)
 
 	mut north := p.y < h_midpoint
-	mut south := p.y + p.height > h_midpoint
+	mut south := p.y + p.height > h_midpoint || p.y == h_midpoint
 	mut west := p.x < v_midpoint
-	mut east := p.x + p.width > v_midpoint
+	mut east := p.x + p.width > v_midpoint || p.x == v_midpoint
 
 	// top-right quad
 	if north && east {

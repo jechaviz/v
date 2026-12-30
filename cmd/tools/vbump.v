@@ -61,7 +61,7 @@ fn replace_with_increased_major_version(_re regex.RE, input string, start int, e
 	return version.increment(.major).str()
 }
 
-fn get_replacement_function(options Options) ReplacementFunction {
+fn get_replacement_function(options &Options) ReplacementFunction {
 	if options.patch {
 		return replace_with_increased_patch_version
 	} else if options.minor {
@@ -72,58 +72,50 @@ fn get_replacement_function(options Options) ReplacementFunction {
 	return replace_with_increased_patch_version
 }
 
-fn process_file(input_file string, options Options) ! {
-	lines := os.read_lines(input_file) or { return error('Failed to read file: ${input_file}') }
+fn write_version_file(path string, contents string) ! {
+	mode := os.stat(path)!.mode
+	tmp, mut file := os.create_temp_file(os.dir(path))!
+	defer {
+		os.rm(tmp) or {}
+	}
+	file.write_string(contents) or {
+		file.close()
+		return err
+	}
+	file.close()
+	if os.file_size(tmp) != u64(contents.len) {
+		return error('Incomplete write for ${path}')
+	}
+	$if !windows {
+		os.chmod(tmp, int(mode & 0o777))!
+	}
+	os.rename(tmp, path)!
+}
+
+fn process_file(input_file string, options &Options) ! {
+	contents := os.read_file(input_file) or { return error('Failed to read file: ${input_file}') }
 
 	mut re := regex.regex_opt(semver_query) or { return error('Could not create a RegEx parser.') }
 
 	repl_fn := get_replacement_function(options)
 
-	mut new_lines := []string{cap: lines.len}
-	mut replacement_complete := false
-
-	for line in lines {
-		// Copy over the remaining lines normally if the replacement is complete
-		if replacement_complete {
-			new_lines << line
-			continue
+	mut offset := 0
+	for line in contents.split('\n') {
+		if line.to_lower().contains('version') && !(options.skip != '' && line.contains(options.skip)) {
+			matches := re.find_all(line)
+			for i := 0; i + 1 < matches.len; i += 2 {
+				start, end := matches[i], matches[i + 1]
+				replacement := repl_fn(re, line, start, end)
+				if replacement == line { continue }
+				updated := contents[..offset + start] + replacement + contents[offset + end..]
+				write_version_file(input_file, updated)!
+				println('Bumped version in ${input_file}')
+				return
+			}
 		}
-
-		// Check if replacement is necessary
-		updated_line := if line.to_lower().contains('version') && !(options.skip != ''
-			&& line.contains(options.skip)) {
-			replacement_complete = true
-			re.replace_by_fn(line, repl_fn)
-		} else {
-			line
-		}
-		new_lines << updated_line
+		offset += line.len + 1
 	}
-
-	// Add a trailing newline
-	new_lines << ''
-
-	backup_file := input_file + '.cache'
-
-	// Remove the backup file if it exists.
-	os.rm(backup_file) or {}
-
-	// Rename the original to the backup.
-	os.mv(input_file, backup_file) or { return error('Failed to move file: ${input_file}') }
-
-	// Process the old file and write it back to the original.
-	os.write_file(input_file, new_lines.join_lines()) or {
-		return error('Failed to write file: ${input_file}')
-	}
-
-	// Remove the backup file.
-	os.rm(backup_file) or {}
-
-	if replacement_complete {
-		println('Bumped version in ${input_file}')
-	} else {
-		println('No changes made in ${input_file}')
-	}
+	println('No changes made in ${input_file}')
 }
 
 fn main() {
@@ -160,7 +152,7 @@ Try ${tool_name} -h for more help...')
 		exit(0)
 	}
 
-	validate_options(options) or {
+	validate_options(&options) or {
 		eprintln(fp.usage())
 		exit(1)
 	}
@@ -172,7 +164,7 @@ Try ${tool_name} -h for more help...')
 			eprintln('v.mod does not exist. You can create one using "v init".')
 			exit(1)
 		}
-		process_file('v.mod', options) or {
+		process_file('v.mod', &options) or {
 			eprintln('Failed to process v.mod: ${err}')
 			exit(1)
 		}
@@ -183,14 +175,14 @@ Try ${tool_name} -h for more help...')
 			eprintln('File not found: ${input_file}')
 			exit(1)
 		}
-		process_file(input_file, options) or {
+		process_file(input_file.clone(), &options) or {
 			eprintln('Failed to process ${input_file}: ${err}')
 			exit(1)
 		}
 	}
 }
 
-fn validate_options(options Options) ! {
+fn validate_options(options &Options) ! {
 	if options.patch && options.major {
 		return error('Cannot specify both --patch and --major.')
 	}

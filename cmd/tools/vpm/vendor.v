@@ -16,10 +16,11 @@ fn vpm_vendor() {
 }
 
 fn vendor_project() ! {
-	project := vmod.get_cache().get_by_folder(os.getwd())
+	project := workspace_aware_project()
 	if project.vmod_file == '' { return error('no v.mod found at or above `${os.getwd()}`') }
 	root := vmod.from_file(project.vmod_file)!
-	if project_dependencies(root).len == 0 {
+	deps := project_deps_for_manifest(project.vmod_folder, root)!
+	if deps.len == 0 {
 		println('No dependencies to vendor.')
 		return
 	}
@@ -51,6 +52,7 @@ fn vendor_project() ! {
 		}
 		os.mkdir_all(os.dir(dest))!
 		os.cp_all(names[name], dest, false)!
+		remove_vcs_metadata(dest)!
 	}
 	// Publish only a complete graph; every error before this point leaves vendor absent.
 	if os.exists(vendor_path) || os.is_link(vendor_path) {
@@ -58,4 +60,22 @@ fn vendor_project() ! {
 	}
 	os.rename(stage, vendor_path)!
 	println('Vendored ${names.len} module(s) to `${vendor_dir}/`.')
+}
+
+// remove_vcs_metadata strips repository directories and worktree pointer files
+// from the staged copy without following symlinks.
+fn remove_vcs_metadata(root string) ! {
+	for name in os.ls(root)! {
+		path := os.join_path(root, name)
+		is_dir := !os.is_link(path) && os.is_dir(path)
+		if name in ['.git', '.hg', '.svn'] {
+			if is_dir {
+				os.rmdir_all(path)!
+			} else {
+				os.rm(path)!
+			}
+		} else if is_dir {
+			remove_vcs_metadata(path)!
+		}
+	}
 }

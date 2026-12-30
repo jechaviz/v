@@ -1,6 +1,6 @@
 import os
-import rand
 import v.cmdexec
+import v.tempname
 
 // Regression coverage for #28084: a `@[heap]`-tagged struct must always be
 // heap-allocated at its own declaration (`t := Test{}`), not only when its
@@ -11,65 +11,29 @@ import v.cmdexec
 // escape-analysis heap-promotion path (heap_escaping_source_decl)
 // unconditionally for such types.
 
-const heap_attr_vexe = @VEXE
-const heap_attr_tests_dir = os.dir(@FILE)
-const heap_attr_v3_dir = os.dir(heap_attr_tests_dir)
-const heap_attr_vlib_dir = os.dir(heap_attr_v3_dir)
-const heap_attr_v3_src = os.join_path(heap_attr_v3_dir, 'v.v')
-
-// heap_attr_v3_bin_path is process-unique (pid-qualified) so a concurrent
-// invocation of this same file (a different `v test` process, e.g. two
-// overlapping CI jobs on one machine) can never race this one for the same
-// output path, on top of testsuite_begin building it exactly once before any
-// test_* function in THIS process runs.
-fn heap_attr_v3_bin_path() string {
-	return os.join_path(os.temp_dir(), 'v3_heap_attr_struct_alloc_test_${os.getpid()}')
-}
-
-fn testsuite_begin() {
-	v3_bin := heap_attr_v3_bin_path()
-	os.rm(v3_bin) or {}
-	build := cmdexec.run(heap_attr_vexe, ['-gc', 'none', '-path',
-		'${heap_attr_vlib_dir}|@vlib|@vmodules', '-o', v3_bin, heap_attr_v3_src])
-	assert build.exit_code == 0, build.output
-}
+const heap_attr_root = os.join_path(os.vtmp_dir(), 'v_heap_attr_runtime_${tempname.unique_token()}')
+const heap_attr_bin = os.join_path(heap_attr_root, 'app' + $if windows { '.exe' } $else { '' })
 
 fn testsuite_end() {
-	os.rm(heap_attr_v3_bin_path()) or {}
+	os.rmdir_all(heap_attr_root) or {}
 }
 
-// build_v3_for_heap_attr returns the v3 binary testsuite_begin already built.
-fn build_v3_for_heap_attr() string {
-	return heap_attr_v3_bin_path()
-}
-
-fn heap_attr_temp_path(name string) string {
-	return os.join_path(os.temp_dir(), 'v3_${name}_${os.getpid()}_${rand.ulid()}')
-}
-
-fn heap_attr_run_good(v3_bin string, name string, src string) string {
-	out := heap_attr_temp_path(name)
-	src_path := out + '.v'
-	os.write_file(src_path, src) or { panic(err) }
-	compile := cmdexec.run(v3_bin, [src_path, '-b', 'c', '-o', out])
-	assert compile.exit_code == 0, '${name}: compile failed\n${compile.output}'
-	assert !compile.output.contains('C compilation failed'), '${name}: C compilation failed\n${compile.output}'
-	run := cmdexec.run(out, []string{})
+// Compile on first use and keep the generated C for the allocation checks.
+fn heap_attr_run_good(name string) !string {
+	root := heap_attr_root
+	if !os.is_file(heap_attr_bin) {
+		for path, source in heap_attr_files {
+			file := os.join_path(root, path)
+			os.mkdir_all(os.dir(file))!
+			os.write_file(file, source)!
+		}
+		compile := cmdexec.run(@VEXE, [os.join_path(root, 'main.v'), '-b', 'c', '-o', heap_attr_bin])
+		assert compile.exit_code == 0, '${name}: compile failed\n${compile.output}'
+		assert !compile.output.contains('C compilation failed'), '${name}: C compilation failed\n${compile.output}'
+	}
+	run := cmdexec.run(heap_attr_bin, [name])
 	assert run.exit_code == 0, '${name}: run failed\n${run.output}'
 	return run.output.trim_space()
-}
-
-// heap_attr_generated_c translates `src` to C only (no cc invocation), so
-// tests can inspect the generated storage/allocation shape directly instead
-// of inferring it indirectly from runtime behavior.
-fn heap_attr_generated_c(v3_bin string, name string, src string) string {
-	base := heap_attr_temp_path(name)
-	src_path := base + '.v'
-	c_path := base + '.c'
-	os.write_file(src_path, src) or { panic(err) }
-	translate := cmdexec.run(v3_bin, [src_path, '-b', 'c', '-o', c_path])
-	assert translate.exit_code == 0, '${name}: translate to C failed\n${translate.output}'
-	return os.read_file(c_path) or { panic(err) }
 }
 
 // A plain `t := Test{}` declaration of a `@[heap]`-tagged struct must
@@ -77,10 +41,10 @@ fn heap_attr_generated_c(v3_bin string, name string, src string) string {
 // allocation), while an otherwise-identical non-tagged struct keeps its
 // ordinary stack-value declaration.
 fn test_heap_attr_struct_decl_is_heap_allocated() {
-	v3_bin := build_v3_for_heap_attr()
-	c_src := heap_attr_generated_c(v3_bin, 'heap_attr_decl_shape',
-		'@[heap]\nstruct Tagged {\nmut:\n\tval int\n}\n\nstruct Plain {\nmut:\n\tval int\n}\n\nfn main() {\n\ttagged := Tagged{val: 5}\n\tplain := Plain{val: 5}\n\tprintln(tagged.val + plain.val)\n}\n')
-	assert c_src.contains('main__Tagged* tagged = (main__Tagged*)memdup('), 'expected heap allocation for @[heap]-tagged struct decl, got:\n${c_src}'
+	out := heap_attr_run_good('decl_shape')!
+	assert out == '10'
+	c_src := os.read_file(heap_attr_bin + '.c')!
+	assert c_src.contains('main__Tagged* tagged = (main__Tagged*)memdup_noscan('), 'expected heap allocation for @[heap]-tagged struct decl, got:\n${c_src}'
 
 	assert c_src.contains('main__Plain plain = (main__Plain){'), 'expected plain stack-value decl for untagged struct, got:\n${c_src}'
 }
@@ -89,9 +53,7 @@ fn test_heap_attr_struct_decl_is_heap_allocated() {
 // not a second reference to the same heap block - mutating the copy must
 // not be visible through the original.
 fn test_heap_attr_struct_assign_is_deep_copy() {
-	v3_bin := build_v3_for_heap_attr()
-	out := heap_attr_run_good(v3_bin, 'heap_attr_deep_copy',
-		'@[heap]\nstruct Test {\nmut:\n\tval int\n}\n\nfn main() {\n\tt := Test{val: 1}\n\tmut y := t\n\ty.val = 99\n\tprintln(t.val)\n\tprintln(y.val)\n}\n')
+	out := heap_attr_run_good('deep_copy')!
 	assert out == '1\n99'
 }
 
@@ -99,9 +61,7 @@ fn test_heap_attr_struct_assign_is_deep_copy() {
 // value, not print pointer/nil-check machinery - a heap-promoted local is
 // still read as a plain value everywhere else (pointer_value_rvalues).
 fn test_heap_attr_struct_string_interpolation() {
-	v3_bin := build_v3_for_heap_attr()
-	out := heap_attr_run_good(v3_bin, 'heap_attr_string_interp',
-		"@[heap]\nstruct Test {\nmut:\n\tname string\n\tval  int\n}\n\nfn main() {\n\tt := Test{name: 'x', val: 7}\n\tprintln('\${t.val}')\n\tprintln(t)\n}\n")
+	out := heap_attr_run_good('string_interp')!
 	assert out.starts_with('7\n')
 	assert out.contains('name:')
 	assert out.contains('val: 7')
@@ -112,9 +72,7 @@ fn test_heap_attr_struct_string_interpolation() {
 // its enclosing scope has returned, matching the escape-safety guarantee
 // documented for `@[heap]`.
 fn test_heap_attr_struct_pointer_survives_declaring_scope() {
-	v3_bin := build_v3_for_heap_attr()
-	out := heap_attr_run_good(v3_bin, 'heap_attr_escape_safety',
-		'@[heap]\nstruct Test {\nmut:\n\tval int\n\tpad [256]u8\n}\n\nfn make(v int) &Test {\n\tt := Test{val: v}\n\treturn &t\n}\n\nfn other_work() int {\n\tmut junk := [256]u8{}\n\tfor i in 0 .. junk.len {\n\t\tjunk[i] = u8(i)\n\t}\n\treturn int(junk[255])\n}\n\nfn main() {\n\tr := make(42)\n\t_ = other_work()\n\tprintln(r.val)\n}\n')
+	out := heap_attr_run_good('escape_safety')!
 	assert out == '42'
 }
 
@@ -122,8 +80,126 @@ fn test_heap_attr_struct_pointer_survives_declaring_scope() {
 // large fixed-array field, declared with a plain `t := Test{}`, then summed
 // via `for i in &t.buf` - both fixes together must compile and run correctly.
 fn test_heap_attr_issue_28084_exact_repro() {
-	v3_bin := build_v3_for_heap_attr()
-	out := heap_attr_run_good(v3_bin, 'heap_attr_28084_repro',
-		'struct Item {\nmut:\n\tx f32\n}\n\n@[heap]\nstruct Test {\nmut:\n\tbuf [100000]Item\n}\n\nfn main() {\n\tmut t := Test{}\n\tfor i in 0 .. 100000 {\n\t\tt.buf[i] = Item{x: f32(i)}\n\t}\n\tmut sum := f32(0)\n\tfor i in &t.buf {\n\t\tsum += i.x\n\t}\n\tprintln(sum > f32(4_999_000_000))\n}\n')
+	out := heap_attr_run_good('issue_28084')!
 	assert out == 'true'
+}
+
+// Keep the interpolated Test in main so its printed name stays unqualified.
+const heap_attr_files = {
+	'main.v':               r"module main
+
+import deep_copy
+import escape_safety
+import issue_28084
+
+@[heap]
+struct Tagged {
+mut:
+	val int
+}
+
+struct Plain {
+mut:
+	val int
+}
+
+fn decl_shape() {
+	tagged := Tagged{val: 5}
+	plain := Plain{val: 5}
+	println(tagged.val + plain.val)
+}
+
+@[heap]
+struct Test {
+mut:
+	name string
+	val  int
+}
+
+fn string_interp() {
+	t := Test{name: 'x', val: 7}
+	println('${t.val}')
+	println(t)
+}
+
+fn main() {
+	match arguments()[1] {
+		'decl_shape' { decl_shape() }
+		'deep_copy' { deep_copy.exercise() }
+		'string_interp' { string_interp() }
+		'escape_safety' { escape_safety.exercise() }
+		'issue_28084' { issue_28084.exercise() }
+		else { panic('unknown heap case') }
+	}
+}
+"
+	'deep_copy/case.v':     'module deep_copy
+
+@[heap]
+struct Test {
+mut:
+	val int
+}
+
+pub fn exercise() {
+	t := Test{val: 1}
+	mut y := t
+	y.val = 99
+	println(t.val)
+	println(y.val)
+}
+'
+	'escape_safety/case.v': 'module escape_safety
+
+@[heap]
+struct Test {
+mut:
+	val int
+	pad [256]u8
+}
+
+fn make(v int) &Test {
+	t := Test{val: v}
+	return &t
+}
+
+fn other_work() int {
+	mut junk := [256]u8{}
+	for i in 0 .. junk.len {
+		junk[i] = u8(i)
+	}
+	return int(junk[255])
+}
+
+pub fn exercise() {
+	r := make(42)
+	_ = other_work()
+	println(r.val)
+}
+'
+	'issue_28084/case.v':   'module issue_28084
+
+struct Item {
+mut:
+	x f32
+}
+
+@[heap]
+struct Test {
+mut:
+	buf [100000]Item
+}
+
+pub fn exercise() {
+	mut t := Test{}
+	for i in 0 .. 100000 {
+		t.buf[i] = Item{x: f32(i)}
+	}
+	mut sum := f32(0)
+	for i in &t.buf {
+		sum += i.x
+	}
+	println(sum > f32(4_999_000_000))
+}
+'
 }

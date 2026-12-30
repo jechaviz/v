@@ -20,6 +20,22 @@ fn (mut checker Decoder) skip_whitespace(message string) ! {
 	}
 }
 
+// check_root_json_format checks a whole JSON document: one value, then only whitespace.
+// check_json_format lets `,`, `:`, `}` and `]` follow a value for its enclosing container,
+// so at the top level they would otherwise be ignored.
+@[markused]
+fn (mut checker Decoder) check_root_json_format() ! {
+	root_idx := checker.values_info.len
+	checker.check_json_format()!
+	root := checker.values_info[root_idx]
+	for i in root.position + root.length .. checker.json.len {
+		if checker.json[i] !in whitespace_chars {
+			checker.checker_idx = i
+			return checker.checker_error('invalid value. Unexpected character after ${root.value_kind} end')
+		}
+	}
+}
+
 // check_json_format checks if the JSON string is valid and updates the decoder state.
 @[markused]
 fn (mut checker Decoder) check_json_format() ! {
@@ -76,8 +92,10 @@ fn (mut checker Decoder) check_string() ! {
 	checker.string_has_escape = false
 	checker.increment('string not closed')!
 
-	// check if the JSON string is a valid escape sequence
 	for checker.json[checker.checker_idx] != `"` {
+		if checker.json[checker.checker_idx] < 0x20 {
+			return checker.checker_error('unescaped control character in string')
+		}
 		if checker.json[checker.checker_idx] == `\\` {
 			checker.string_has_escape = true
 			checker.increment('invalid escape sequence')!
@@ -85,26 +103,17 @@ fn (mut checker Decoder) check_string() ! {
 			match escaped_char {
 				`/`, `b`, `f`, `n`, `r`, `t`, `"`, `\\` {}
 				`u` {
-					// check if the JSON string is a valid unicode escape sequence
-					escaped_char_last_index := checker.checker_idx + 4
-
-					if escaped_char_last_index < checker.json.len {
-						// 2 bytes for the unicode escape sequence `\u`
-						checker.increment('invalid escape sequence')!
-
-						for checker.checker_idx < escaped_char_last_index {
-							match checker.json[checker.checker_idx] {
-								`0`...`9`, `a`...`f`, `A`...`F` {
-									checker.increment('invalid unicode escape sequence')!
-								}
-								else {
-									return checker.checker_error('invalid unicode escape sequence')
-								}
-							}
+					start := checker.checker_idx
+					end := int_min(start + 5, checker.json.len)
+					if end < start + 5 || checker.json[end - 1] == `"` {
+						stop := if checker.json[end - 1] == `"` { end - 1 } else { end }
+						return checker.checker_error('short unicode escape sequence ${checker.json[start - 1..stop]}')
+					}
+					for _ in 0 .. 4 {
+						checker.increment('invalid unicode escape sequence')!
+						if !checker.json[checker.checker_idx].is_hex_digit() {
+							return checker.checker_error('invalid unicode escape sequence')
 						}
-						continue
-					} else {
-						return checker.checker_error('short unicode escape sequence ${checker.json[checker.checker_idx - 1..checker.json.len - 1]}')
 					}
 				}
 				else {
@@ -238,13 +247,13 @@ fn (mut checker Decoder) check_nested_value(message string) ! {
 	}
 }
 
-// max_nesting_depth guards the recursion of check_array/check_object:
-// V's C/WASM backends run on fixed-size stacks, which the checker's
-// recursion can exhaust at a few thousand nesting levels (measured ~2,600
-// on an 8 MiB main-thread stack; Go has no comparable bound because
-// goroutine stacks grow). A bounded parsing error is preferable to the
-// process abort that unchecked recursion produces.
+// max_nesting_depth bounds recursive JSON parsing. V's C/WASM backends run on
+// fixed-size stacks, so reject deeper input before unchecked recursion exhausts them.
 const max_nesting_depth = 512
+
+// Pure dynamic Any at depth 256 passed on a 2 MiB TCC worker. This counts only Any
+// containers; surrounding typed recursion also contributes to total stack depth.
+const max_any_nesting_depth = 256
 
 @[markused]
 fn (mut checker Decoder) check_array() ! {

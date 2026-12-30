@@ -289,6 +289,14 @@ fn test_bf_resize() {
 	assert input.get_bit(input.get_size() - 1) == 1
 }
 
+fn test_has_skips_out_of_range_indices() {
+	bf := bitfield.from_str('00100')
+	assert bf.has(-1, 2)
+	assert bf.has(5, 2)
+	assert bf.has(2, -1, 5)
+	assert !bf.has(-1, 5, 0)
+}
+
 fn test_bf_pos() {
 	/*
 	*
@@ -464,4 +472,16 @@ fn test_unaligned_bitfield_to_bytes() {
 	bf.set_bit(32)
 	b_from_bf := bf.bytes()
 	assert b_from_bf == expected
+}
+
+fn test_no_op_transforms_have_independent_storage() {
+	mut original := bitfield.new(8)
+	original.set_bit(2)
+	mut copies := [original.rotate(0), original.rotate(8), original.rotate(-8), original.shift_left(0),
+		original.shift_right(0), original.shift_left(-1), original.shift_right(-1)]
+	for mut copy in copies {
+		assert copy.get_bit(2) == 1
+		copy.set_bit(1)
+		assert original.get_bit(1) == 0
+	}
 }

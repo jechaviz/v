@@ -90,7 +90,6 @@ fn test_linux_tinyc_self_build_does_not_enable_prealloc() {
 			os.exec(['env', 'VEXE=' + '${noop}', '${tool}', 'self', '-cc', compiler, '-o',
 				'/tmp/vself_' + '${compiler}' + '_test'])
 		assert result.exit_code == 0, result.output
-		assert !result.output.contains('-new-compiler'), result.output
 		assert !result.output.contains('-b fastc'), result.output
 		assert !result.output.contains('-prealloc'), result.output
 		assert_vself_preserves_full_cli(result.output)
@@ -101,7 +100,6 @@ fn test_linux_tinyc_self_build_does_not_enable_prealloc() {
 				'VFLAGS=-cc ' + '${compiler}' + ' -no-retry-compilation', '${tool}', 'self', '-o',
 				'/tmp/vself_vflags_' + '${compiler}' + '_test'])
 		assert result.exit_code == 0, result.output
-		assert !result.output.contains('-new-compiler'), result.output
 		assert !result.output.contains('-b fastc'), result.output
 		assert !result.output.contains('-prealloc'), result.output
 		assert !result.output.contains('-cc'), result.output
@@ -111,7 +109,6 @@ fn test_linux_tinyc_self_build_does_not_enable_prealloc() {
 		os.exec(['env', 'VEXE=' + '${noop}', '${tool}', 'self', '-cc', 'clang', '-o',
 			'/tmp/vself_clang_test'])
 	assert clang_result.exit_code == 0, clang_result.output
-	assert !clang_result.output.contains('-new-compiler'), clang_result.output
 	assert !clang_result.output.contains('-b fastc'), clang_result.output
 	assert clang_result.output.contains('-prealloc'), clang_result.output
 	assert_vself_preserves_full_cli(clang_result.output)
@@ -119,17 +116,9 @@ fn test_linux_tinyc_self_build_does_not_enable_prealloc() {
 		os.exec(['env', 'VEXE=' + '${noop}', 'VFLAGS=-cc tcc', '${tool}', 'self', '-cc', 'clang',
 			'-o', '/tmp/vself_vflags_clang_test'])
 	assert clang_override_result.exit_code == 0, clang_override_result.output
-	assert !clang_override_result.output.contains('-new-compiler'), clang_override_result.output
 	assert !clang_override_result.output.contains('-b fastc'), clang_override_result.output
 	assert clang_override_result.output.contains('-prealloc'), clang_override_result.output
 	assert_vself_preserves_full_cli(clang_override_result.output)
-	old_result :=
-		os.exec(['env', 'VEXE=' + '${noop}', '${tool}', 'self', '-old-compiler', '-o',
-			'/tmp/vself_old_test'])
-	assert old_result.exit_code == 0, old_result.output
-	assert !old_result.output.contains('-new-compiler'), old_result.output
-	assert !old_result.output.contains('-b fastc'), old_result.output
-	assert_vself_preserves_full_cli(old_result.output)
 }
 
 fn test_linux_default_self_build_preserves_full_cli() {
@@ -140,7 +129,7 @@ fn test_linux_default_self_build_preserves_full_cli() {
 	tool := vself_test_tool()
 	result :=
 		os.exec(['env', '-u', 'CC', 'VFLAGS=', 'VEXE=' + '${noop}', '${tool}', 'self', '-o',
-			'/tmp/vself_v3_c_backend_test'])
+			'/tmp/vself_v_c_backend_test'])
 	assert result.exit_code == 0, result.output
 	assert !result.output.contains('-b fastc'), result.output
 	assert result.output.contains('-prealloc'), result.output
@@ -178,7 +167,6 @@ fn test_macos_default_self_build_compiler_selection() {
 		os.exec(['env', 'CC=cc', 'VFLAGS=', 'VEXE=' + '${noop}', '${tool}', 'self', '-o',
 			'/tmp/vself_macos_prealloc_test'])
 	assert override_result.exit_code == 0, override_result.output
-	assert !override_result.output.contains('-new-compiler'), override_result.output
 	assert !override_result.output.contains('-b fastc'), override_result.output
 	assert override_result.output.contains('-cc cc'), override_result.output
 	assert override_result.output.contains('-prealloc'), override_result.output
@@ -189,16 +177,9 @@ fn test_macos_default_self_build_compiler_selection() {
 	assert prod_result.exit_code == 0, prod_result.output
 	assert !prod_result.output.contains('-parallel-cc'), prod_result.output
 	assert_vself_preserves_prod_options(prod_result.output)
-	old_result :=
-		os.exec(['env', 'CC=cc', 'VFLAGS=', 'VEXE=' + '${noop}', '${tool}', 'self', '-old-compiler',
-			'-o', '/tmp/vself_macos_old_test'])
-	assert old_result.exit_code == 0, old_result.output
-	assert !old_result.output.contains('-new-compiler'), old_result.output
-	assert !old_result.output.contains('-b fastc'), old_result.output
-	assert_vself_preserves_full_cli(old_result.output)
 }
 
-fn test_bsd_self_build_uses_system_cc_and_v3_safeguards() {
+fn test_bsd_self_build_uses_system_cc_and_v_safeguards() {
 	$if windows {
 		return
 	}
@@ -266,7 +247,6 @@ fn test_other_native_host_self_replacement_preserves_cli() {
 	assert os.read_file('${isolated_vexe}.manifest')! == 'replacement manifest'
 	assert os.read_file(os.join_path(root, 'v_old.manifest'))! == 'previous manifest'
 	assert !os.exists(os.join_path(root, 'v2.manifest'))
-	assert !os.exists(os.join_path(root, 'v1_fallback'))
 
 	version_result :=
 		os.exec(['env', 'VFLAGS=', 'VOSARGS=', 'VEXE=' + '${isolated_vexe}', isolated_vexe, 'version'])
@@ -281,10 +261,10 @@ fn test_other_native_host_self_replacement_preserves_cli() {
 	program_source := os.join_path(root, 'main.v')
 	os.write_file(program_source, 'fn main() { println(42) }\n') or { panic(err) }
 	program := os.join_path(root, 'program')
-	v3_build :=
-		os.exec(['env', 'VFLAGS=', 'VOSARGS=', 'VEXE=' + '${isolated_vexe}', isolated_vexe,
-			'-new-compiler', '-gc', 'none', '-silent', '-o', '${program}', program_source])
-	assert v3_build.exit_code == 0, v3_build.output
+	v_build :=
+		os.exec(['env', 'VFLAGS=', 'VOSARGS=', 'VEXE=' + '${isolated_vexe}', isolated_vexe, '-gc',
+			'none', '-silent', '-o', '${program}', program_source])
+	assert v_build.exit_code == 0, v_build.output
 	program_result := os.exec([program])
 	assert program_result.exit_code == 0, program_result.output
 	assert program_result.output.trim_space() == '42', program_result.output
@@ -316,7 +296,6 @@ fn test_windows_plain_self_transition_does_not_install_fallback() {
 			'VEXE=' + '${isolated_vexe}', '${vself_tool}', 'self', '-silent'])
 	assert self_result.exit_code == 0, self_result.output
 	assert !self_result.output.contains('-prealloc'), self_result.output
-	assert !os.exists(os.join_path(root, 'v1_fallback.exe'))
 }
 
 fn test_self_build_defaults_to_c_backend() {
@@ -372,7 +351,7 @@ fn test_self_build_defaults_to_c_backend() {
 		assert !result.output.contains('-d skip_x64'), result.output
 		assert !result.output.contains('-d skip_ssa'), result.output
 	}
-	for opt_out in [['-d', 'skip_fastc'], ['-dskip_fastc'], ['-old-compiler']] {
+	for opt_out in [['-d', 'skip_fastc'], ['-dskip_fastc']] {
 		mut args := ['env', 'VFLAGS=', 'VEXE=' + '${noop}', '${tool}', 'self']
 		args << opt_out
 		args << ['-o', '/tmp/vself_fastc_opt_out_test']
@@ -415,14 +394,14 @@ fn test_self_bootstrap_handles_the_old_peak_rss_return_type() ! {
 #include <sys/stat.h>
 typedef long i64;
 #define V_PEAK_RSS_SCOPE
-V_PEAK_RSS_SCOPE long long v3_bench_peak_rss_kb(void) { return 42; }
-i64 v3_bench_peak_rss_kb(void);
+V_PEAK_RSS_SCOPE long long v_bench_peak_rss_kb(void) { return 42; }
+i64 v_bench_peak_rss_kb(void);
 int main(int argc, char **argv) {
     const char *output = NULL;
     for (int i = 1; i + 1 < argc; i++) {
         if (strcmp(argv[i], "-o") == 0) output = argv[i + 1];
     }
-    if (!output || v3_bench_peak_rss_kb() != 42) return 1;
+    if (!output || v_bench_peak_rss_kb() != 42) return 1;
     FILE *input = fopen(getenv("VSELF_TEST_STAGE2"), "rb");
     FILE *dest = fopen(output, "wb");
     if (!input || !dest) return 1;
@@ -446,6 +425,87 @@ int main(int argc, char **argv) {
 	assert os.is_executable(output), result.output
 	assert !os.exists(os.join_path(root, '.vself_bootstrap_v1'))
 	assert !os.exists(os.join_path(root, '.vself_bootstrap_v2'))
+}
+
+// The stand-in PowerShell reports its own path and arguments and then fails, which ends the
+// bootstrap before it needs a C compiler.
+fn test_windows_self_bootstrap_falls_back_to_pwsh() ! {
+	$if !windows {
+		return
+	}
+	root := os.join_path(os.vtmp_dir(), 'vself pwsh ${os.getpid()}')
+	defer { os.rmdir_all(root) or {} }
+	os.mkdir_all(os.join_path(root, 'vc'))!
+	os.write_file(os.join_path(root, 'vc', 'v_win.c'), '')!
+	source := os.join_path(root, 'shell.v')
+	os.write_file(source, "import os
+
+println('ran ' + os.file_name(os.executable()) + ' with ' + os.args[1..].join('|'))
+exit(3)
+")!
+	pwsh := os.join_path(root, 'powershell 7', 'pwsh.exe')
+	powershell := os.join_path(root, 'windows powershell', 'powershell.exe')
+	empty := os.join_path(root, 'empty')
+	for folder in [os.dir(pwsh), os.dir(powershell), empty] {
+		os.mkdir_all(folder)!
+	}
+	build := os.exec([vexe, '-o', pwsh, source])
+	assert build.exit_code == 0, build.output
+	os.cp(pwsh, powershell)!
+	tool := vself_test_tool()
+	old_env := os.environ()
+	defer {
+		for name in ['PATH', 'VEXE', 'VFLAGS'] {
+			if name in old_env {
+				os.setenv(name, old_env[name], true)
+			} else {
+				os.unsetenv(name)
+			}
+		}
+	}
+	// No compiler is there, so the first self-build fails and the bootstrap starts.
+	os.setenv('VEXE', os.join_path(root, 'v.exe'), true)
+	os.setenv('VFLAGS', '', true)
+	filter := os.join_path(root, 'cmd', 'tools', 'vc_compat_uint.ps1')
+	arguments := 'with -NoProfile|-ExecutionPolicy|Bypass|-File|${filter}|-Source|'
+	mut cases := {
+		os.dir(pwsh):                            'ran pwsh.exe ${arguments}'
+		'${os.dir(pwsh)};${os.dir(powershell)}': 'ran powershell.exe ${arguments}'
+		empty:                                   'neither powershell.exe nor pwsh.exe'
+	}
+	// Both start with two backslashes, like a network path. Only some accounts can open the share.
+	cases[r'\\?\' + os.dir(pwsh)] = 'ran pwsh.exe ${arguments}'
+	share := r'\\localhost\' + os.dir(pwsh).replace_once(':', '$')
+	if os.is_dir(share) {
+		cases[share] = 'ran pwsh.exe ${arguments}'
+	}
+	for path, expected in cases {
+		os.setenv('PATH', path, true)
+		result := os.exec([tool, 'self', '-o', os.join_path(root, 'replacement.exe')])
+		assert result.exit_code != 0, result.output
+		assert result.output.contains(expected), result.output
+	}
+}
+
+fn test_gpu_self_build_keeps_the_host_compiler() {
+	$if windows {
+		return
+	}
+	noop := os.find_abs_path_of_executable('echo') or { return }
+	tool := vself_test_tool()
+	args := ['env', 'VFLAGS=-b gpu', 'VEXE=${noop}', tool, 'self']
+	result := os.exec(args)
+	$if macos && arm64 {
+		assert result.exit_code == 0, result.output
+		assert result.output.contains('run cmd/tools/vgpu -o '), result.output
+		assert result.output.contains('/v_gpu self'), result.output
+		replacement := os.exec([...args, '-o', noop])
+		assert replacement.exit_code != 0
+		assert replacement.output.contains('choose a separate output'), replacement.output
+	} $else {
+		assert result.exit_code != 0
+		assert result.output.contains('requires Metal on arm64 macOS'), result.output
+	}
 }
 
 fn test_arm64_self_build_preserves_native_options_and_full_cli() {
@@ -507,6 +567,59 @@ fn test_arm64_self_build_preserves_native_options_and_full_cli() {
 	assert !failure.output.contains('bootstrap fallback'), failure.output
 }
 
+fn test_amd64_self_build_uses_serial_helpers_and_reports_native_failure() {
+	$if windows {
+		return
+	}
+	noop := os.find_abs_path_of_executable('echo') or { return }
+	failing := os.find_abs_path_of_executable('false') or { return }
+	tool := vself_test_tool()
+	output := os.join_path(os.vtmp_dir(), 'vself_amd64_output_${os.getpid()}')
+	for backend in ['amd64', 'x64', 'x86_64', 'x86-64', 'native'] {
+		args := [tool, 'self', '-b', backend, '-arch', 'amd64', '-o', output]
+		result := os.exec(['env', 'VFLAGS=', 'VEXE=${noop}', ...args])
+		assert result.exit_code == 0, result.output
+		assert result.output.contains('-d v3_no_parallel'), result.output
+		assert_vself_preserves_full_cli(result.output)
+		failure := os.exec(['env', 'VFLAGS=', 'VEXE=${failing}', ...args])
+		assert failure.exit_code != 0, failure.output
+		assert failure.output.contains('cannot compile to'), failure.output
+		assert !failure.output.contains('bootstrap fallback'), failure.output
+	}
+}
+
+fn test_amd64_linux_self_build_child_stack() {
+	$if linux {
+		tool := vself_test_tool()
+		compiler := os.join_path(vself_fixture_dir, 'stack probe')
+		os.write_file(compiler, '#!/bin/sh\necho stack=\$(ulimit -Ss)\necho "\$@"\n')!
+		os.chmod(compiler, 0o755)!
+		hard := os.exec(['/bin/sh', '-c', 'ulimit -Hs'])
+		assert hard.exit_code == 0, hard.output
+		limit := hard.output.trim_space()
+		mut cases := {
+			'ulimit -Ss 8192; ulimit -Hs 65536': '65536'
+			'ulimit -Ss 8192; ulimit -Hs 16384': '16384'
+			'ulimit -Ss 98304':                  '98304'
+		}
+		// A container may cap the stack below every fixture. Exercise the inherited cap too.
+		if limit != 'unlimited' && limit.int() < 16384 {
+			cases[':'] = limit
+		}
+		for limits, expected in cases {
+			if limit != 'unlimited' && expected.int() > limit.int() {
+				continue
+			}
+			setup := 'set -e; ${limits}; exec "\$@"'
+			result := os.exec(['env', 'VFLAGS=', 'VEXE=${compiler}', '/bin/sh', '-c', setup, 'test',
+				tool, 'self', '-b', 'amd64', '-o', 'output with spaces'])
+			assert result.exit_code == 0, result.output
+			assert result.output.contains('stack=${expected}'), result.output
+			assert result.output.contains('output with spaces'), result.output
+		}
+	}
+}
+
 fn test_native_self_build_aliases_follow_host_backend() {
 	$if windows {
 		return
@@ -552,6 +665,7 @@ fn test_native_self_build_aliases_follow_host_backend() {
 					...options, '-o', output])
 				assert target_result.exit_code == 0, target_result.output
 				assert target_result.output.contains('-no-memory-limit') == (arch == 'arm64'), '${options}: ${target_result.output}'
+				assert target_result.output.contains('-d v3_no_parallel') == (arch == 'amd64'), target_result.output
 				assert !target_result.output.contains('-prealloc'), target_result.output
 				assert !target_result.output.contains('-d skip_'), target_result.output
 				assert_vself_preserves_full_cli(target_result.output)
@@ -666,7 +780,8 @@ fn test_track_heap_guards_need_no_header() {
 	assert checked.exit_code == 0, checked.output
 
 	// Keep the generated C from each failed native build to check both stages.
-	for i, mode in [['-gc', 'boehm'], ['-gc', 'vgc'], ['-gc', 'none', '-prealloc']] {
+	// `-gc none -prealloc` is accepted: track_heap reports prealloc blocks (#32653).
+	for i, mode in [['-gc', 'boehm'], ['-gc', 'vgc']] {
 		name := 'invalid_${i}'
 		rejected := os.exec(['env', 'VTMP=${root}', vexe, '-nocache', '-no-retry-compilation',
 			'-keepc', '-cc', clang, ...mode, '-d', 'track_heap', '-o', os.join_path(root, name),

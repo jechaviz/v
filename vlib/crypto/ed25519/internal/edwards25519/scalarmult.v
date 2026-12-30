@@ -1,5 +1,6 @@
 module edwards25519
 
+import crypto.subtle
 import sync
 
 struct BasepointTablePrecomp {
@@ -10,23 +11,25 @@ mut:
 
 // basepoint_table is a set of 32 affineLookupTables, where table i is generated
 // from 256i * basepoint. It is precomputed the first time it's used.
-fn basepoint_table() []AffineLookupTable {
-	mut bpt := &BasepointTablePrecomp{
-		table:    []AffineLookupTable{len: 32}
-		initonce: sync.new_once()
-	}
+// The precomputed tables are module level singletons, so that they are computed
+// only once, instead of on every call to basepoint_table/basepoint_naf_table.
+const basepoint_table_precomp = &BasepointTablePrecomp{
+	table:    []AffineLookupTable{len: 32}
+	initonce: sync.new_once()
+}
 
-	// replaced to use do_with_param on newest sync lib
-	/*
-	bpt.initonce.do(fn [mut bpt] () {
-		mut p := new_generator_point()
-		for i := 0; i < 32; i++ {
-			bpt.table[i].from_p3(p)
-			for j := 0; j < 8; j++ {
-				p.add(p, p)
-			}
-		}
-	})*/
+const basepoint_naf_table_precomp = &BasepointNaftablePrecomp{
+	initonce: sync.new_once()
+}
+
+// wipe_digits wipes the radix-16 digits of a scalar.
+fn wipe_digits(digits []i8) {
+	// unsafe: `digits` owns `digits.len` bytes.
+	unsafe { subtle.secure_zero_memory(digits.data, digits.len) }
+}
+
+fn basepoint_table() []AffineLookupTable {
+	mut bpt := unsafe { &BasepointTablePrecomp(basepoint_table_precomp) }
 	bpt.initonce.do_with_param(fn (mut o BasepointTablePrecomp) {
 		mut p := new_generator_point()
 		for i := 0; i < 32; i++ {
@@ -42,7 +45,8 @@ fn basepoint_table() []AffineLookupTable {
 // scalar_base_mult sets v = x * B, where B is the canonical generator, and
 // returns v.
 //
-// The scalar multiplication is done in constant time.
+// The scalar multiplication is done in constant time. The digits of x that it works with are
+// wiped before it returns.
 pub fn (mut v Point) scalar_base_mult(mut x Scalar) Point {
 	mut bpt_table := basepoint_table()
 
@@ -58,6 +62,10 @@ pub fn (mut v Point) scalar_base_mult(mut x Scalar) Point {
 	// We use a lookup table for each i to get x_i*16^(2*i)*B
 	// and do four doublings to multiply by 16.
 	digits := x.signed_radix16()
+	// The digits give the scalar back.
+	defer {
+		wipe_digits(digits)
+	}
 
 	mut multiple := AffineCached{}
 	mut tmp1 := ProjectiveP1{}
@@ -94,7 +102,8 @@ pub fn (mut v Point) scalar_base_mult(mut x Scalar) Point {
 
 // scalar_mult sets v = x * q, and returns v.
 //
-// The scalar multiplication is done in constant time.
+// The scalar multiplication is done in constant time. The digits of x that it works with are
+// wiped before it returns.
 pub fn (mut v Point) scalar_mult(mut x Scalar, q Point) Point {
 	check_initialized(q)
 
@@ -109,6 +118,10 @@ pub fn (mut v Point) scalar_mult(mut x Scalar, q Point) Point {
 	// We use the lookup table to get the x_i*Q values
 	// and do four doublings to compute 16*Q
 	digits := x.signed_radix16()
+	// The digits give the scalar back.
+	defer {
+		wipe_digits(digits)
+	}
 
 	// Unwrap first loop iteration to save computing 16*identity
 	mut multiple := ProjectiveCached{}
@@ -142,7 +155,7 @@ mut:
 }
 
 fn basepoint_naf_table() NafLookupTable8 {
-	mut bnft := &BasepointNaftablePrecomp{}
+	mut bnft := unsafe { &BasepointNaftablePrecomp(basepoint_naf_table_precomp) }
 	bnft.initonce.do_with_param(fn (mut o BasepointNaftablePrecomp) {
 		o.table.from_p3(new_generator_point())
 	}, bnft)

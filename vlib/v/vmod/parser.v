@@ -4,6 +4,10 @@ import os
 
 const err_label = 'vmod:'
 
+// valid_memory_models lists the explicit memory models accepted by the `memory`
+// field of v.mod. An empty value means the model is unspecified.
+pub const valid_memory_models = ['gc', 'none', 'nogc', 'freestanding']
+
 enum TokenKind {
 	module_keyword
 	field_key
@@ -22,15 +26,22 @@ enum TokenKind {
 
 pub struct Manifest {
 pub mut:
-	name         string
-	base_url     string
-	description  string
-	version      string
-	license      string
-	repo_url     string
-	repo_branch  string = 'master'
-	author       string
-	backend      string
+	name          string
+	base_url      string
+	description   string
+	version       string
+	license       string
+	repo_url      string
+	repo_branch   string = 'master'
+	author        string
+	backend       string
+	require_vprod bool
+	// value_semantics marks a module written for V's value semantics. Ownership programs
+	// that import it check its bodies like the standard library's.
+	value_semantics bool
+	// memory declares the project's memory model: '', 'gc', 'none', 'nogc' or
+	// 'freestanding'. `v memory --strict-memory` checks it against dependencies.
+	memory       string
 	dependencies []string
 	unknown      map[string][]string
 	catalog      map[string]string
@@ -253,6 +264,30 @@ fn (mut p Parser) parse() !Manifest {
 				if i + 1 >= tokens.len {
 					return error('${err_label} missing value for field "${field_name}"')
 				}
+				if field_name in ['require_vprod', 'value_semantics'] {
+					value := tokens[i + 1]
+					if value.typ != .ident || value.val !in ['true', 'false'] {
+						return error('${err_label} value of field "${field_name}" must be a boolean, at line ${tok.line}')
+					}
+					if field_name == 'require_vprod' {
+						mn.require_vprod = value.val == 'true'
+					} else {
+						mn.value_semantics = value.val == 'true'
+					}
+					i += 2
+					continue
+				}
+				if field_name == 'memory' {
+					value := tokens[i + 1]
+					if value.typ !in [.str, .ident]
+						|| (value.val != '' && value.val !in valid_memory_models) {
+						choices := valid_memory_models.map("'${it}'").join(', ')
+						return error('${err_label} value of field "memory" must be one of ${choices}, at line ${tok.line}')
+					}
+					mn.memory = value.val
+					i += 2
+					continue
+				}
 				if tokens[i + 1].typ !in [.str, .labr]
 					&& !(field_name == 'catalog' && tokens[i + 1].typ == .lcbr) {
 					return error('${err_label} value of field "${field_name}" must be either string or an array of strings, at line ${tok.line}')
@@ -350,7 +385,8 @@ fn (mut p Parser) parse() !Manifest {
 				continue
 			}
 			.comma {
-				if tokens[i - 1].typ !in [.str, .rabr, .rcbr] || tokens[i + 1].typ != .field_key {
+				if tokens[i - 1].typ !in [.str, .rabr, .rcbr, .ident]
+					|| tokens[i + 1].typ != .field_key {
 					return error('${err_label} invalid comma placement, at line ${tok.line}')
 				}
 				i++

@@ -20,7 +20,7 @@ fn new_test_c_environment() !TestCEnvironment {
 	os.mkdir_all(root)!
 	mut previous := map[string]string{}
 	for name in ['VFLAGS', 'VOSARGS', 'VTMP', 'V3CACHE', 'VTEST_KEEP_SESSION', 'VTEST_ONLY_FN',
-		'VTEST_ONLY', 'V_MACOS_V3_NO_FALLBACK'] {
+		'VTEST_ONLY'] {
 		if value := os.getenv_opt(name) {
 			previous[name] = value
 		}
@@ -29,13 +29,12 @@ fn new_test_c_environment() !TestCEnvironment {
 	os.setenv('VTMP', os.join_path(root, 'tmp'), true)
 	os.setenv('V3CACHE', test_c_module_cache, true)
 	os.setenv('VTEST_KEEP_SESSION', '1', true)
-	os.setenv('V_MACOS_V3_NO_FALLBACK', '1', true)
 	return TestCEnvironment{root, previous}
 }
 
 fn (e TestCEnvironment) restore() {
 	for name in ['VFLAGS', 'VOSARGS', 'VTMP', 'V3CACHE', 'VTEST_KEEP_SESSION', 'VTEST_ONLY_FN',
-		'VTEST_ONLY', 'V_MACOS_V3_NO_FALLBACK'] {
+		'VTEST_ONLY'] {
 		if value := e.previous[name] {
 			os.setenv(name, value, true)
 		} else {
@@ -47,7 +46,7 @@ fn (e TestCEnvironment) restore() {
 
 fn run_test_c(args []string) os.Result {
 	// Let V select an available compiler, including bundled TCC.
-	mut options := ['-new-compiler', '-no-retry-compilation']
+	mut options := ['-no-retry-compilation']
 	options << args
 	return cmdexec.run_with_timeout(@VEXE, options, 120_000)
 }
@@ -76,7 +75,7 @@ fn test_vtest_discards_generated_c_even_in_kept_sessions() ! {
 		source := os.join_path(e.root, 'example_test.v')
 		os.write_file(source, 'fn test_example() { assert ${passing} }\n')!
 		target := if passing { e.root } else { source }
-		result := run_test_c(['-b', 'c', 'test', target])
+		result := run_test_c(['-no-prod-options', '-b', 'c', 'test', target])
 		assert result.output.contains(if passing { '1 passed' } else { '1 failed' }), result.output
 		assert result.exit_code == if passing { 0 } else { 1 }, result.output
 		assert os.walk_ext(os.join_path(e.root, 'tmp'), '.c').len == 0, result.output

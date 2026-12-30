@@ -1,5 +1,7 @@
 import os
+import time
 import log
+import v.cmdexec
 
 const vexe = @VEXE
 const vroot = os.dir(vexe)
@@ -14,6 +16,11 @@ fn testsuite_begin() {
 		args := os.args[2..]
 		println(args)
 		exit(if args == failing_args { 1 } else { 0 })
+	}
+	// Keep all launcher invocations on the same unoptimized tool build.
+	flags := os.getenv('VFLAGS')
+	if '-no-prod-options' !in flags.fields() {
+		os.setenv('VFLAGS', (flags + ' -no-prod-options').trim_space(), true)
 	}
 }
 
@@ -140,6 +147,29 @@ fn test_retry_keeps_a_quoted_argument_whole() {
 	assert res.output.trim_space().ends_with('one two'), res.output
 }
 
+// Resolve the launcher build for the direct invocation, including a cold cache.
+fn cached_retry_binary() ?string {
+	if os.getenv('VTOOLS_NO_CACHE').trim_space().to_lower() in ['1', 'true', 'yes', 'on'] {
+		return none
+	}
+	res := cmdexec.run_in_merged_with_env(vexe, ['retry', '--help'], vroot, {
+		'VTOOLS_CACHE_VERBOSE': '1'
+	})
+	assert res.exit_code == 0, res.output
+	for line in res.output.split_into_lines() {
+		for prefix in ['> reusing the cached `vretry` at `',
+			'> recompiling `vretry`, because there is no cached binary at `'] {
+			if line.starts_with(prefix) && line.ends_with('`') && line.len > prefix.len + 1 {
+				path := line[prefix.len..line.len - 1]
+				if os.is_executable(path) {
+					return path
+				}
+			}
+		}
+	}
+	return none
+}
+
 // Direct and launcher runs both pass the first user argument to the parser.
 // Cover a first flag, the vector separator, and a real command named retry.
 fn test_retry_binary_run_directly_keeps_its_first_argument() {
@@ -154,9 +184,13 @@ fn test_retry_binary_run_directly_keeps_its_first_argument() {
 	$if windows {
 		binary += '.exe'
 	}
-	build := os.exec([vexe, '-cc', @CCOMPILER, '-o', binary,
-		os.join_path(vroot, 'cmd', 'tools', 'vretry.v')])
-	assert build.exit_code == 0, build.output
+	if cached := cached_retry_binary() {
+		os.cp(cached, binary)!
+	} else {
+		build := os.exec([vexe, '-cc', @CCOMPILER, '-o', binary,
+			os.join_path(vroot, 'cmd', 'tools', 'vretry.v')])
+		assert build.exit_code == 0, build.output
+	}
 
 	first_flag := os.exec([binary, '-r', '1', '--', vexe, 'version'])
 	dump_on_ci(first_flag)
@@ -186,5 +220,62 @@ fn test_retry_binary_run_directly_keeps_its_first_argument() {
 		result := os.exec(command_args)
 		assert result.exit_code == 0, result.output
 		assert result.output.trim_space() == 'direct-retry-command:kept', result.output
+	}
+}
+
+fn test_retry_suspends_and_resumes_with_its_foreground_command() {
+	$if linux {
+		script := os.find_abs_path_of_executable('script') or { return }
+		bash := os.find_abs_path_of_executable('bash') or { return }
+		// Bash manages the retry job. The child and then the shell must each
+		// regain terminal input after Ctrl+Z and fg.
+		parent := r'"$@"; echo returned; fg; read line; echo "parent-$line"'
+		child := r'echo ready; read line; echo "child-$line"'
+		args := [bash, '-m', '-c', parent, 'retry-job', vexe, 'retry', '-t', '5', '-r', '1', '--',
+			'sh', '-c', child]
+		mut proc := os.new_process(script)
+		proc.use_pgroup = true
+		proc.set_redirect_stdio()
+		proc.set_args(['-q', '-c', args.map(os.quoted_path(it)).join(' '), '/dev/null'])
+		proc.run()
+		mut output := ''
+		mut sent_stop := false
+		mut sent_input := false
+		started := time.new_stopwatch()
+		// stdout_read polls for pending bytes and returns immediately when empty.
+		for proc.is_alive() && started.elapsed() < 20 * time.second {
+			output += proc.stdout_read()
+			if !sent_stop && output.contains('ready') {
+				proc.stdin_write('\x1a')
+				sent_stop = true
+			}
+			if !sent_input && output.contains('returned') {
+				proc.stdin_write('one\ntwo\n')
+				sent_input = true
+			}
+			time.sleep(10 * time.millisecond)
+		}
+		if proc.is_alive() {
+			proc.signal_pgkill()
+			proc.signal_kill()
+			proc.wait()
+			proc.close()
+			assert false, 'retry terminal test timed out: ${output}'
+			return
+		}
+		proc.wait()
+		output += proc.stdout_read() + proc.stderr_read()
+		proc.close()
+		assert output.contains('child-one'), output
+		assert output.contains('parent-two'), output
+	}
+}
+
+fn test_wrappers_forward_child_flags() {
+	for wrapper in [['time'], ['timeout', '15'], ['timeout', '15', '--'], ['retry', '-r', '1']] {
+		child := ['--help', '-r', '7', '--delay', '2', '--foreground']
+		result := os.exec([vexe, ...wrapper, retry_exe, retry_probe, ...child])
+		assert result.exit_code == 0, result.output
+		assert result.output.contains(child.str()), result.output
 	}
 }

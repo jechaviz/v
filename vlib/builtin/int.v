@@ -172,6 +172,9 @@ pub fn (nn int) hex_full() string {
 pub fn (n int) str() string {
 	$if new_int ? {
 		return impl_i64_to_string(n)
+	} $else $if native ? {
+		// Use the native integer formatting helper when `new_int` is off.
+		return impl_i64_to_string(i64(n))
 	} $else {
 		return n.str_l(11)
 	}
@@ -426,6 +429,9 @@ pub fn (nn u32) hex() string {
 // Example: assert int(2).hex() == '2'
 // Example: assert int(200).hex() == 'c8'
 pub fn (nn int) hex() string {
+	if nn < -2147483648 || nn > 4294967295 {
+		return u64(nn).hex()
+	}
 	return u32(nn).hex()
 }
 

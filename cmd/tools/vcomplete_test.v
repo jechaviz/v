@@ -64,6 +64,9 @@ const test_cases = [
 		structure: [] // no test folders
 		completes: {
 			'v complet': ['complete']
+			'v tim':     ['time', 'timeout']
+			'v dif':     ['diff']
+			'v trace':   [] // tracev is retired
 		}
 	},
 	CompleteTestCase{
@@ -99,20 +102,20 @@ const test_cases = [
 			'v -cc clang run e':        ['examples/']
 			'v run':                    ['examples/']
 			'v run ':                   ['examples/']
-			'v run examples/':          ['ex1', 'ex2', 'ex3']
+			'v run examples/':          ['examples/ex1/', 'examples/ex2/', 'examples/ex3/']
 			'v run examples/ex':        ['examples/ex1/', 'examples/ex2/', 'examples/ex3/']
 			'v run examples/ex1':       ['examples/ex1/']
 			'v run examples/ex1/':      []
-			'v run examples/ex2/':      ['ex2_0.v', 'ex2_1.v']
+			'v run examples/ex2/':      ['examples/ex2/ex2_0.v', 'examples/ex2/ex2_1.v']
 			'v run examples/ex3/':      ['examples/ex3/ex3.v']
 			'v run examples/ex3/ex3.v': ['examples/ex3/ex3.v']
 			'v examp':                  ['examples/']
 			'v examples/f':             []
-			'v examples/':              ['ex1', 'ex2', 'ex3']
+			'v examples/':              ['examples/ex1/', 'examples/ex2/', 'examples/ex3/']
 			'v examples/ex':            ['examples/ex1/', 'examples/ex2/', 'examples/ex3/']
 			'v examples/ex1':           ['examples/ex1/']
 			'v examples/ex1/':          []
-			'v examples/ex2/':          ['ex2_0.v', 'ex2_1.v']
+			'v examples/ex2/':          ['examples/ex2/ex2_0.v', 'examples/ex2/ex2_1.v']
 			'v examples/ex3/':          ['examples/ex3/ex3.v']
 			'v examples/ex3/ex3.v':     ['examples/ex3/ex3.v']
 		}
@@ -135,29 +138,29 @@ const test_cases = [
 		// vfmt on
 		completes: {
 			// sub0
-			'v run ./':             ['sub0/', 'sub1/']
+			'v run ./':             ['./sub0/', './sub1/']
 			'v run ./s':            ['./sub0/', './sub1/']
 			'v run':                ['sub0/', 'sub1/']
 			'v run ':               ['sub0/', 'sub1/']
-			'v run sub0/':          ['ex1', 'ex2', 'ex3']
+			'v run sub0/':          ['sub0/ex1/', 'sub0/ex2/', 'sub0/ex3/']
 			'v run sub0/ex':        ['sub0/ex1/', 'sub0/ex2/', 'sub0/ex3/']
 			'v run sub0/ex1':       ['sub0/ex1/']
 			'v run sub0/ex1/':      []
-			'v run sub0/ex2/':      ['ex2_0.v', 'ex2_1.v']
+			'v run sub0/ex2/':      ['sub0/ex2/ex2_0.v', 'sub0/ex2/ex2_1.v']
 			'v run sub0/ex3/':      ['sub0/ex3/ex3.v']
 			'v run sub0/ex3/ex3.v': ['sub0/ex3/ex3.v']
 			'v su':                 ['sub0/', 'sub1/']
 			'v sub':                ['sub0/', 'sub1/']
 			'v sub0/f':             []
-			'v sub0/':              ['ex1', 'ex2', 'ex3']
+			'v sub0/':              ['sub0/ex1/', 'sub0/ex2/', 'sub0/ex3/']
 			'v sub0/ex':            ['sub0/ex1/', 'sub0/ex2/', 'sub0/ex3/']
 			'v sub0/ex1':           ['sub0/ex1/']
 			'v sub0/ex1/':          []
-			'v sub0/ex2/':          ['ex2_0.v', 'ex2_1.v']
+			'v sub0/ex2/':          ['sub0/ex2/ex2_0.v', 'sub0/ex2/ex2_1.v']
 			'v sub0/ex3/':          ['sub0/ex3/ex3.v']
 			'v sub0/ex3/ex3.v':     ['sub0/ex3/ex3.v']
 			// sub1
-			'v run sub1/':          ['vex1', 'vex2', 'vex3']
+			'v run sub1/':          ['sub1/vex1/', 'sub1/vex2/', 'sub1/vex3/']
 			'v sub1/vex1/':         []
 			'v sub1/vex2/':         []
 			'v sub1/vex3/':         ['sub1/vex3/vex3.v']
@@ -184,35 +187,28 @@ fn run_individual_test(case CompleteTestCase) ! {
 			os.mkdir_all(path) or { panic(err) }
 		}
 	}
-	for complete, expected in case.completes {
-		mut pre_strip := ''
-		mut post_strip := ''
-		mut complete_command := '${vexe} complete'
-		match case.shell {
-			.bash {
-				pre_strip = "COMPREPLY+=('"
-				post_strip = "')"
-				complete_command += ' bash'
-			}
-			.fish {
-				complete_command += ' fish'
-			}
-			.zsh {
-				pre_strip = 'compadd -U -S"" -- \''
-				post_strip = "';"
-				complete_command += ' zsh'
-			}
-			.powershell {
-				complete_command += ' powershell'
-			}
+	mut pre_strip := ''
+	mut post_strip := ''
+	match case.shell {
+		.bash {
+			pre_strip = "COMPREPLY+=('"
+			post_strip = "')"
 		}
-
+		.zsh {
+			pre_strip = 'compadd -U -S"" -- \''
+			post_strip = "';"
+		}
+		.fish, .powershell {}
+	}
+	cmd := [vexe, '-no-prod-options', 'complete', case.shell.str()]
+	for complete, expected in case.completes {
 		mut normalized_complete := complete
 		if case.shell == .powershell {
 			normalized_complete = normalized_complete.replace('/', '\\')
 		}
-		complete_command += ' ${normalized_complete}'
-		res := os.exec([...(os.split_args(complete_command) or { panic(err) })])
+		words := os.split_args(normalized_complete)!
+		res := os.exec([...cmd, ...words])
+		assert res.exit_code == 0, res.output
 		mut lines := res.output.split('\n')
 		for mut line in lines {
 			if case.shell == .powershell {
@@ -245,4 +241,37 @@ fn test_all_complete_cases() {
 	for case in test_cases {
 		run_individual_test(case)!
 	}
+}
+
+fn test_complete_single_file_respects_prefix() {
+	run_individual_test(CompleteTestCase{
+		structure: ['main.v']
+		completes: {
+			'v xyz':      []
+			'v run time': []
+			'v run ma':   ['main.v']
+			'v run':      ['main.v']
+		}
+	})!
+}
+
+fn test_complete_command_name_in_path_position() {
+	run_individual_test(CompleteTestCase{
+		structure: ['time.v', 'main.v']
+		completes: {
+			'v run time': ['time.v']
+			'v -o time':  ['time.v']
+		}
+	})!
+}
+
+fn test_complete_reduce_and_shader_flags() {
+	run_individual_test(CompleteTestCase{
+		completes: {
+			'v reduce -': ['-m', '--error_msg', '-c', '--command', '-p', '--cp', '-t', '--to',
+				'-w', '--fmt', '--version']
+			'v shader -': ['--help', '-h', '--force-update', '-u', '--verbose', '-v', '--slang',
+				'-l']
+		}
+	})!
 }

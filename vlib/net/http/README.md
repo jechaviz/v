@@ -7,6 +7,8 @@ opt-in, HTTP/2 — over plain TCP or with TLS termination.
 For building web applications on top of it, see [`veb`](../../veb), which has its
 own server and router.
 
+`http.fetch` appends `params` to any existing query, including a single flag such as `?a`.
+
 ## Response and handler helpers
 
 `http.redirect(url, code)` returns an empty redirect response with a `Location` header.
@@ -36,6 +38,31 @@ match `/%61pi`.
 An empty prefix passes the request through unchanged. Removing the entire path leaves `/`.
 Matching uses a string prefix: use `/api/` when a directory boundary is required. The wrapper
 supports mutable handlers and leaves the caller's request unchanged.
+
+## Serving a filesystem
+
+`http.file_server(root, options)` returns a `Handler` that serves any `io.fs`
+filesystem. It answers GET and HEAD, and other methods with 405. It serves
+`index.html` for a directory (or a listing, when enabled), redirects a
+directory URL without its trailing slash, sets an `ETag` from the content and
+honours `If-None-Match` with 304.
+
+`FileServerOptions` controls the index name, SPA fallback (`spa`), directory
+listing, `Cache-Control: max-age`, MIME overrides, and pre-compressed siblings
+(`foo.gz`, `foo.zst`, `foo.br`) negotiated through `Accept-Encoding`. Single
+`bytes` ranges are supported.
+
+```v
+import io.fs
+import net.http
+
+handler := http.file_server(fs.dir('public'), http.FileServerOptions{
+	spa: true
+})
+server := http.Server{
+	handler: handler
+}
+```
 
 ## Status reason phrases
 
@@ -94,13 +121,20 @@ one `Cookie` header as `name=value` pairs. A value goes through `sanitize_cookie
 cookie whose name is empty or contains `;`, `=`, a space, a control character or a non-ASCII
 byte is not sent. `Request.cookie_header_value` returns the header value that is sent.
 
-A positive `stop_copying_limit` caps the stored HTTP/1.1 or HTTP/2 response body in bytes,
+A positive `stop_copying_limit` caps the stored HTTP/1.1, HTTP/2 or HTTP/3 response body in bytes,
 independently of response headers and network read boundaries. HTTP/1.1 preserves the full body
 for nonpositive limits. Chunked HTTP/1.1 responses count body bytes after removing chunk framing.
 HTTP/1.1 still applies `Content-Encoding` decompression, and caps the resulting body at the limit.
 If the bounded compressed prefix cannot be decompressed, it retains the encoded prefix, as with
 ordinary response parsing. The client still reads the full response and invokes progress callbacks,
 so streaming downloads can keep a bounded preview without losing data in the callbacks.
+
+With `-d http3` and `enable_http3: true`, both progress callbacks receive each DATA chunk.
+As on HTTP/2, a zero copy limit keeps only the callbacks. A nonnegative
+`stop_receiving_limit` stops after the chunk that reaches the limit, so the final chunk can
+cross the threshold. Reaching it or returning a callback error cancels only that stream.
+The receive limit applies even while a callback is running. If callbacks fall behind, the
+client pauses reads on that stream until the queued data drains.
 
 Decoded response bodies are limited to 16 MiB total across `Content-Encoding` layers by default.
 Set `FetchConfig.max_total_decompressed_bytes` to a larger positive value for larger bodies; a
@@ -170,8 +204,9 @@ sets the total time allowed to receive that head (30 seconds by default); set it
 disable the deadline. `Server.read_timeout` continues to control individual reads and request
 bodies.
 
-HTTP/1.1 `Content-Length` bodies are limited to 8 MiB by default before the server allocates
-their storage. Set `Server.max_http1_request_body_size` to another positive byte count to
+HTTP/1.1 request bodies are limited to 8 MiB by default. The server checks `Content-Length`
+before allocation and applies the same limit to the cumulative decoded size of chunked bodies.
+Set `Server.max_http1_request_body_size` to another positive byte count to
 change the limit, or to `0` for no limit. A request above the limit receives `413 Request
 Entity Too Large` and the connection is closed. This setting applies to plain and TLS
 HTTP/1.1; HTTP/2 keeps its separate 8 MiB server limit. `parse_request` uses the same safe
@@ -179,7 +214,8 @@ HTTP/1.1; HTTP/2 keeps its separate 8 MiB server limit. `parse_request` uses the
 needs to set a different limit. Use an unlimited setting only when all clients are trusted.
 Negative limits are rejected. Invalid, overflowing, or conflicting `Content-Length` fields,
 and unsupported `Transfer-Encoding` fields, receive `400 Bad Request` and close the
-connection. Chunked request bodies are not supported by this parser.
+connection. HTTP/1.1 accepts a single `Transfer-Encoding: chunked` without `Content-Length`.
+The parser decodes chunks into `Request.data` and discards trailers.
 
 ## Identifying the client
 
@@ -267,15 +303,17 @@ fn client_ip(req http.Request) string {
 `event`, `data` and `retry` fields, then call `encode()` for a string or
 `encode_into(mut builder)` to append to a `strings.Builder`. Each event ends with a blank
 line. Data normalizes CRLF and CR line endings to LF and emits a `data:` field per line;
-CR and LF are removed from `id` and `event`. Empty fields and zero `retry` are omitted,
+CR and LF are removed from `id` and `event`. Empty fields and nonpositive `retry` are omitted,
 so an empty event encodes as a single LF and does not dispatch a browser message.
 
 ## Content type detection
 
 `http.detect_content_type(bytes)` recognizes common image, audio, video, document and archive
 signatures. It examines at most 512 bytes, plus up to three bytes to finish a UTF-8 sequence
-crossing that boundary. Text without a recognized document signature returns
-`text/plain; charset=utf-8`; other unknown content returns `application/octet-stream`.
+crossing that boundary. A leading UTF-16 byte order mark takes precedence over MPEG frame
+detection. The result is `text/plain; charset=utf-16le` for `FF FE` or
+`text/plain; charset=utf-16be` for `FE FF`. Other text without a recognized document signature
+returns `text/plain; charset=utf-8`. Unknown binary content returns `application/octet-stream`.
 Use sniffing only when no explicit content type is available. In particular, serving sniffed
 HTML from your application origin permits that content to run scripts.
 
@@ -311,11 +349,17 @@ the response URL's directory. `Max-Age` takes precedence over `Expires`, expired
 excluded, and `Secure` cookies are returned only for HTTPS. Header generation validates names
 and sanitizes and quotes values using the same rules as `Request.cookie_header_value()`.
 
+## Parsing HTTP text
+
+`parse_response` reads status lines ending in LF or CRLF.
+`parse_request_str` decodes chunked transfer framing before returning the request body.
+
 ## Cookies, headers and multipart
 
 Header value validation also works in `-check-overflow` builds: permitted TAB bytes are kept.
 
 `Request.add_cookie`/`Request.cookie` and `Response.cookies` handle cookies.
+`Response.cookies` trims whitespace around the equals sign in cookie and attribute pairs.
 `Response.cookies` reads `Max-Age` as a decimal integer: a positive number of seconds is
 stored in `Cookie.max_age`, zero or a negative number as `-1` (delete now). Any other value
 remains in `Cookie.unparsed`, which holds only the attributes that were not read.
@@ -345,6 +389,9 @@ Uploaded file names are untrusted input. `http.safe_filename(name)` returns the 
 component, treating both `/` and `\` as separators, and returns an error for an empty
 component, `.`, `..`, or a component containing NUL. Check the returned name against your
 destination directory and platform's file naming rules before writing the upload.
+
+When reading textual responses such as those printed by `curl -i`, `http.parse_response`
+accepts `HTTP/2` and `HTTP/3` status lines and reports versions `2.0` and `3.0` respectively.
 
 A `Header` holds at most `http.max_headers` (50) fields. `add_custom` and `set_custom`
 return an `http.HeaderLimitError` for a field that does not fit, and so do
@@ -407,6 +454,12 @@ new streams, lets active streams finish, and stops its reader when idle.
 
 If a non-idempotent request fails after transmission starts, the client returns an error
 without replaying it: a missing response does not prove that the server ignored the request.
+The error retains the underlying failure's message and code. In particular, read timeouts use
+`net.err_timed_out_code` for both GET and POST, including with the mbedTLS backend. The internal
+decision to suppress retries does not replace that code.
+The outer request loop retries unpooled requests (including requests through a proxy)
+only for idempotent methods. For HTTP/1.1, setting `max_retries` to `0` sends the
+initial request without replaying a failed exchange.
 
 ### Windows TLS handshake compatibility
 
@@ -418,6 +471,27 @@ Errors after sending a request do not trigger this backend fallback.
 
 The retry preserves certificate validation, configured certificates, HTTP/2 negotiation,
 request headers, method, and body. `-d no_vschannel` continues to select `net.ssl` directly.
+
+On Schannel, the following return `net.err_tls_certificate_invalid_code`, the code mbedTLS
+gives for a rejected server certificate, with the Schannel status in the message, and the
+request is not retried, not even on a fresh connection after a pooled one failed:
+
+- with `validate: true`, a server certificate that Schannel rejects;
+- a fatal alert from the server that is one of `bad_certificate`, `unsupported_certificate`,
+  `certificate_revoked`, `certificate_expired`, `certificate_unknown` or `unknown_ca`, sent
+  during the handshake or after the request and before any of the response, on an HTTP/1.1
+  connection (pooled, or with `disable_connection_reuse`) or with `enable_http2` and
+  `disable_connection_reuse`.
+
+Any other failure may be retried, and its error need not name the Schannel status. That
+includes every other alert, among them certificate alerts not listed above such as
+`certificate_required`. These cases are not covered either way: an alert on a pooled HTTP/2
+connection, an alert after part of the response, and a connection that fails before the
+client has read the alert.
+
+With connection reuse disabled, Schannel applies `read_timeout` and `write_timeout` separately
+after the TLS handshake. A stalled HTTPS upload reports a write timeout even if the server
+keeps the connection open.
 
 Redirect responses without a `Location` header, or with an empty `Location`, are returned
 to the caller without following another URL.

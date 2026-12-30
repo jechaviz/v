@@ -1,11 +1,16 @@
 // vtest build: !self_sandboxed_packaging? && !sanitized_job?
 import os
 import term
+import v.tempname
 import v.util.diff
 import v.util.vtest
 import time
 import runtime
 import benchmark
+
+$if windows {
+	import v.fixturetest
+}
 
 const skip_files = [
 	'non_existing.vv', // minimize commit diff churn, do not remove
@@ -75,6 +80,7 @@ mut:
 }
 
 struct Tasks {
+	output_dir    string // optional temporary directory shared by this batch
 	vexe          string
 	parallel_jobs int // 0 is using VJOBS, anything else is an override
 	label         string
@@ -83,7 +89,7 @@ mut:
 	all      []TaskDescription
 }
 
-fn test_all() {
+fn test_all() ! {
 	vroot := os.dir(vexe)
 	os.chdir(vroot) or {}
 	checker_dir := 'vlib/v/checker/tests'
@@ -114,6 +120,8 @@ fn test_all() {
 	}
 	js_checker_tests := ['index_expr_implicit_int_downcast_err.vv',
 		'js_number_requires_explicit_cast.vv']
+	// These literals straddle the signed 32-bit boundary and fit a 64-bit int.
+	int32_checker_tests := ['overflow_int_err.vv', 'const_int_overflow_err.vv']
 	raw_asm_checker_tests := ['asm_raw_label_ok.vv']
 	disable_explicit_mutability_tests := ['disable_explicit_mutability.vv']
 	fixture_import_tests := ['import_mod_as_import_alias_duplicate_err.vv',
@@ -122,28 +130,28 @@ fn test_all() {
 		'veb_context_param_mutability.vv', 'veb_ctx_on_fn_err.vv', 'veb_handler_param_type_err.vv']
 
 	checker_tests := get_tests_in_dir(checker_dir, false).filter(!it.contains('with_check_option')
-		&& it !in js_checker_tests && it !in raw_asm_checker_tests
+		&& it !in js_checker_tests && it !in raw_asm_checker_tests && it !in int32_checker_tests
 		&& it !in disable_explicit_mutability_tests && it !in fixture_import_tests)
 	parser_tests := get_tests_in_dir(parser_dir, false)
 	scanner_tests := get_tests_in_dir(scanner_dir, false)
 	global_tests := get_tests_in_dir(global_dir, false)
 	global_run_tests := get_tests_in_dir(global_run_dir, false)
 	// These fixtures exercise V3's checks of uninstantiated generic bodies.
-	v3_module_tests := ['generic_fn_own_module_private_access', 'generic_fn_private_access_err']
-	module_tests := get_tests_in_dir(module_dir, true).filter(it !in v3_module_tests)
+	v_module_tests := ['generic_fn_own_module_private_access', 'generic_fn_private_access_err']
+	module_tests := get_tests_in_dir(module_dir, true).filter(it !in v_module_tests)
 	run_tests := get_tests_in_dir(run_dir, false)
 	su_dir_tests := get_tests_in_dir(su_dir, false)
 	no_closures_tests := get_tests_in_dir(no_closures_dir, false)
 	checker_with_check_option_tests := get_tests_in_dir(checker_with_check_option_dir, false)
 
 	if os.user_os() == 'linux' {
+		// Each fixture now runs once and writes to its own executable path.
 		mut su_tasks := Tasks{
-			vexe:          vexe
-			parallel_jobs: 1
-			label:         '-skip-unused tests'
+			vexe:  vexe
+			label: '-skip-unused tests'
 		}
 		su_tasks.add('', su_dir, ' run ', '.run.out', su_dir_tests, false)
-		su_tasks.run()
+		su_tasks.run()!
 	}
 
 	if github_job == 'ubuntu-tcc' {
@@ -164,36 +172,28 @@ fn test_all() {
 		cte_tasks.add_evars('VAR=/opt/invalid/path', '', cte_dir, '-no-retry-compilation run', '.var_invalid.run.out', [
 			'using_comptime_env.vv',
 		], false)
-		cte_tasks.run()
+		cte_tasks.run()!
 	}
+	// Several variants run the same fixture. Give each its own executable so
+	// the worker pool can compile and run them independently.
 	mut ct_tasks := Tasks{
-		vexe:          vexe
-		parallel_jobs: 1
-		label:         'comptime define tests'
+		vexe:       vexe
+		label:      'comptime define tests'
+		output_dir: os.join_path(os.vtmp_dir(), 'comptime_defines_${tempname.compact_unique_token()}')
 	}
-	ct_tasks.add_checked_run('-d mysymbol run', '.mysymbol.run.out', [
-		'custom_comptime_define_error.vv',
-	])
-	ct_tasks.add_checked_run('-d mydebug run', '.mydebug.run.out', [
-		'custom_comptime_define_if_flag.vv',
-	])
-	ct_tasks.add_checked_run('-d nodebug run', '.nodebug.run.out', [
-		'custom_comptime_define_if_flag.vv',
-	])
-	ct_tasks.add_checked_run('run', '.run.out', ['custom_comptime_define_if_debug.vv'])
-	ct_tasks.add_checked_run('-g run', '.g.run.out', [
-		'custom_comptime_define_if_debug.vv',
-	])
-	ct_tasks.add_checked_run('-cg run', '.cg.run.out', [
-		'custom_comptime_define_if_debug.vv',
-	])
-	ct_tasks.add_checked_run('-d debug run', '.debug.run.out', [
-		'custom_comptime_define_if_debug.vv',
-	])
-	ct_tasks.add_checked_run('-d debug -d bar run', '.debug.bar.run.out', [
-		'custom_comptime_define_if_debug.vv',
-	])
-	ct_tasks.run()
+	ct_tasks.add_checked_run('-d mysymbol run', '.mysymbol.run.out', 'custom_comptime_define_error.vv')
+	flag_fixture := 'custom_comptime_define_if_flag.vv'
+	ct_tasks.add_checked_run('-d mydebug run', '.mydebug.run.out', flag_fixture)
+	ct_tasks.add_checked_run('-d nodebug run', '.nodebug.run.out', flag_fixture)
+	debug_fixture := 'custom_comptime_define_if_debug.vv'
+	ct_tasks.add_checked_run('run', '.run.out', debug_fixture)
+	ct_tasks.add_checked_run('-g run', '.g.run.out', debug_fixture)
+	// Only -cg uses the implicit path. An explicit -o would retain the C
+	// debug directory and add a note to the output being compared.
+	ct_tasks.add('', checker_dir, '-cg run', '.cg.run.out', [debug_fixture], false)
+	ct_tasks.add_checked_run('-d debug run', '.debug.run.out', debug_fixture)
+	ct_tasks.add_checked_run('-d debug -d bar run', '.debug.bar.run.out', debug_fixture)
+	ct_tasks.run()!
 
 	mut tasks := Tasks{
 		vexe:  vexe
@@ -206,6 +206,7 @@ fn test_all() {
 	tasks.add('', checker_dir, '-path "@vroot/${checker_dir}/testdata/import_modules|@vlib|@vmodules"',
 		'.out', fixture_import_tests, false)
 	tasks.add('', checker_dir, '-b js', '.js.out', js_checker_tests, false)
+	tasks.add('', checker_dir, '-arch x86 -check', '.out', int32_checker_tests, false)
 	// Keep raw assembly on the compiler selected for this test and its skip rules.
 	tasks.add('', checker_dir, '-cc ${@CCOMPILER}', '.out', raw_asm_checker_tests, false)
 	tasks.add('', scanner_dir, '', '.out', scanner_tests, false)
@@ -216,17 +217,17 @@ fn test_all() {
 	// optimizing compiler jobs still cover production mode.
 	module_options := $if tinyc { 'run' } $else { '-prod run' }
 	tasks.add('', module_dir, module_options, '.out', module_tests, true)
-	tasks.add('', module_dir, '-new-compiler ${module_options}', '.out', v3_module_tests, true)
+	tasks.add('', module_dir, '${module_options}', '.out', v_module_tests, true)
 	tasks.add('', run_dir, 'run', '.run.out', run_tests, false)
 	tasks.add('', checker_dir, '-disable-explicit-mutability run', '.disable_explicit_mutability.run.out', disable_explicit_mutability_tests, false)
 	tasks.add('', checker_with_check_option_dir, '-check', '.out', checker_with_check_option_tests, false)
 	tasks.add('', no_closures_dir, '-no-closures run', '.out', no_closures_tests, false)
-	tasks.run()
+	tasks.run()!
 }
 
-fn (mut tasks Tasks) add_checked_run(voptions string, result_extension string, tests []string) {
-	checker_dir := 'vlib/v/checker/tests'
-	tasks.add('', checker_dir, voptions, result_extension, tests, false)
+fn (mut tasks Tasks) add_checked_run(voptions string, result_extension string, test string) {
+	output := os.join_path(tasks.output_dir, 'program_${tasks.all.len}')
+	tasks.add('', 'vlib/v/checker/tests', '-o ${os.quoted_path(output)} ${voptions}', result_extension, [test], false)
 }
 
 fn (mut tasks Tasks) add(custom_vexe string, dir string, voptions string, result_extension string, tests []string,
@@ -256,13 +257,39 @@ fn bstep_message(mut bench benchmark.Benchmark, label string, msg string, sdurat
 	return bench.step_message_with_label_and_duration(label, msg, sduration)
 }
 
+// fixture_compiler_jobs is how many worker threads each fixture compiler gets, while `fixture_jobs`
+// fixtures compile at once on `available_cpus`, and at most the `configured_jobs` of VJOBS.
+fn fixture_compiler_jobs(available_cpus int, fixture_jobs int, configured_jobs int) int {
+	mut jobs := available_cpus / if fixture_jobs < 1 { 1 } else { fixture_jobs }
+	if jobs > configured_jobs {
+		jobs = configured_jobs
+	}
+	return if jobs < 1 { 1 } else { jobs }
+}
+
 // process an array of tasks in parallel, using no more than vjobs worker threads
-fn (mut tasks Tasks) run() {
+fn (mut tasks Tasks) run() ! {
 	if tasks.all.len == 0 {
 		return
 	}
+	if tasks.output_dir != '' {
+		os.mkdir(tasks.output_dir) or { panic(err) }
+	}
 	tasks.show_cmd = show_cmd
 	vjobs := if tasks.parallel_jobs > 0 { tasks.parallel_jobs } else { runtime.nr_jobs() }
+	// The fixture compilers share the CPUs with each other, like the compilers of `v test`:
+	// with every core busy running fixtures, the worker threads of each one only add
+	// overhead (one thread each retires about 12% fewer instructions).
+	previous_vjobs := os.getenv_opt('VJOBS')
+	os.setenv('VJOBS', fixture_compiler_jobs(runtime.nr_cpus(), vjobs, runtime.nr_jobs()).str(),
+		true)
+	defer {
+		if value := previous_vjobs {
+			os.setenv('VJOBS', value, true)
+		} else {
+			os.unsetenv('VJOBS')
+		}
+	}
 	mut bench := benchmark.new_benchmark()
 	bench.set_total_expected_steps(tasks.all.len)
 	mut work := chan TaskDescription{cap: tasks.all.len}
@@ -371,8 +398,11 @@ fn (mut tasks Tasks) run() {
 		eprintln(term.h_divider('-'))
 	}
 	eprintln(bench.total_message(tasks.label))
+	if tasks.output_dir != '' {
+		os.rmdir_all(tasks.output_dir) or { panic(err) }
+	}
 	if total_errors != 0 {
-		exit(1)
+		return error('${tasks.label}: ${total_errors} failed')
 	}
 }
 
@@ -435,26 +465,30 @@ fn (mut task TaskDescription) execute() {
 	}
 	mut expected := os.read_file(expected_out_path) or { panic(err) }
 	task.expected = clean_line_endings(expected)
-	task.found___ = clean_line_endings(res.output)
+	mut found := res.output
 	$if windows {
-		if task.is_module {
-			task.found___ = task.found___.replace_once('\\', '/')
-		}
+		found = fixturetest.slash_diagnostic_paths(found)
 	}
+	task.found___ = clean_line_endings(found)
 	if task.expected != task.found___ {
 		task.is_error = true
 		if should_autofix {
-			os.write_file(expected_out_path, res.output) or { panic(err) }
+			os.write_file(expected_out_path, found) or { panic(err) }
 		}
 	}
 }
 
 // fixture_outputs lists the executables and macOS debug symbol bundles that exist next to
-// the `.vv` fixtures of `dirs`, which is where compiling a fixture writes them.
+// the `.vv` fixtures of `dirs`, which is where compiling a fixture writes them, and the
+// folders with the C source of debug builds.
 fn fixture_outputs(dirs []string) []string {
 	mut outputs := []string{}
 	for dir in dirs {
 		for entry in os.ls(dir) or { continue } {
+			if entry.starts_with('.') && entry.contains('.v3cc.') {
+				outputs << os.join_path(dir, entry)
+				continue
+			}
 			if !entry.ends_with('.vv') {
 				continue
 			}
@@ -523,4 +557,11 @@ fn get_tests_in_dir(dir string, is_module bool) []string {
 
 fn get_max_ntries() int {
 	return if v_ci_musl { 3 } else { 1 }
+}
+
+fn test_fixture_compilers_share_the_cpus_within_vjobs() {
+	assert fixture_compiler_jobs(18, 18, 18) == 1
+	assert fixture_compiler_jobs(16, 4, 16) == 4
+	assert fixture_compiler_jobs(16, 1, 4) == 4
+	assert fixture_compiler_jobs(2, 8, 8) == 1
 }

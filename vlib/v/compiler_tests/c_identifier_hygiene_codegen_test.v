@@ -1,21 +1,11 @@
 import os
-
-const vexe = @VEXE
-const tests_dir = os.dir(@FILE)
-const v3_dir = os.dir(tests_dir)
-const vlib_dir = os.dir(v3_dir)
-const v3_src = os.join_path(v3_dir, 'v.v')
+import v.tempname
 
 fn test_c_identifier_hygiene_for_escaped_names_unix_and_main_const() {
-	pid := os.getpid()
-	v3_bin := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_test_${pid}')
-	os.rm(v3_bin) or {}
-	build :=
-		os.exec([vexe, '-gc', 'none', '-path', '${vlib_dir}' + '|@vlib|@vmodules', '-o', v3_bin,
-			'${v3_src}'])
-	assert build.exit_code == 0, build.output
-
-	src := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_input_${pid}.v')
+	root := os.join_path(os.vtmp_dir(), 'v_c_identifier_hygiene_${tempname.unique_token()}')
+	os.mkdir(root)!
+	defer { os.rmdir_all(root) or {} }
+	src := os.join_path(root, 'v_c_identifier_hygiene_input.v')
 	os.write_file(src, 'const block_size = 4
 
 struct Token {
@@ -112,10 +102,39 @@ fn main() {
 ') or {
 		panic(err)
 	}
-	bin := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_input_${pid}')
-	os.rm(bin) or {}
-	os.rm(bin + '.c') or {}
-	compile := os.exec([v3_bin, '${src}', '-b', 'c', '-o', bin])
+	bin := os.join_path(root, 'v_c_identifier_hygiene_input')
+	csym_src := os.join_path(root, 'v_c_identifier_hygiene_csym.v')
+	os.write_file(csym_src, 'fn C.unix(i64) i64
+
+fn main() {
+	println(int_str(int(C.unix(10))))
+}
+') or {
+		panic(err)
+	}
+	csym_c := os.join_path(root, 'v_c_identifier_hygiene_csym.c')
+
+	mut commands := [[@VEXE, src, '-b', 'c', '-o', bin], [@VEXE, csym_src, '-b', 'c', '-o', csym_c]]
+	objc_bin := os.join_path(root, 'v_c_identifier_hygiene_objc')
+	$if macos {
+		objc_src := os.join_path(root, 'v_c_identifier_hygiene_objc.m')
+		os.write_file(objc_src,
+			'#include <Cocoa/Cocoa.h>\n\nint v_point_sum(main__V3PointUnique p) {\n\treturn p.x + 1;\n}\n') or {
+			panic(err)
+		}
+		objc_v := os.join_path(root, 'v_c_identifier_hygiene_objc.v')
+		os.write_file(objc_v,
+			'#flag darwin -fobjc-arc\n#flag darwin -framework Cocoa\n#include "${objc_src}"\n\nstruct V3PointUnique {\n\tx int\n}\n\nfn C.v_point_sum(V3PointUnique) int\n\nfn main() {\n\tprintln(int_str(C.v_point_sum(V3PointUnique{x: 8})))\n}\n') or {
+			panic(err)
+		}
+		commands << [@VEXE, objc_v, '-b', 'c', '-o', objc_bin]
+	}
+	mut jobs := []thread os.Result{}
+	for command in commands {
+		jobs << spawn os.exec(command)
+	}
+	results := jobs.wait()
+	compile := results[0]
 	assert compile.exit_code == 0, compile.output
 
 	c_code := os.read_file(bin + '.c') or { panic(err) }
@@ -127,9 +146,9 @@ fn main() {
 	assert c_code.contains('i64 v_unix'), c_code
 	assert c_code.contains('i64 _v_true'), c_code
 	assert c_code.contains('i64 _v_false'), c_code
-	assert c_code.contains('i64 __v3_internal_symbol_local_v_stdin'), c_code
-	assert c_code.contains('i64 __v3_internal_symbol_local_v_stderr'), c_code
-	assert c_code.contains('i64 __v3_internal_symbol_local_v_stdout'), c_code
+	assert c_code.contains('i64 __internal_symbol_local_v_stdin'), c_code
+	assert c_code.contains('i64 __internal_symbol_local_v_stderr'), c_code
+	assert c_code.contains('i64 __internal_symbol_local_v_stdout'), c_code
 	// main functions named like declared C functions keep the module prefix, so
 	// they cannot collide with the libc prototypes.
 	assert c_code.contains('i64 main__access(i64 x)'), c_code
@@ -151,18 +170,7 @@ fn main() {
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space() == '124\n3\n5\n15'
 
-	csym_src := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_csym_${pid}.v')
-	os.write_file(csym_src, 'fn C.unix(i64) i64
-
-fn main() {
-	println(int_str(int(C.unix(10))))
-}
-') or {
-		panic(err)
-	}
-	csym_c := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_csym_${pid}.c')
-	os.rm(csym_c) or {}
-	csym_compile := os.exec([v3_bin, '${csym_src}', '-b', 'c', '-o', '${csym_c}'])
+	csym_compile := results[1]
 	assert csym_compile.exit_code == 0, csym_compile.output
 	csym_code := os.read_file(csym_c) or { panic(err) }
 	assert csym_code.contains('unix(10)'), csym_code
@@ -170,24 +178,13 @@ fn main() {
 	assert !csym_code.contains('C.unix'), csym_code
 
 	$if macos {
-		objc_src := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_objc_${pid}.m')
-		os.write_file(objc_src,
-			'#include <Cocoa/Cocoa.h>\n\nint v3_point_sum(main__V3PointUnique p) {\n\treturn p.x + 1;\n}\n') or {
-			panic(err)
-		}
-		objc_v := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_objc_${pid}.v')
-		os.write_file(objc_v,
-			'#flag darwin -fobjc-arc\n#flag darwin -framework Cocoa\n#include "${objc_src}"\n\nstruct V3PointUnique {\n\tx int\n}\n\nfn C.v3_point_sum(V3PointUnique) int\n\nfn main() {\n\tprintln(int_str(C.v3_point_sum(V3PointUnique{x: 8})))\n}\n') or {
-			panic(err)
-		}
-		objc_bin := os.join_path(os.temp_dir(), 'v3_c_identifier_hygiene_objc_${pid}')
-		objc_compile := os.exec([v3_bin, '${objc_v}', '-b', 'c', '-o', objc_bin])
+		objc_compile := results[2]
 		assert objc_compile.exit_code == 0, objc_compile.output
 		objc_code := os.read_file(objc_bin + '.c') or { panic(err) }
 		type_pos := objc_code.index('struct main__V3PointUnique {') or { -1 }
 		assert type_pos >= 0, objc_code
 		// Objective-C source bodies are compiled in a separate native unit.
-		assert !objc_code.contains('int v3_point_sum(main__V3PointUnique p) {'), objc_code
+		assert !objc_code.contains('int v_point_sum(main__V3PointUnique p) {'), objc_code
 		objc_run := os.exec([objc_bin])
 		assert objc_run.exit_code == 0, objc_run.output
 		assert objc_run.output.trim_space() == '9'

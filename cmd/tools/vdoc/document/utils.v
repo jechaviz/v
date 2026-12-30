@@ -32,11 +32,25 @@ fn last_comment_block(comments []DocComment) []DocComment {
 	return block.reverse()
 }
 
+// markdown_line_is_list_item reports whether a trimmed line starts with a list marker.
+pub fn markdown_line_is_list_item(line string) bool {
+	if line.len > 1 && line[1] == ` ` && line[0] in [`-`, `*`, `+`] {
+		return true
+	}
+	// Ordered markers in x.markdown have at most nine digits.
+	mut i := 0
+	for i < line.len && i < 9 && line[i].is_digit() {
+		i++
+	}
+	return i > 0 && i + 1 < line.len && line[i] == `.` && line[i + 1] == ` `
+}
+
 // merge_comment_lines merges the lines of a group of documentation comments into markdown.
 fn merge_comment_lines(comments []DocComment) string {
 	mut comment := ''
 	mut next_on_newline := true
 	mut is_codeblock := false
+	mut is_admonition := false
 	mut trimmed_indent := ''
 	for cmt in comments.map(it.text) {
 		line_loop: for line in cmt.split_into_lines() {
@@ -49,11 +63,28 @@ fn merge_comment_lines(comments []DocComment) string {
 				continue
 			}
 			has_codeblock_quote := l.starts_with('```')
+			has_admonition_quote := l.starts_with(':::')
 			if is_codeblock {
 				comment += l_normalized.trim_string_left(trimmed_indent) + '\n'
 				if has_codeblock_quote {
 					is_codeblock = false
 				}
+				continue
+			}
+			if is_admonition {
+				comment += l + '\n'
+				if has_admonition_quote {
+					is_admonition = false
+				}
+				continue
+			}
+			if has_admonition_quote {
+				if !last_ends_with_lb {
+					comment += '\n'
+				}
+				comment += l + '\n'
+				is_admonition = true
+				next_on_newline = true
 				continue
 			}
 			if has_codeblock_quote {
@@ -74,12 +105,15 @@ fn merge_comment_lines(comments []DocComment) string {
 				next_on_newline = true
 				continue
 			}
-			is_list := l.len > 1 && ((l[1] == ` ` && l[0] in [`-`, `*`, `+`])
-				|| (l.len > 2 && l[2] == ` ` && l[1] == `.` && l[0].is_digit()))
+			is_list := markdown_line_is_list_item(l)
 			line_before_spaces := l.before(' ')
 			if is_list || (l.starts_with('|') && l.ends_with('|'))
 				|| (l.starts_with('#') && line_before_spaces.count('#') == line_before_spaces.len) {
 				if comment != '' && !last_ends_with_lb {
+					// Only a list starting at 1 can interrupt a Markdown paragraph.
+					if is_list && l[0].is_digit() && !l.starts_with('1. ') {
+						comment += '\n'
+					}
 					comment += '\n'
 				}
 				comment += l + '\n'

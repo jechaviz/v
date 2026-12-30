@@ -1,5 +1,23 @@
 # Type checking
 
+Integer literals in plain assignments and individual `match` cases must fit the unsigned
+target type (`u8`, `u16`, `u32` or `u64`). For example, assigning `256` to a `u8` or
+matching a `u8` against `300` produces an overflow error.
+
+Label names must be unique within a function or script, including labels on loops.
+A nested function can use the same label as its enclosing function.
+
+A field default such as `callback FnPtr = FnPtr.nop` requires a declared static method
+when `FnPtr` is a function type alias. The checker reports an unknown method at the selector.
+
+The `@[deprecated]` attribute accepts an optional string literal message.
+For example, `@[deprecated: 'use new_fn()']` is valid and `@[deprecated: 5]` is rejected.
+
+A local declaration cannot reuse an imported module name or its alias. This also applies
+to each name in a multi-return declaration such as `dir, file := split(path)`. Choose
+a different local name or use `_` to discard a value. The checker also reports conflicts
+with the current module name in files that declare a single-component module path.
+
 Compiler stages can retain a checked expression's semantic identity with
 `TypeChecker.checked_expr_type_id(node)`. The returned `TypeId` belongs to that checker's
 interner; a different worker can assign the same number to a different type.
@@ -175,6 +193,9 @@ inside parentheses or a collapsed struct literal. Bare `nil` still requires an u
 Calls inferred inside a comptime sum-type branch use that branch's concrete variant type.
 Explicit generic arguments retain the types written at the call site.
 
+Checking and building a concrete generic instance report non-integer shift operands.
+For example, `fn twice[T](x T) T { return x << 1 }` accepts `twice(2)` and rejects `twice(2.5)`.
+
 Concrete generic instances report incompatible returned names and fields during checking and
 building, including generic closures and methods. For example, `fn flag[T](value T) bool`
 cannot return an `int` instance's `value`. Returns narrowed by type tests retain their normal
@@ -187,6 +208,12 @@ argument mismatch at the call. Spread arguments, embedded struct conversions, an
 by type tests or comptime field iteration retain their existing lowering and checking behavior.
 Loop bindings also retain the inferred types of their iterables, including local containers
 initialized from expressions whose types are resolved during lowering.
+
+Default `sort()` and `sorted()` require an ordering for aggregate element types. Arrays, maps,
+sum types, interfaces, and structs without `<` need a custom comparator. Concrete generic
+comparisons and `arrays.min`/`arrays.max` report unordered operands during checking, before C
+generation. Declared ordering operators, runtime smartcasts, and inactive comptime branches keep
+their normal behavior.
 
 Compiler integrations can prepare a `LibraryBodyFrontier` after the initial semantic check
 and pass reached declaration IDs to `TypeChecker.check_library_body_frontier_nodes`.
@@ -269,6 +296,15 @@ Returning a mutable array parameter in a value-array sum variant creates an inde
 A selected pointer-array variant keeps borrowing the caller's storage. Option and Result wrappers
 preserve the successful payload's ownership and their existing none or error cleanup.
 
+With `-autofree`, copying a value sum without direct pointer variants from retained indexed
+storage gives the destination independent owned payloads. This includes a sum field of an array
+element used in an append or struct initializer. Nested borrowed pointer variants keep their
+identity; nested owned pointer variants receive a new box and recursively cloned contents.
+A potentially owned pointer to an uncloneable resource cannot be copied this way. Sum variants
+with an erased or unknown C pointee layout need an explicit clone method on the enclosing type,
+even when a particular value is borrowed, because that type can also hold an owned allocation.
+Ordinary pointer fields remain references, and strict `-ownership` keeps its existing move policy.
+
 The following sum lifetime and cleanup checks apply with `-ownership` and `-autofree`, using
 `checker_sum_escape_d_ownership.v`. Autofree shares the escape analysis with ownership mode,
 but retains its compatibility copy policy instead of ownership's move policy. These are current
@@ -319,3 +355,97 @@ Same-sum wrappers preserve conditional cleanup even when their sources are borro
 Loop exits preserve the source loans held at `break` or `continue`, including labeled exits.
 Only paths that continue within the body reach a later replacement; replacements after the loop
 apply to its exited paths too.
+
+In `$for m in T.methods`, the checker reports unknown members of `FunctionData`.
+
+A named constant used as a fixed array size in a struct field must have an integer type.
+
+A struct cannot contain itself by value, including through nested fixed arrays.
+
+A cast takes one value. Destructure multiple return values before casting an individual result.
+
+Use `r.str()` to convert a rune to a UTF-8 string. The checker rejects `string(r)`.
+
+An interface cannot embed itself directly or through another interface.
+
+Use `math.fmod` for floating-point remainders. The checker rejects floats with `%` and `%=`.
+
+Each array initializer field (`len`, `cap` and `init`) can appear at most once.
+Array initializer fields `len` and `cap` require integer expressions.
+
+In a two-variable `for` loop the names must differ. Both positions can use `_` to discard values.
+
+An option with a struct payload cannot be constructed from a number.
+
+Wrapping a value in an option does not convert between strings and numbers.
+Use `?int(text.int())` or `?string(number.str())`.
+
+Comparing a plain variable such as an `int` or `string` with `none` is an error.
+An option variable can still be compared with `none` after a smart cast.
+
+## Raw x86 assembly checks
+`checker_asm_raw.v` checks operand widths and `checker_asm_raw_clobbers.v` checks undeclared
+writes. `doc/docs.md` says what they report. They do not model an assembler: a template they
+cannot read as plain AT&T code is not checked. The choices below rest on what GNU as 2.44, GCC 14
+and clang 19.1.7 did on x86-64 Linux; run them again before changing one.
+
+* A `rep` counts for the string instruction after it only where no assembler that takes the
+  spelling puts it elsewhere. `rep` on its own line, and `wait rep` on one line (which clang
+  refuses), reach the next instruction. Both encode `lock` and `rep` on separate lines, in either
+  order, and `lock` before a `rep movsb` line, as one instruction that faults. Other spellings of
+  `rep` with `lock` or `wait` are refused by GNU as, and refused or read in different ways by
+  clang, so none counts.
+* Alignment after a lone `rep` may emit padding that takes the prefix (`.p2align 4`), or nothing
+  (`.p2align 0`).
+* A fill byte is code: `.p2align 1, 0x41` at an odd offset makes the next `movl $1, %eax` write
+  `r8d`.
+* Some prefixes change what is written: `data16 push %rsi` pushes 16 bits, `rex.b movl $1, %esi`
+  writes `r14d`, and `rex.w movl` becomes a `movabs` that takes the next bytes.
+* In an i386 block clang ignores a clobber such as `rbx`, and GCC saves `ebx` for it.
+* GCC prints a narrow `A` operand at its own width; clang prints `eax` on i386 and `rax` on amd64.
+  clang gives two narrow `A` outputs one register, and GCC gives an `A` input the register of an
+  `a` input with the same value.
+* A `#` in a constraint hides the rest of its alternative: `=d#r` is `rdx`. `[name]` matches an
+  output, as a digit does.
+* Letters of a limited class, found by leaving one register free at a time: `Q` is `rax` to `rdx`,
+  `R` those and `rsi`, `rdi` and `rbp`, and `U` (GCC only) the call-clobbered registers.
+* The two-letter names were enumerated with both compilers, each with integer, floating, vector,
+  mask and constant operands. Those in `inline_asm_raw_other_names` never held a general register.
+
+`checker_asm_raw_pressure.v` checks that a raw amd64 block's operands and clobbers fit in the
+registers of `Q`, `R` and all 15 general-purpose registers. Its limits rest on what GCC 16.2,
+clang 24 and tcc 0.9.28rc (x86-64) did, at `-O2` unless named:
+
+* `r`, `q` and `l` fit 15 operands, 14 at `-O0`; `Q` fits 4 and `R` 7. A pinned register or a
+  clobber counts in every class that holds it: `a` with 3 `Q` fits, with 4 it does not.
+* Plain outputs share registers with inputs: 15 `=r` outputs with 15 different literal `r`
+  inputs build, 16 such literals do not. `=&r` outputs do not share.
+* From `-O1`, GCC gives equal literals one register, also beside a fixed input with the same value
+  (`"a" (100)` and `"r" (100)`). It also gives a literal the register of a variable that holds the
+  same value, in a fixed input or an in-out output, when both have one width in C. There `100` is an
+  `int`, which shares beside an `i32`, not beside a `u64`; `0x100000000` has 64 bits and shares
+  beside a `u64`.
+* clang does this at fewer levels. Equal literals, or a literal and a `+Q` output with the same
+  value, share at `-Os` and `-Oz`, not at `-O0` to `-O3` or `-Og`; a literal that C makes 64 bits
+  wide, such as `2147483648`, shares from `-O1`. Beside a fixed input or a `+a` output, a literal
+  shares only at `-Oz`, and only a nonzero value from -128 to 127 (`0xffffffff` is -1 there); one
+  that needs more than 32 bits, such as `0x100000000`, shares from `-O1`.
+* From `-O1`, GCC and clang give a fixed input and an in-out output one register when both hold the
+  same variable: four `+Q` outputs with `"a" (a)`, where `a` is one of them, build. GCC also does it
+  for two variables that hold one constant. Where clang knows that the value is a constant, in one
+  variable or in two, it shares only the values, and at the levels, at which a literal shares beside
+  a fixed input. With `+&Q`, or with a value that differs, both refuse the block.
+* With `-mapxf -mapx-inline-asm-use-gpr32`, `r`, `q` and `l` fit 30 operands (GCC refuses more
+  than 30 operands), and GCC's `U` 25; `Q` and `R` stay at 4 and 7.
+* tcc fits 14 `r` operands, and 14 `R`, as it lets `R` use any register; it refuses `Q` and `U`.
+* GCC and clang accept 16 `=r` outputs in a block they drop: under `if (0)`, also at `-O0`, or at
+  `-O2` without `volatile` when no output is read. With `volatile` both refuse it.
+* GCC spreads `=abcd` outputs over the four registers and refuses a fifth. clang puts all of them in
+  the first one listed, so it accepts any number, and two of them already overwrite each other. It
+  does the same with literal inputs of `abcd`.
+
+### Map key validation
+
+The checker rejects structs, dynamic arrays and maps as keys, including through aliases and
+generic substitutions. Fixed arrays can serve as keys when their elements support map key
+comparison. These restrictions do not apply to map values.

@@ -66,55 +66,40 @@ fn test_bytes_montgomery_infinity() {
 }
 
 const loworder_string = '26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85'
-const loworder_bytes = hex.decode(loworder_string) or { []u8{} }
 
-fn fn_cofactor(mut data []u8) bool {
-	if data.len != 64 {
-		panic('data.len should be 64')
-	}
+fn test_mult_by_cofactor() ! {
 	mut loworder := Point{}
-	loworder.set_bytes(loworder_bytes) or { return false }
+	loworder.set_bytes(hex.decode(loworder_string)!)!
 
+	// Use the generator directly to avoid rebuilding the fixed-base table twice.
+	b := new_generator_point()
 	mut s := new_scalar()
+	s.set_uniform_bytes(rand.bytes(64)!)!
 	mut p := Point{}
+	p.scalar_mult(mut s, b)
 	mut p8 := Point{}
-	s.set_uniform_bytes(data) or { panic(err) }
-	p.scalar_base_mult(mut s)
 	p8.mult_by_cofactor(p)
-
-	assert check_on_curve(p8) == true
+	assert check_on_curve(p8)
 
 	// 8 * p == (8 * s) * B
-	mut sc := Scalar{
-		s: [32]u8{}
-	}
-	sc.s[0] = u8(0x08)
-	s.multiply(s, sc)
+	mut eight := Scalar{}
+	eight.s[0] = 8
+	s.multiply(s, eight)
 	mut pp := Point{}
-	pp.scalar_base_mult(mut s)
-	if p8.equal(pp) != 1 {
-		return false
-	}
+	pp.scalar_mult(mut s, b)
+	assert p8.equal(pp) == 1
 
 	// 8 * p == 8 * (loworder + p)
 	pp.add(p, loworder)
 	pp.mult_by_cofactor(pp)
-	if p8.equal(pp) != 1 {
-		return false
-	}
+	assert p8.equal(pp) == 1
 
 	// 8 * p == p + p + p + p + p + p + p + p
 	pp.set(new_identity_point())
-	for i := 0; i < 8; i++ {
+	for _ in 0 .. 8 {
 		pp.add(pp, p)
 	}
-	return p8.equal(pp) == 1
-}
-
-fn test_mult_by_cofactor() {
-	mut data := rand.bytes(64)!
-
-	assert fn_cofactor(mut data) == true
+	assert p8.equal(pp) == 1
 }
 
 fn invert_works(mut xinv Scalar, x NotZeroScalar) bool {
@@ -135,67 +120,136 @@ fn test_scalar_invert() {
 	assert xx.equal(zero) == 1
 }
 
-fn test_multiscalarmultmatchesbasemult() {
+// All three inputs use the same generator B, so xB + yB + zB = (x + y + z)B.
+fn check_generator_sum(p Point, x Scalar, y Scalar, z Scalar, check_fixed_base bool) {
+	mut sum := Scalar{}
+	sum.add(x, y)
+	sum.add(sum, z)
+
+	// Read the little-endian scalar from the highest bit down. This reference
+	// uses neither the signed digit recodings nor the lookup tables under test.
+	b := new_generator_point()
+	mut expected := new_identity_point()
+	for i := sum.s.len * 8 - 1; i >= 0; i-- {
+		expected.add(expected, expected)
+		if (sum.s[i / 8] >> (i % 8)) & 1 != 0 {
+			expected.add(expected, b)
+		}
+	}
+	// Cross-check once per algorithm since scalar_base_mult rebuilds its table.
+	if check_fixed_base {
+		mut fixed := Point{}
+		fixed.scalar_base_mult(mut sum)
+		assert check_on_curve(fixed)
+		assert fixed.equal(expected) == 1
+	}
+	assert check_on_curve(p, expected)
+	assert expected.equal(p) == 1
+}
+
+fn test_multiscalarmultmatchesbasemult() ! {
+	b := new_generator_point()
 	for i in 0 .. 6 {
-		x := generate_scalar(100) or { panic(err) }
-		y := generate_scalar(5) or { panic(err) }
-		z := generate_scalar(2) or { panic(err) }
-		assert multiscalarmultmatchesbasemult(x, y, z) == true
+		x := generate_scalar(100)!
+		y := generate_scalar(5)!
+		z := generate_scalar(2)!
+		mut p := Point{}
+		p.multi_scalar_mult([x, y, z], [b, b, b])
+		check_generator_sum(p, x, y, z, i == 0)
 	}
 }
 
-fn multiscalarmultmatchesbasemult(xx Scalar, yy Scalar, zz Scalar) bool {
-	mut x := xx
-	mut y := yy
-	mut z := zz
-
-	mut p := Point{}
-	mut q1 := Point{}
-	mut q2 := Point{}
-	mut q3 := Point{}
-	mut check := Point{}
-	mut b := new_generator_point()
-
-	p.multi_scalar_mult([x, y, z], [b, b, b])
-
-	q1.scalar_base_mult(mut x)
-	q2.scalar_base_mult(mut y)
-	q3.scalar_base_mult(mut z)
-	check.add(q1, q2)
-	check.add(check, q3)
-
-	check_on_curve(p, check, q1, q2, q3)
-	return p.equal(check) == 1
-}
-
-fn vartime_multiscala_rmultmatches_basemult(xx Scalar, yy Scalar, zz Scalar) bool {
-	mut x := xx
-	mut y := yy
-	mut z := zz
-	mut p := Point{}
-	mut q1 := Point{}
-	mut q2 := Point{}
-	mut q3 := Point{}
-	mut check := Point{}
-	mut b := new_generator_point()
-
-	p.vartime_multiscalar_mult([x, y, z], [b, b, b])
-
-	q1.scalar_base_mult(mut x)
-	q2.scalar_base_mult(mut y)
-	q3.scalar_base_mult(mut z)
-	check.add(q1, q2)
-	check.add(check, q3)
-
-	check_on_curve(p, check, q1, q2, q3)
-	return p.equal(check) == 1
-}
-
-fn test_vartimemultiscalarmultmatchesbasemult() {
+fn test_vartimemultiscalarmultmatchesbasemult() ! {
+	b := new_generator_point()
 	for i in 0 .. 5 {
-		x := generate_scalar(100) or { panic(err) }
-		y := generate_scalar(5) or { panic(err) }
-		z := generate_scalar(2) or { panic(err) }
-		assert vartime_multiscala_rmultmatches_basemult(x, y, z) == true
+		x := generate_scalar(100)!
+		y := generate_scalar(5)!
+		z := generate_scalar(2)!
+		mut p := Point{}
+		p.vartime_multiscalar_mult([x, y, z], [b, b, b])
+		check_generator_sum(p, x, y, z, i == 0)
 	}
+}
+
+// scalar_with_a_top_digit returns a random scalar whose highest radix-16 digit is not zero, so that
+// multi_scalar_mult's first round of additions changes the sum.
+fn scalar_with_a_top_digit() !Scalar {
+	mut s := generate_scalar(100)!
+	for s.signed_radix16()[63] == 0 {
+		s = generate_scalar(100)!
+	}
+	return s
+}
+
+// The value v held before the call must not reach the result. The encodings are compared because
+// `equal` also accepts the invalid point (0:0:0:0), which a sum started from Point{} ends in.
+fn test_multiscalar_mults_ignore_the_previous_value_of_v() ! {
+	b := new_generator_point()
+	mut b2 := Point{}
+	b2.add(b, b)
+	mut x := scalar_with_a_top_digit()!
+	mut y := scalar_with_a_top_digit()!
+	mut xb := Point{}
+	xb.scalar_mult(mut x, b)
+	mut yb2 := Point{}
+	yb2.scalar_mult(mut y, b2)
+	mut sum := Point{}
+	sum.add(xb, yb2)
+	expected := sum.bytes()
+	mut identity := new_identity_point()
+	expected_empty := identity.bytes()
+	for name, start in {
+		'zero value': Point{}
+		'identity':   new_identity_point()
+		'an input':   b
+		'other':      xb
+	} {
+		mut p := start
+		mut returned := p.multi_scalar_mult([x, y], [b, b2])
+		assert p.bytes() == expected, 'multi_scalar_mult, v was ${name}'
+		assert returned.bytes() == expected, 'multi_scalar_mult returned, v was ${name}'
+		mut q := start
+		returned = q.vartime_multiscalar_mult([x, y], [b, b2])
+		assert q.bytes() == expected, 'vartime_multiscalar_mult, v was ${name}'
+		assert returned.bytes() == expected, 'vartime_multiscalar_mult returned, v was ${name}'
+		// A sum of no terms is the identity.
+		mut e := start
+		returned = e.multi_scalar_mult([]Scalar{}, []Point{})
+		assert e.bytes() == expected_empty, 'multi_scalar_mult of nothing, v was ${name}'
+		assert returned.bytes() == expected_empty, 'multi_scalar_mult of nothing returned, v was ${name}'
+		mut f := start
+		returned = f.vartime_multiscalar_mult([]Scalar{}, []Point{})
+		assert f.bytes() == expected_empty, 'vartime_multiscalar_mult of nothing, v was ${name}'
+		assert returned.bytes() == expected_empty, 'vartime_multiscalar_mult of nothing returned, v was ${name}'
+	}
+	// v may be one of the points itself.
+	for i in 0 .. 2 {
+		mut points := [b, b2]
+		points[i].multi_scalar_mult([x, y], points)
+		assert points[i].bytes() == expected, 'multi_scalar_mult, v is points[${i}]'
+		points = [b, b2]
+		points[i].vartime_multiscalar_mult([x, y], points)
+		assert points[i].bytes() == expected, 'vartime_multiscalar_mult, v is points[${i}]'
+	}
+}
+
+fn test_extended_coordinates_roundtrip() ! {
+	mut p := new_generator_point()
+	x, y, z, t := p.extended_coordinates()
+	mut q := Point{}
+	q.set_extended_coordinates(x, y, z, t)!
+	assert q.equal(p) == 1
+}
+
+fn test_set_extended_coordinates_rejects_off_curve() {
+	mut p := new_generator_point()
+	x, y, z, t := p.extended_coordinates()
+	mut bad_t := t
+	bad_t.zero()
+	mut q := Point{}
+	q.set_extended_coordinates(x, y, z, bad_t) or {
+		assert err.msg() == 'edwards25519: invalid point coordinates'
+		return
+	}
+	assert false, 'off-curve coordinates must be rejected'
 }

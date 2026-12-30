@@ -16,6 +16,14 @@ fn sample_bug_report() BugReport {
 	}
 }
 
+fn test_fenced_block_keeps_embedded_markdown_inside_the_report() {
+	source := "println('\n```\ncode\n```\n')"
+	assert fenced_block('v', source) == '````v\n${source}\n````'
+	output := 'before\n`````\nafter\n```'
+	assert fenced_block('', output) == '``````\n${output}\n``````'
+	assert fenced_block('sh', 'echo ``') == '```sh\necho ``\n```'
+}
+
 fn test_github_issue_form_uri_prefills_bug_report_fields() {
 	report := sample_bug_report()
 	uri := github_issue_form_uri(report)
@@ -52,4 +60,93 @@ fn test_prepare_bug_report_delivery_falls_back_to_local_report_for_large_reports
 	assert delivery.local_report_body.starts_with('# V Bug Report')
 	assert delivery.local_report_body.contains('### Current Behavior')
 	assert delivery.local_report_body.contains(report.current)
+}
+
+fn test_new_stored_c_error_report_extracts_sql_fields() {
+	report := new_stored_c_error_report('/tmp/v/program.tmp.c', 'linux', 'clang', '0.5.1 abcdef0',
+		'amd64', 'autofree gc:boehm', '/tmp/v/program.tmp.c:12:7: error: unknown type name "Foo"', [
+			'void main__main(void) {',
+			'\tFoo x;',
+		], [
+			'foo := Foo{}',
+		], 'fn main() {\n\tfoo := Foo{}\n}')
+	assert report.c_file_name == 'program.tmp.c'
+	assert report.target_os == 'linux'
+	assert report.ccompiler == 'clang'
+	assert report.v_version == '0.5.1 abcdef0'
+	assert report.arch == 'amd64'
+	assert report.build_options == 'autofree gc:boehm'
+	assert report.error_string == 'error: unknown type name "Foo"'
+	assert report.lines == 'void main__main(void) {\n\tFoo x;'
+	assert report.v_lines == 'foo := Foo{}'
+	assert report.v_source == 'fn main() {\n\tfoo := Foo{}\n}'
+}
+
+fn test_new_stored_c_error_report_handles_windows_c_file_path() {
+	report := new_stored_c_error_report('C:\\tmp\\program.tmp.c', 'windows', 'msvc', 'V 0.5.1',
+		'amd64', '', 'error: syntax error', []string{}, []string{}, '')
+	assert report.c_file_name == 'program.tmp.c'
+}
+
+fn test_c_error_string_skips_warning_lines() {
+	c_output := 'warning: unused command line argument\n  warning: note before error\nerror: invalid conversion'
+	assert c_error_string(c_output) == 'error: invalid conversion'
+}
+
+fn test_c_error_string_handles_msvc_error_codes() {
+	c_output := 'C:\\tmp\\program.tmp.c(19): error C2143: syntax error'
+	assert c_error_string(c_output) == 'error: C2143: syntax error'
+}
+
+fn test_c_error_string_preserves_fatal_error_diagnostics() {
+	c_output := '/tmp/program.tmp.c:7:1: fatal error: missing.h: No such file or directory'
+	assert c_error_string(c_output) == 'error: fatal error: missing.h: No such file or directory'
+}
+
+fn test_c_error_string_returns_empty_without_error_line() {
+	assert c_error_string('warning: unused command line argument\nnote: build stopped') == ''
+}
+
+fn test_c_error_string_preserves_v_internal_error_message() {
+	// v3-compiler-error reports stage an `error:`-prefixed message so it survives
+	// c_error_string as a nonempty, groupable diagnostic. Preserve the compiler stage
+	// too, so unrelated V3 failures do not collapse into the same stored error.
+	msg := 'error: the experimental V3 compiler hit an internal compiler error building this program during semantic checking (the stable V compiler built it successfully)'
+	assert c_error_string(msg) == msg
+}
+
+fn test_output_path_for_build_and_run() {
+	suffix := $if windows { '.exe' } $else { '' }
+	assert output_path('my project/main.v', '') == os.join_path('my project', 'main' + suffix)
+	path := output_path('hello.v', 'other directory/my app')
+	assert path == 'other directory/my app' + suffix
+	assert output_path('hello.v', 'other.exe') == 'other.exe'
+	command := quoted_command('my source.v', path, '-o ' + os.quoted_path(path))
+	assert command.ends_with('&& ' + os.quoted_path(os.real_path(path)))
+}
+
+fn test_output_path_does_not_enable_tool_flags() {
+	for name in ['-y', '-v', 'name with spaces', 'other.v'] {
+		opts := parse_options(['bug', '-o', name, 'main.v'])!
+		assert !opts.yes && !opts.verbose
+		assert opts.source == 'main.v'
+		assert opts.output == name
+		assert opts.compiler_args == ['-o', name]
+	}
+	opts := parse_options(['bug', '-y', '-v', 'main.v'])!
+	assert opts.yes && opts.verbose
+}
+
+fn test_non_building_commands_skip_the_run_step() {
+	for flag in ['-check', '-check-syntax', '-line-info', '-print-v-files', '-print-watched-files',
+		'-dump-target', '-h', '--help', '-version', '--version'] {
+		opts := parse_options(['bug', flag, 'main.v'])!
+		assert opts.no_executable
+		assert opts.compiler_args == [flag]
+		other := parse_options(['bug', '-output', flag, 'main.v'])!
+		assert !other.no_executable
+		assert other.output == flag
+	}
+	command := quoted_command('main.v', '', '-check')
+	assert command.ends_with('-check ' + os.quoted_path('main.v'))
 }

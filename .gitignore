@@ -28,14 +28,16 @@ a.out
 /v.c
 /v.*.c
 /v.c.out
-/v1_fallback
 /v_old
 /vdbg
 /vold
 /vnew
+/v_gpu
 /vprod
 /vprod_gcc
 /vprod_clang
+# compilers built by vlib/v/compiler_tests/native_backend_cli_test.v
+/native_backend_cli_v_*
 .vrepl_temp.v
 fns.txt
 .noprefix.vrepl_temp.v

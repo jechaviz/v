@@ -285,3 +285,83 @@ fn test_sdl_parse() ! {
 	query_type := query_def as ObjectTypeDefinitionNode
 	assert query_type.name.value == 'Query'
 }
+
+fn test_trailing_carriage_return() ! {
+	for ending in ['\r', '\r\n', '\n\r'] {
+		document := parse('{ a }' + ending, none)!
+		assert document.definitions.len == 1
+	}
+}
+
+fn test_truncated_tokens_return_errors() {
+	for input in ['.', '..', '"', '"""', '-', '1.', '1e', '1e+', '1e-', '-0.'] {
+		mut lexer := Lexer.new(Source.new(input, none, none))
+		if token := lexer.advance() {
+			assert false, '${input}: unexpected ${token.kind}'
+		} else {
+			assert err.msg().len > 0
+		}
+		if _ := parse(input, none) {
+			assert false, '${input}: expected a parse error'
+		}
+	}
+}
+
+fn test_numbers_at_end_of_input() ! {
+	for input in ['0', '-0', '123', '-123', '1.25', '1e3', '-0.5e-2', '2E+3'] {
+		mut lexer := Lexer.new(Source.new(input, none, none))
+		token := lexer.advance()!
+		assert token.kind in [.integer, .float]
+		assert token.value? == input
+		end := lexer.advance()!
+		assert end.kind == .eof
+	}
+}
+
+fn test_leading_whitespace_counts_all_indent_chars() {
+	assert leading_whitespace('') == 0
+	assert leading_whitespace('abc') == 0
+	assert leading_whitespace('    abc') == 4
+	assert leading_whitespace(' \t  abc') == 4
+}
+
+fn test_dedent_block_string_lines_removes_common_indent() {
+	assert dedent_block_string_lines(['', '    a', '      b']) == ['a', '  b']
+}
+
+fn test_print_block_string_splits_on_actual_line_endings() ! {
+	for ending in ['\n', '\r\n', '\r'] {
+		assert print_block_string('a${ending}b', BlockStringOptions{})? == '"""\na${ending}b\n"""'
+	}
+	assert print_block_string('  \r\n  b', BlockStringOptions{ minimize: true })? == '"""\n  \r\n  b"""'
+}
+
+fn test_print_block_string_handles_empty_value() ! {
+	assert print_block_string('', BlockStringOptions{})? == '""""""'
+	assert print_block_string('', BlockStringOptions{ minimize: true })? == '""""""'
+}
+
+fn test_get_location_with_lf_crlf_and_cr() ! {
+	source := Source{ body: 'abc\ndef' }
+	assert get_location(source, 0)! == SourceLocation{ line: 1, column: 1 }
+	assert get_location(source, 3)! == SourceLocation{ line: 1, column: 4 }
+	assert get_location(source, 4)! == SourceLocation{ line: 2, column: 1 }
+	assert get_location(source, 7)! == SourceLocation{ line: 2, column: 4 }
+
+	crlf := Source{ body: 'abc\r\ndef' }
+	assert get_location(crlf, 3)! == SourceLocation{ line: 1, column: 4 }
+	assert get_location(crlf, 4)! == SourceLocation{ line: 2, column: 1 }
+	assert get_location(crlf, 5)! == SourceLocation{ line: 2, column: 1 }
+
+	cr := Source{ body: 'abc\rdef' }
+	assert get_location(cr, 4)! == SourceLocation{ line: 2, column: 1 }
+
+	multi := Source{ body: 'a\nb\nc' }
+	assert get_location(multi, 4)! == SourceLocation{ line: 3, column: 1 }
+}
+
+fn test_dedent_preserves_only_the_first_lines_indent() {
+	assert dedent_block_string_lines(['first', '  second']) == ['first', 'second']
+	assert dedent_block_string_lines(['  same', '', '  same']) == ['  same', '', 'same']
+	assert dedent_block_string_lines(['', '   ']) == []
+}

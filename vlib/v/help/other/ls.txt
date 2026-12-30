@@ -1,4 +1,6 @@
-Installs, updates, and executes the V language server program
+Installs, updates, and runs the V language server (VLS).
+
+https://github.com/vlang/vls
 
 Usage:
   v ls [options] [ARGS]
@@ -12,9 +14,15 @@ Options:
   --update             Updates the installed language server.
   --check              Checks if the language server is installed.
   --force              Force install or update the language server.
+      --no-mcp         Do not stop a running V language server before updating.
+      --kill-mcp       Stop it without asking. The default answer is no.
   --source             Clone and build the language server from source.
   --ls                 Pass the arguments to the language server.
   -p, --path <string>  Path to the language server executable.
   -h, --help           Show this updater's help text. To show the help text for
                        the language server's, pass the `--ls` flag before it.
   --version            output version information and exit
+
+Use --install -p PATH to install a local executable in a new or existing VLS directory.
+Release updates select the host architecture and keep the installed binary during downloads.
+A failed source update stops before compilation. --check prints the path as stored.

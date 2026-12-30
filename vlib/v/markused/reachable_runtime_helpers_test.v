@@ -109,6 +109,34 @@ fn main() {
 	assert used['sync.Channel.closed_error']
 }
 
+fn test_channel_helpers_follow_reached_generic_type_arguments() {
+	for type_arg in ['int', 'chan int'] {
+		for reached in [false, true] {
+			call := if reached { 'extra()' } else { '' }
+			a, tc := checked_runtime_helper_source('module main
+struct Holder[T] {
+	v T
+}
+fn mk[T]() Holder[T] {
+	return Holder[T]{}
+}
+fn extra() {
+	q := mk[${type_arg}]()
+	println(typeof(q).name)
+}
+fn main() {
+	println("chan int")
+	${call}
+}
+')
+			used := mark_used(a, tc)
+			needs_channel := reached && type_arg == 'chan int'
+			assert used['sync.new_channel_st'] == needs_channel
+			assert used['sync.Channel.closed_error'] == needs_channel
+		}
+	}
+}
+
 fn test_float_helpers_follow_reachable_stringification() {
 	for reached in [false, true] {
 		call := if reached { 'extra()' } else { '' }
@@ -420,7 +448,7 @@ fn main() { values := [1, 2, 3]; assert values[0] == 1 }
 	a.nodes << flat.Node{
 		kind:  .import_decl
 		value: 'builtin.closure'
-		typ:   flat.source_type_id('__v3_builtin_closure_runtime')
+		typ:   flat.source_type_id('__v_builtin_closure_runtime')
 	}
 	used := mark_used(a, tc)
 	assert !used['closure.closure_init']
@@ -465,7 +493,7 @@ fn main() { value := ${source}; assert value == Choice.first }
 		a.nodes << flat.Node{
 			kind:  .import_decl
 			value: 'builtin.closure'
-			typ:   flat.source_type_id('__v3_builtin_closure_runtime')
+			typ:   flat.source_type_id('__v_builtin_closure_runtime')
 		}
 		used := mark_used(a, tc)
 		assert !used['closure.closure_init'], source
@@ -490,7 +518,7 @@ fn main() {
 	a.nodes << flat.Node{
 		kind:  .import_decl
 		value: 'builtin.closure'
-		typ:   flat.source_type_id('__v3_builtin_closure_runtime')
+		typ:   flat.source_type_id('__v_builtin_closure_runtime')
 	}
 	used := mark_used(a, tc)
 	assert used['AliasChoice.number']
@@ -515,7 +543,7 @@ fn main() {
 		a.nodes << flat.Node{
 			kind:  .import_decl
 			value: 'builtin.closure'
-			typ:   flat.source_type_id('__v3_builtin_closure_runtime')
+			typ:   flat.source_type_id('__v_builtin_closure_runtime')
 		}
 		used := mark_used(a, tc)
 		for helper in ['closure.closure_init', 'closure.closure_create_with_data',
@@ -539,7 +567,7 @@ fn main() { item := Item{ number: 3 }; ${source} }
 		a.nodes << flat.Node{
 			kind:  .import_decl
 			value: 'builtin.closure'
-			typ:   flat.source_type_id('__v3_builtin_closure_runtime')
+			typ:   flat.source_type_id('__v_builtin_closure_runtime')
 		}
 		used := mark_used(a, tc)
 		assert used['Item.value'], source
@@ -573,7 +601,7 @@ fn main() { values := [1, 2, 3]; assert values[0] == 1; ${call} }
 		mut a := p.parse_files([path, main_path])
 		for mut node in a.nodes {
 			if node.kind == .import_decl && node.value == 'builtin.closure' {
-				node.typ = flat.source_type_id('__v3_builtin_closure_runtime')
+				node.typ = flat.source_type_id('__v_builtin_closure_runtime')
 			}
 		}
 		mut tc := types.TypeChecker.new(a)
@@ -1004,5 +1032,244 @@ fn main() {
 		assert used['Kind__autostr'] == !custom
 		assert used['Kind.str'] == custom
 		assert !used['Other.str']
+	}
+}
+
+fn test_implicit_interface_str_keeps_shared_recursive_payload_dependencies() {
+	for body in ['println(item.str())', 'println(item)', 'println("\${item}")'] {
+		a, tc := checked_runtime_helper_source('module main
+interface Printable {
+	kind int
+	str() string
+}
+struct CommonLeaf {}
+fn common_format() string { return "common" }
+fn (value CommonLeaf) str() string { return common_format() }
+struct Shared {
+	next &Shared = unsafe { nil }
+	leaf CommonLeaf
+}
+type Payload = Shared
+struct LeftLeaf {}
+fn left_format() string { return "left" }
+fn (value LeftLeaf) str() string { return left_format() }
+struct RightLeaf {}
+fn right_format() string { return "right" }
+fn (value RightLeaf) str() string { return right_format() }
+struct HiddenLeaf {
+	value f64
+}
+fn hidden_format() string { return "hidden" }
+fn (value HiddenLeaf) str() string { return hidden_format() }
+struct Explicit {
+	kind int
+	payload Payload
+	leaf HiddenLeaf
+}
+fn explicit_format() string { return "explicit" }
+fn (value Explicit) str() string { return explicit_format() }
+struct Left {
+	kind int
+	payload Payload
+	leaf LeftLeaf
+}
+struct Right {
+	kind int
+	payload Payload
+	leaf RightLeaf
+}
+fn main() {
+	items := [Printable(Explicit{}), Printable(Left{}), Printable(Right{})]
+	for item in items {
+		${body}
+	}
+}
+')
+		// Each pass must retain both implementers' distinct dependencies after
+		// encountering their common recursive payload, without expanding an
+		// implementer that supplies its own formatter.
+		for _ in 0 .. 2 {
+			used := mark_used(a, tc)
+			for helper in ['CommonLeaf.str', 'common_format', 'LeftLeaf.str', 'left_format',
+				'RightLeaf.str', 'right_format', 'Explicit.str', 'explicit_format'] {
+				assert used[helper], '${body}: ${helper}'
+			}
+			assert !used['HiddenLeaf.str'], body
+			assert !used['hidden_format'], body
+			assert !used['f64.str'], body
+		}
+	}
+}
+
+fn test_similarly_named_initializer_does_not_keep_closure_map_helpers() {
+	a, tc := checked_runtime_helper_source('module main
+fn app_closure_runtime_state() int { return 1 }
+__global app_state = app_closure_runtime_state()
+fn main() { println(app_state) }
+')
+	used := mark_used(a, tc)
+	assert used['app_closure_runtime_state']
+	assert !used['new_map']
+	assert !used['map_free_nop']
+}
+
+fn check_builtin_method_receiver_source(name string, source string) (&flat.FlatAst, &types.TypeChecker, &PreparedMarkusedDecls) {
+	path := os.join_path(os.vtmp_dir(), 'v_builtin_method_receiver_${name}_${os.getpid()}.v')
+	os.write_file(path, source) or { panic(err) }
+	defer {
+		os.rm(path) or {}
+	}
+	mut p := parser.Parser.new(pref.new_preferences())
+	a := p.parse_file(path)
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	mut tc := types.TypeChecker.new(a)
+	tc.collect(a)
+	tc.diagnostic_files[path] = true
+	// Like a build of the compiler itself: the declarations are prepared while the
+	// checker runs, and markused then follows the call edges that the checker records.
+	prepared_thread := spawn prepare_markused_declarations(a, &tc, true)
+	tc.check_semantics()
+	prepared := prepared_thread.wait()
+	return a, &tc, prepared
+}
+
+fn main_fn_dependencies(a &flat.FlatAst, tc &types.TypeChecker) []string {
+	for i, node in a.nodes {
+		if node.kind == .fn_decl && node.value == 'main' {
+			return tc.direct_dependencies(i)
+		}
+	}
+	return []string{}
+}
+
+// A function called only inside the receiver of a builtin array or map method, like
+// `[a(), b()].filter(it != '')`, must stay in a build that trusts the checker's
+// call edges; it used to be dropped, and the C called an undefined function.
+fn test_calls_in_builtin_method_receivers_are_kept() {
+	mut a, tc, mut prepared := check_builtin_method_receiver_source('kept', "module main
+
+fn filtered() string {
+	return 'a'
+}
+
+fn first_one() string {
+	return 'b'
+}
+
+fn contained() string {
+	return 'c'
+}
+
+fn mapped() string {
+	return 'd'
+}
+
+fn map_value() int {
+	return 1
+}
+
+fn main() {
+	println(['x', filtered()].filter(it != ''))
+	println([first_one(), 'y'].first())
+	println(['z', contained()].contains('z'))
+	println([mapped()].map(it.len))
+	println({
+		'k': map_value()
+	}.keys())
+}
+")
+	defer { a.free_parents() }
+	assert tc.errors.len == 0, tc.errors.str()
+	names := ['filtered', 'first_one', 'contained', 'mapped', 'map_value']
+	used := mark_used_without_generic_detection_prepared(a, tc, mut prepared)
+	prepared.release()
+	for name in names {
+		assert used[name], name
+	}
+	dependencies := main_fn_dependencies(a, tc)
+	for name in names {
+		assert name in dependencies, name
+	}
+}
+
+fn test_calls_in_sort_receivers_are_kept() {
+	mut a, tc, mut prepared := check_builtin_method_receiver_source('sort', 'module main
+
+fn pick() int {
+	return 0
+}
+
+fn pick_descending() int {
+	return 0
+}
+
+fn pick_fixed() int {
+	return 0
+}
+
+fn main() {
+	mut groups := [[3, 1]]
+	groups[pick()].sort()
+	groups[pick_descending()].sort(a > b)
+	mut fixed_groups := [[3, 1]!]
+	fixed_groups[pick_fixed()].sort()
+}
+')
+	defer { a.free_parents() }
+	assert tc.errors.len == 0, tc.errors.str()
+	used := mark_used_without_generic_detection_prepared(a, tc, mut prepared)
+	prepared.release()
+	dependencies := main_fn_dependencies(a, tc)
+	for name in ['pick', 'pick_descending', 'pick_fixed'] {
+		assert used[name], name
+		assert name in dependencies, name
+	}
+}
+
+fn test_errors_in_sort_receivers_are_reported() {
+	mut a, tc, mut prepared := check_builtin_method_receiver_source('sort_errors', "module main
+
+fn pick(x int) int {
+	return x
+}
+
+fn main() {
+	mut groups := [[3, 1]]
+	groups[pick('a')].sort()
+	groups[pick('b')].sort(a > b)
+	mut fixed_groups := [[3, 1]!]
+	fixed_groups[pick('c')].sort()
+}
+")
+	defer { a.free_parents() }
+	prepared.release()
+	messages := tc.errors.map(it.msg)
+	assert messages.len == 3, messages.str()
+	for message in messages {
+		assert message == 'cannot use `string` as `int` in argument 1 to `pick`', message
+	}
+}
+
+// The receiver of a builtin array or map method is checked like any other receiver.
+fn test_errors_in_builtin_method_receivers_are_reported() {
+	mut a, tc, mut prepared := check_builtin_method_receiver_source('errors', "module main
+
+fn takes_int(x int) string {
+	return x.str()
+}
+
+fn main() {
+	println([takes_int('a')].filter(it != ''))
+	println({
+		'k': takes_int('b')
+	}.keys())
+}
+")
+	defer { a.free_parents() }
+	prepared.release()
+	messages := tc.errors.map(it.msg)
+	assert messages.len == 2, messages.str()
+	for message in messages {
+		assert message == 'cannot use `string` as `int` in argument 1 to `takes_int`', message
 	}
 }

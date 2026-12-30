@@ -9,16 +9,14 @@ module readline
 
 import term.termios
 import term
-import os
 import encoding.utf8.east_asian
 
-fn C.raise(sig int) int
-
-fn C.getppid() i32
+#include <signal.h>
 
 // Action defines what actions to be executed.
 enum Action {
 	eof
+	interrupt
 	nothing
 	insert_character
 	commit_line
@@ -42,8 +40,9 @@ enum Action {
 
 // enable_raw_mode enables the raw mode of the terminal.
 // In raw mode all key presses are directly sent to the program and no interpretation is done.
-// Please note that `enable_raw_mode` catches the `SIGUSER` (CTRL + C) signal.
-// For a method that does please see `enable_raw_mode_nosig`.
+// Please note that `enable_raw_mode` clears the `ISIG` flag, so CTRL + C does
+// not deliver the `SIGINT` signal to the process.
+// For a method that does not clear `ISIG`, please see `enable_raw_mode_nosig`.
 pub fn (mut r Readline) enable_raw_mode() {
 	if termios.tcgetattr(0, mut r.orig_termios) != 0 {
 		r.is_tty = false
@@ -68,8 +67,8 @@ pub fn (mut r Readline) enable_raw_mode() {
 
 // enable_raw_mode_nosig enables the raw mode of the terminal.
 // In raw mode all key presses are directly sent to the program and no interpretation is done.
-// Please note that `enable_raw_mode_nosig` does not catch the `SIGUSER` (CTRL + C) signal
-// as opposed to `enable_raw_mode`.
+// Please note that `enable_raw_mode_nosig` keeps the `ISIG` flag, so CTRL + C
+// delivers the `SIGINT` signal as opposed to `enable_raw_mode`.
 pub fn (mut r Readline) enable_raw_mode_nosig() {
 	if termios.tcgetattr(0, mut r.orig_termios) != 0 {
 		r.is_tty = false
@@ -103,10 +102,10 @@ pub fn (r Readline) read_char() !int {
 }
 
 // read_line_utf8 blocks execution in a loop and awaits user input
-// characters from a terminal until `EOF` or `Enter` key is encountered
+// characters from a terminal until `EOF`, `Ctrl+C` or `Enter` is encountered
 // in the input stream.
 // read_line_utf8 returns the complete UTF-8 input line as an UTF-32 encoded `[]rune` or
-// an error if the line is empty.
+// an error if the line is empty or Ctrl+C interrupts input.
 // The `prompt` `string` is output as a prefix text for the input capturing.
 // read_line_utf8 is the main method of the `readline` module and `Readline` struct.
 pub fn (mut r Readline) read_line_utf8(prompt string) ![]rune {
@@ -125,27 +124,28 @@ pub fn (mut r Readline) read_line_utf8(prompt string) ![]rune {
 		r.enable_raw_mode()
 	}
 	print(r.prompt)
+	mut action := Action.nothing
 	for {
 		flush_stdout()
 		c := r.read_char() or {
 			r.disable_raw_mode()
 			return err
 		}
-		a := r.analyse(c)
-		if r.execute(a, c) {
+		action = r.analyse(c)
+		if r.execute(action, c) {
 			break
 		}
 	}
 	r.previous_lines[0] = []rune{}
 	r.search_index = 0
 	r.disable_raw_mode()
+	if action == .interrupt {
+		return error('interrupted')
+	}
 	if r.current.len == 0 {
 		return error('empty line')
-	} else {
-		if r.current.last() == `\n` {
-			r.current.pop()
-		}
 	}
+	r.current = strip_line_ending(r.current)
 	return r.current
 }
 
@@ -157,10 +157,10 @@ pub fn (mut r Readline) read_line(prompt string) !string {
 }
 
 // read_line_utf8 blocks execution in a loop and awaits user input
-// characters from a terminal until `EOF` or `Enter` key is encountered
+// characters from a terminal until `EOF`, `Ctrl+C` or `Enter` is encountered
 // in the input stream.
 // read_line_utf8 returns the complete UTF-8 input line as an UTF-32 encoded `[]rune` or
-// an error if the line is empty.
+// an error if the line is empty or Ctrl+C interrupts input.
 // The `prompt` `string` is output as a prefix text for the input capturing.
 // read_line_utf8 is the main method of the `readline` module and `Readline` struct.
 // NOTE that this version of `read_line_utf8` is a standalone function without
@@ -187,11 +187,13 @@ fn (mut r Readline) analyse(c int) Action {
 		return Action.insert_character
 	}
 	match u8(c) {
-		`\0`, 0x3, 0x4 {
+		`\0`, 0x4 {
 			return .eof
-		} // NUL, End of Text, End of Transmission
+		} // NUL, End of Transmission
+		0x3 {
+			return .interrupt
+		} // Ctrl+C
 		`\n`, `\r` {
-			r.last_prefix_completion.clear()
 			return .commit_line
 		}
 		`\t` {
@@ -223,7 +225,6 @@ fn (mut r Readline) analyse(c int) Action {
 		} // CTRL + Z, SUB
 		else {
 			if c >= ` ` {
-				r.last_prefix_completion.clear()
 				return Action.insert_character
 			}
 			return Action.nothing
@@ -231,72 +232,82 @@ fn (mut r Readline) analyse(c int) Action {
 	}
 }
 
-// analyse_control returns an `Action` based on the type of input read by `read_char`.
-fn (r Readline) analyse_control() Action {
-	c := r.read_char() or { panic('Control sequence incomplete') }
-	match u8(c) {
-		`[` {
-			sequence := r.read_char() or { panic('Control sequence incomplete') }
-			match u8(sequence) {
-				`C` { return .move_cursor_right }
-				`D` { return .move_cursor_left }
-				`B` { return .history_next }
-				`A` { return .history_previous }
-				`H` { return .move_cursor_start }
-				`F` { return .move_cursor_end }
-				`1` { return r.analyse_extended_control() }
-				`2`, `3` { return r.analyse_extended_control_no_eat(u8(sequence)) }
-				else {}
-			}
+// analyse_control returns an `Action` for the escape sequence after an ESC.
+// The whole sequence is read, so the rest of a sequence that isn't known
+// (such as shift with an arrow) isn't inserted as characters.
+fn (mut r Readline) analyse_control() Action {
+	mut seq := []u8{}
+	for {
+		c := r.read_char() or { return .nothing }
+		if c < 32 && c != 27 {
+			return r.analyse(c)
 		}
-		else {}
+		if c > 0x7f {
+			return .nothing
+		}
+		seq << u8(c)
+		if escape_sequence_complete(seq) {
+			break
+		}
 	}
-
-	return .nothing
+	return escape_sequence_action(seq.bytestr())
 }
 
-// analyse_extended_control returns an `Action` based on the type of input read by `read_char`.
-// analyse_extended_control specialises in cursor control.
-fn (r Readline) analyse_extended_control() Action {
-	r.read_char() or { panic('Control sequence incomplete') } // Removes ;
-	c := r.read_char() or { panic('Control sequence incomplete') }
-	match u8(c) {
-		`5` {
-			direction := r.read_char() or { panic('Control sequence incomplete') }
-			match u8(direction) {
-				`C` { return .move_cursor_word_right }
-				`D` { return .move_cursor_word_left }
-				else {}
-			}
-		}
-		else {}
+// escape_sequence_complete returns true when `seq` (the bytes after an ESC) is
+// a whole escape sequence: a CSI sequence (`[`) ends with a byte from `@` to
+// `~`, an SS3 sequence (`O`) has one more byte, an ESC is a prefix for the
+// sequence after it (alt or option with an arrow in some terminals), and
+// anything else is one byte (alt with a key).
+fn escape_sequence_complete(seq []u8) bool {
+	// Only one extra ESC prefixes an arrow. Stop malformed input without
+	// recursively re-reading prefixes or buffering an unbounded CSI sequence.
+	if seq.len >= 32 {
+		return true
 	}
-
-	return .nothing
+	start := if seq.len > 0 && seq[0] == 27 { 1 } else { 0 }
+	if seq.len <= start {
+		return false
+	}
+	return match seq[start] {
+		`[` { seq.len > start + 1 && (seq.last() < 0x20 || seq.last() >= 0x40) }
+		`O` { seq.len == start + 2 }
+		else { true }
+	}
 }
 
-// analyse_extended_control_no_eat returns an `Action` based on the type of input byte given in `c`.
-// analyse_extended_control_no_eat specialises in detection of delete and insert keys.
-fn (r Readline) analyse_extended_control_no_eat(last_c u8) Action {
-	c := r.read_char() or { panic('Control sequence incomplete') }
-	match u8(c) {
-		`~` {
-			match last_c {
-				`3` { return .delete_right } // Suppr key
-				`2` { return .overwrite }
-				else {}
-			}
-		}
-		else {}
+// escape_sequence_action returns the `Action` for an escape sequence `seq` (the
+// bytes after an ESC). Terminals send different sequences for the same keys:
+// - Home and End are `[H` and `[F`, `OH` and `OF`, `[1~` and `[4~`, or `[7~`
+//   and `[8~`. The arrows can also be `OA` to `OD`.
+// - Ctrl with left or right (`[1;5D` and `[1;5C`) moves by word, and so does
+//   alt or option with left or right, which is `[1;3D` and `[1;3C`, `b` and `f`
+//   (like emacs, and the default of the macOS Terminal), or an ESC before
+//   `[D` and `[C`.
+fn escape_sequence_action(seq string) Action {
+	return match seq {
+		'[A', 'OA' { .history_previous }
+		'[B', 'OB' { .history_next }
+		'[C', 'OC' { .move_cursor_right }
+		'[D', 'OD' { .move_cursor_left }
+		'[H', 'OH', '[1~', '[7~' { .move_cursor_start }
+		'[F', 'OF', '[4~', '[8~' { .move_cursor_end }
+		'[3~' { .delete_right }
+		'[2~' { .overwrite }
+		'[1;5C', '[1;3C', 'f', '\x1b[C' { .move_cursor_word_right }
+		'[1;5D', '[1;3D', 'b', '\x1b[D' { .move_cursor_word_left }
+		else { .nothing }
 	}
-
-	return .nothing
 }
 
 // execute executes the corresponding methods on `Readline` based on `a Action` and `c int` arguments.
 fn (mut r Readline) execute(a Action, c int) bool {
+	// Only consecutive Tabs share a prefix and candidate offset.
+	if a != .completion {
+		r.completion_clear()
+	}
 	match a {
 		.eof { return r.eof() }
+		.interrupt { return r.interrupt() }
 		.insert_character { r.insert_character(c) }
 		.commit_line { return r.commit_line() }
 		.delete_left { r.delete_character() }
@@ -325,7 +336,7 @@ fn (mut r Readline) execute(a Action, c int) bool {
 fn get_screen_columns() int {
 	ws := Winsize{}
 	cols := if unsafe { C.ioctl(1, C.TIOCGWINSZ, &ws) } == -1 { 80 } else { int(ws.ws_col) }
-	return cols
+	return if cols > 0 { cols } else { 80 }
 }
 
 // shift_cursor warps the cursor to `xpos` with `yoffset`.
@@ -342,7 +353,8 @@ fn shift_cursor(xpos int, yoffset int) {
 }
 
 // calculate_screen_position returns a position `[x, y]int` based on various terminal attributes.
-fn calculate_screen_position(x_in int, y_in int, screen_columns int, char_count int, inp []int) []int {
+fn calculate_screen_position(x_in int, y_in int, width int, char_count int, inp []int) []int {
+	screen_columns := if width > 0 { width } else { 80 }
 	mut out := inp.clone()
 	mut x := x_in
 	mut y := y_in
@@ -381,6 +393,13 @@ fn get_prompt_offset(prompt string) int {
 	return prompt.len - len
 }
 
+// prompt_width is the number of columns that a line of the prompt takes on the
+// screen. ANSI escape codes, such as the codes that color the prompt, take no
+// columns.
+fn prompt_width(prompt_line string) int {
+	return east_asian.display_width(term.strip_ansi(prompt_line), 1)
+}
+
 // refresh_line redraws the current line, including the prompt.
 fn (mut r Readline) refresh_line() {
 	mut end_of_input := [0, 0]
@@ -389,7 +408,7 @@ fn (mut r Readline) refresh_line() {
 	} else {
 		r.prompt
 	}
-	last_prompt_width := east_asian.display_width(last_prompt_line, 1)
+	last_prompt_width := prompt_width(last_prompt_line)
 	current_width := east_asian.display_width(r.current.string(), 1)
 	cursor_prefix_width := east_asian.display_width(r.current[..r.cursor].string(), 1)
 
@@ -402,12 +421,33 @@ fn (mut r Readline) refresh_line() {
 	shift_cursor(0, -r.cursor_row_offset)
 	term.erase_toend()
 	print(last_prompt_line)
-	print(r.current.string())
+	print(r.display_text())
 	if end_of_input[0] == 0 && end_of_input[1] > 0 {
 		print('\n')
 	}
 	shift_cursor(cursor_pos[0], -(end_of_input[1] - cursor_pos[1]))
 	r.cursor_row_offset = cursor_pos[1]
+}
+
+// display_text is the line being edited as it's printed: the text itself, or
+// what highlight_callback returns for it.
+fn (r Readline) display_text() string {
+	text := r.current.string()
+	if r.highlight_callback == unsafe { nil } {
+		return text
+	}
+	return r.highlight_callback(text)
+}
+
+// interrupt discards the unfinished line without recording it in history.
+fn (mut r Readline) interrupt() bool {
+	r.current = []rune{}
+	r.cursor = 0
+	if r.is_tty {
+		r.refresh_line()
+		println('')
+	}
+	return true
 }
 
 // eof ends the line *without* a newline.
@@ -442,7 +482,6 @@ fn (mut r Readline) delete_character() {
 	r.cursor--
 	r.current.delete(r.cursor)
 	r.refresh_line()
-	r.completion_clear()
 }
 
 fn (mut r Readline) delete_word_left() {
@@ -451,40 +490,20 @@ fn (mut r Readline) delete_word_left() {
 	}
 
 	orig_cursor := r.cursor
-	if r.cursor >= r.current.len {
-		r.cursor = r.current.len - 1
-	}
-
-	if r.cursor > 0 && r.current[r.cursor] != ` ` && r.current[r.cursor - 1] == ` ` {
+	for r.cursor > 0 && r.current[r.cursor - 1] == ` ` {
 		r.cursor--
 	}
-
-	if r.current[r.cursor] == ` ` {
-		for r.cursor > 0 && r.current[r.cursor] == ` ` {
-			r.cursor--
-		}
-		for r.cursor > 0 && r.current[r.cursor - 1] != ` ` {
-			r.cursor--
-		}
-	} else {
-		for r.cursor > 0 {
-			if r.current[r.cursor - 1] == ` ` {
-				break
-			}
-			r.cursor--
-		}
+	for r.cursor > 0 && r.current[r.cursor - 1] != ` ` {
+		r.cursor--
 	}
-
 	r.current.delete_many(r.cursor, orig_cursor - r.cursor)
 	r.refresh_line()
-	r.completion_clear()
 }
 
 fn (mut r Readline) delete_line() {
 	r.current = []
 	r.cursor = 0
 	r.refresh_line()
-	r.completion_clear()
 }
 
 // suppr_character removes (suppresses) the character in front of the cursor.
@@ -589,7 +608,7 @@ fn (mut r Readline) history_previous() {
 	if r.skip_empty && prev_line == [] {
 		r.history_previous()
 	} else {
-		r.current = prev_line
+		r.current = prev_line.clone()
 		r.cursor = r.current.len
 		r.refresh_line()
 	}
@@ -601,7 +620,7 @@ fn (mut r Readline) history_next() {
 		return
 	}
 	r.search_index--
-	r.current = r.previous_lines[r.search_index]
+	r.current = r.previous_lines[r.search_index].clone()
 	r.cursor = r.current.len
 	r.refresh_line()
 }
@@ -656,18 +675,13 @@ fn (mut r Readline) completion_clear() {
 	r.last_completion_offset = 0
 }
 
-// suspend sends the `SIGSTOP` signal to the terminal.
+// suspend stops the program and the other processes in its process group, like
+// a terminal does for Ctrl+Z when it is not in raw mode.
 fn (mut r Readline) suspend() {
-	is_standalone := os.getenv('VCHILD') != 'true'
 	r.disable_raw_mode()
-	if !is_standalone {
-		// We have to SIGSTOP the parent v process
-		unsafe {
-			ppid := C.getppid()
-			C.kill(ppid, C.SIGSTOP)
-		}
-	}
-	unsafe { C.raise(C.SIGSTOP) }
+	// The parent can be `v` (in the same group) or the shell (in another one),
+	// so it must not be stopped by its process id.
+	C.kill(0, C.SIGTSTP)
 	r.enable_raw_mode()
 	r.refresh_line()
 	if r.is_tty {

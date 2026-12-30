@@ -1,0 +1,119 @@
+module verify
+
+import v.flat
+
+fn (mut g Generator) assertion_condition(id flat.NodeId, mut state State) !Value {
+	if int(id) < 0 || int(id) >= g.a.nodes.len { return g.expression(id, mut state) }
+	node := g.a.node(id)
+	if node.kind != .infix || node.children_count != 2 || node.op !in [.eq, .ne, .lt, .le, .gt,
+		.ge] {
+		return g.expression(id, mut state)
+	}
+	left_id := g.a.child(node, 0)
+	right_id := g.a.child(node, 1)
+	if g.contains_value_branch(left_id) || g.contains_value_branch(right_id) {
+		return g.expression(id, mut state)
+	}
+	left_node := g.a.node(left_id)
+	right_node := g.a.node(right_id)
+	if (g.is_wide_literal(left_id) && g.assertion_operand_pure(right_id))
+		|| (g.is_wide_literal(right_id) && g.assertion_operand_pure(left_id)) {
+		return g.expression(id, mut state)
+	}
+	for index, literal in [left_id, right_id] {
+		if !g.is_wide_literal(literal) { continue }
+		// The other operand is captured in its storage type, which is also the
+		// type of the literal.
+		captured := g.stored_value(g.expression(g.a.child(node, 1 - index), mut state)!)
+		value := g.wide_literal(literal, captured.typ) or { break }
+		return if index == 0 {
+			g.binary(node, node.op, value, captured, mut state)
+		} else {
+			g.binary(node, node.op, captured, value, mut state)
+		}
+	}
+	if (left_node.kind == .enum_val && g.assertion_operand_pure(right_id))
+		|| (right_node.kind == .enum_val && g.assertion_operand_pure(left_id)) {
+		// An enum member resolves against the other operand. Neither side is
+		// captured: members are constants and the other operand is pure.
+		return g.expression(id, mut state)
+	}
+	mut left := g.assertion_operand(left_id, mut state)!
+	mut right := g.assertion_operand(right_id, mut state)!
+	left_capture := !g.assertion_operand_pure(left_id)
+	right_capture := !g.assertion_operand_pure(right_id)
+	// Ordinary asserts snapshot operands for failure diagnostics using their V
+	// storage types. This boundary matters for C-promoted narrow expressions.
+	// Runtime contract clauses deliberately omit operand reporting and use the
+	// ordinary expression model instead (transform_assert_stmt).
+	if left_capture || (right_capture && !g.assertion_operand_constant(left_id)) {
+		left = g.stored_value(left)
+	}
+	if right_capture { right = g.stored_value(right) }
+	return g.binary(node, node.op, left, right, mut state)
+}
+
+// A named constant can give an arithmetic expression a different inferred
+// type than its evaluation precision. C captures the outer arithmetic in
+// that type before an ordinary assert compares its operands.
+fn (mut g Generator) assertion_operand(id flat.NodeId, mut state State) !Value {
+	mut node := g.a.node(id)
+	for node.children_count == 1 && (node.kind == .paren
+		|| (node.kind == .prefix && node.op in [.plus, .minus])) {
+		node = g.a.child_node(node, 0)
+	}
+	if node.kind == .infix && node.op in [.plus, .minus, .mul, .div] {
+		value := g.expression_with_storage(id, .opaque, .assertion, mut state)!
+		if value.typ == .float32 && g.has_imported_float_operand(id, state) {
+			return Value{ ...value, captured_f32: true }
+		}
+		return value
+	}
+	return g.size_or_value(id, mut state)
+}
+
+fn (g &Generator) assertion_operand_pure(id flat.NodeId) bool {
+	if int(id) < 0 || int(id) >= g.a.nodes.len { return false }
+	node := g.a.node(id)
+	return match node.kind {
+		.ident, .int_literal, .bool_literal, .string_literal, .sizeof_expr { true }
+		.selector, .paren, .cast_expr, .prefix {
+			node.children_count == 1 && g.assertion_operand_pure(g.a.child(node, 0))
+		}
+		.postfix {
+			node.op == .not && node.children_count == 1
+				&& g.a.child_node(node, 0).kind == .array_literal
+				&& g.assertion_operand_pure(g.a.child(node, 0))
+		}
+		.index, .array_literal {
+			mut pure := true
+			for child in g.a.children_of(node) {
+				if !g.assertion_operand_pure(child) { pure = false }
+			}
+			pure
+		}
+		else { false }
+	}
+}
+
+fn (g &Generator) assertion_operand_constant(id flat.NodeId) bool {
+	if int(id) < 0 || int(id) >= g.a.nodes.len { return false }
+	node := g.a.node(id)
+	return match node.kind {
+		.int_literal, .bool_literal, .string_literal, .sizeof_expr { true }
+		.paren, .cast_expr, .prefix {
+			node.children_count == 1 && g.assertion_operand_constant(g.a.child(node, 0))
+		}
+		else { false }
+	}
+}
+
+fn (g &Generator) contains_value_branch(id flat.NodeId) bool {
+	if int(id) < 0 || int(id) >= g.a.nodes.len { return false }
+	node := g.a.node(id)
+	if node.kind in [.if_expr, .match_stmt, .or_expr, .comptime_if] { return true }
+	for child in g.a.children_of(node) {
+		if g.contains_value_branch(child) { return true }
+	}
+	return false
+}

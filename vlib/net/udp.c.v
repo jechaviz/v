@@ -87,16 +87,18 @@ pub fn (mut c UdpConn) write_string(s string) !int {
 }
 
 pub fn (mut c UdpConn) write_to_ptr(addr Addr, b &u8, len int) !int {
-	res := C.sendto(c.sock.handle, b, len, 0, voidptr(&addr), addr.len())
-	if res >= 0 {
-		return res
-	}
-	code := error_code()
-	if code == int(error_ewouldblock) {
-		c.wait_for_write()!
-		socket_error(C.sendto(c.sock.handle, b, len, 0, voidptr(&addr), addr.len()))!
-	} else {
-		wrap_error(code)!
+	for {
+		res := C.sendto(c.sock.handle, b, len, 0, voidptr(&addr), addr.len())
+		if res >= 0 {
+			return res
+		}
+		code := error_code()
+		if code in [int(error_ewouldblock), int(error_eagain), C.EINTR] {
+			c.wait_for_write()!
+		} else {
+			wrap_error(code)!
+			break
+		}
 	}
 	return error('none')
 }
@@ -119,25 +121,23 @@ pub fn (c &UdpConn) read_ptr(buf_ptr &u8, len int) !(int, Addr) {
 		}
 	}
 	addr_len := u32(sizeof(Addr))
-	mut res := 0
 	if c.is_blocking {
 		// Honor read deadlines/timeouts before entering a blocking recvfrom call.
 		c.wait_for_read()!
 	}
-	res = C.recvfrom(c.sock.handle, voidptr(buf_ptr), len, 0, voidptr(&addr), &addr_len)
-	// A datagram may be empty: 0 bytes is a datagram received, not the end of a stream.
-	if res >= 0 {
-		return res, addr
-	}
-	code := error_code()
-	if code in [int(error_ewouldblock), int(error_eagain), C.EINTR] {
-		c.wait_for_read()!
-		// the retry keeps the same rule: an empty datagram is 0 bytes, not an error
-		res = C.recvfrom(c.sock.handle, voidptr(buf_ptr), len, 0, voidptr(&addr), &addr_len)
-		res2 := socket_error(res)!
-		return res2, addr
-	} else {
-		wrap_error(code)!
+	for {
+		res := C.recvfrom(c.sock.handle, voidptr(buf_ptr), len, 0, voidptr(&addr), &addr_len)
+		// A datagram may be empty: 0 bytes is a datagram received, not the end of a stream.
+		if res >= 0 {
+			return res, addr
+		}
+		code := error_code()
+		if code in [int(error_ewouldblock), int(error_eagain), C.EINTR] {
+			c.wait_for_read()!
+		} else {
+			wrap_error(code)!
+			break
+		}
 	}
 	return error('none')
 }
@@ -335,15 +335,10 @@ pub fn listen_udp(laddr string) !&UdpConn {
 fn new_udp_socket(local_addr Addr) !&UdpSocket {
 	family := local_addr.family()
 
-	sockfd := socket_error(C.socket(i32(family), i32(SocketType.udp), 0))!
+	sockfd := new_socket_handle(family, .udp, 0)!
 	mut s := &UdpSocket{
 		handle: sockfd
 		l:      local_addr
-		r:      Addr{
-			addr: AddrData{
-				Ip6: Ip6{}
-			}
-		}
 	}
 
 	s.set_option_bool(.reuse_addr, true)!

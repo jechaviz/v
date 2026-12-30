@@ -6,17 +6,36 @@ import time
 
 const probe_root = os.join_path(os.vtmp_dir(), 'v_testcov_file_handler_${os.getpid()}')
 
+const shared_root = os.join_path(os.vtmp_dir(), 'v_file_handler_shared_${os.getpid()}')
+
+fn testsuite_begin() {
+	if os.exists(shared_root) {
+		os.rmdir_all(shared_root) or { panic(err) }
+	}
+}
+
+fn testsuite_end() {
+	os.rmdir_all(shared_root) or {}
+}
+
+// Tests that change the directory contents use their own tree at probe_root.
+fn shared_fixture_folder() string {
+	if !os.exists(shared_root) {
+		return create_fixture_folder(shared_root)
+	}
+	return os.norm_path(os.real_path(shared_root))
+}
+
 // A fixed tree: a text file, a css file, an index.html and a subfolder holding
 // one file. Nothing here listens on a socket - the handler is called directly.
-fn fixture_folder() string {
-	os.rmdir_all(probe_root) or {}
-	os.mkdir_all(probe_root) or { panic(err) }
-	os.mkdir_all(os.join_path(probe_root, 'sub')) or { panic(err) }
-	os.write_file(os.join_path(probe_root, 'hello.txt'), 'hello world') or { panic(err) }
-	os.write_file(os.join_path(probe_root, 'page.css'), 'body{}') or { panic(err) }
-	os.write_file(os.join_path(probe_root, 'index.html'), '<h1>index</h1>') or { panic(err) }
-	os.write_file(os.join_path(probe_root, 'sub', 'deep.txt'), 'deep') or { panic(err) }
-	return os.norm_path(os.real_path(probe_root))
+fn create_fixture_folder(root string) string {
+	os.rmdir_all(root) or {}
+	os.mkdir_all(os.join_path(root, 'sub')) or { panic(err) }
+	os.write_file(os.join_path(root, 'hello.txt'), 'hello world') or { panic(err) }
+	os.write_file(os.join_path(root, 'page.css'), 'body{}') or { panic(err) }
+	os.write_file(os.join_path(root, 'index.html'), '<h1>index</h1>') or { panic(err) }
+	os.write_file(os.join_path(root, 'sub', 'deep.txt'), 'deep') or { panic(err) }
+	return os.norm_path(os.real_path(root))
 }
 
 fn handler(folder string, index_file string, auto_index bool) StaticHttpHandler {
@@ -37,10 +56,7 @@ fn fetch(mut h StaticHttpHandler, url string) http.Response {
 }
 
 fn test_a_regular_file_is_served_with_its_mime_type() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
 	txt := fetch(mut h, '/hello.txt')
 	assert txt.status_code == 200
@@ -56,10 +72,7 @@ fn test_a_regular_file_is_served_with_its_mime_type() {
 }
 
 fn test_a_missing_file_yields_the_no_such_file_document() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
 	for path in ['/missing.txt', '/nope/', '/sub/missing.txt'] {
 		r := fetch(mut h, path)
@@ -70,10 +83,7 @@ fn test_a_missing_file_yields_the_no_such_file_document() {
 }
 
 fn test_the_index_file_answers_the_folder_root() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
 	for path in ['/', '/index.html'] {
 		r := fetch(mut h, path)
@@ -89,10 +99,7 @@ fn test_the_index_file_answers_the_folder_root() {
 }
 
 fn test_auto_index_lists_the_folder_when_no_index_file_is_configured() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, '', true)
 	r := fetch(mut h, '/')
 	assert r.status_code == 200
@@ -110,7 +117,7 @@ fn test_directory_listing_escapes_untrusted_names() {
 		// Windows forbids angle brackets and double quotes in file names.
 		return
 	}
-	folder := fixture_folder()
+	folder := create_fixture_folder(probe_root)
 	defer {
 		os.rmdir_all(folder) or {}
 	}
@@ -139,7 +146,7 @@ fn test_directory_listing_escapes_untrusted_names() {
 	assert fetch(mut h, url_path_escape('/${plus_name}')).body == 'plus payload'
 
 	unsafe_dir_url := url_path_escape('/${unsafe_dir}')
-	dir_listing := fetch(mut h, unsafe_dir_url)
+	dir_listing := fetch(mut h, unsafe_dir_url + '/')
 	assert dir_listing.status_code == 200
 	assert dir_listing.body.contains('<title>Index of local folder &lt;svg onload=alert(1)&gt;</title>')
 	assert dir_listing.body.contains('href="${unsafe_dir_url}"')
@@ -147,7 +154,7 @@ fn test_directory_listing_escapes_untrusted_names() {
 }
 
 fn test_directory_listing_escapes_portable_untrusted_names() {
-	folder := fixture_folder()
+	folder := create_fixture_folder(probe_root)
 	defer { os.rmdir_all(folder) or {} }
 	name := "a&b' +.txt"
 	dir_name := "folder&'"
@@ -161,24 +168,20 @@ fn test_directory_listing_escapes_portable_untrusted_names() {
 	assert !root.body.contains(name)
 	assert root.body.contains('href="/a&amp;b%27%20%2B.txt"')
 	assert fetch(mut h, url_path_escape('/${name}')).body == 'portable payload'
-	listing := fetch(mut h, url_path_escape('/${dir_name}'))
+	listing := fetch(mut h, url_path_escape('/${dir_name}/'))
 	assert listing.status_code == 200
 	assert listing.body.contains('folder&amp;&#39;')
 	assert !listing.body.contains(dir_name)
 }
 
 fn test_a_directory_without_an_index_file_is_listed() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
-	// the trailing slash is trimmed, so both spellings land on the same folder.
-	// the listing embeds its own generation time, so compare everything but that
-	a := fetch(mut h, '/sub')
-	b := fetch(mut h, '/sub/')
+	redirect := fetch(mut h, '/sub?x=a+b')
+	assert redirect.status_code == 301
+	assert redirect.header.get(.location)? == '/sub/?x=a+b'
+	a := fetch(mut h, '/sub/')
 	assert a.status_code == 200
-	assert a.body.all_before('<p>Server time:') == b.body.all_before('<p>Server time:')
 	assert a.body.contains('<title>Index of local folder sub</title>')
 	assert a.body.contains('<a href="/sub/deep.txt">deep.txt</a>')
 	assert a.body.contains('<td>4</td>')
@@ -190,10 +193,7 @@ fn test_a_directory_without_an_index_file_is_listed() {
 }
 
 fn test_the_query_string_and_percent_escapes_are_stripped() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
 	assert fetch(mut h, '/hello.txt?x=1').body == 'hello world'
 	// %68 is 'h'; the URL is decoded before the path is built
@@ -203,10 +203,7 @@ fn test_the_query_string_and_percent_escapes_are_stripped() {
 }
 
 fn test_a_path_escaping_the_base_folder_is_forbidden() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
 	r := fetch(mut h, '/../hello.txt')
 	assert r.status_code == 403
@@ -240,7 +237,7 @@ fn test_symlinks_cannot_escape_the_served_folder() {
 	$if windows {
 		return
 	}
-	folder := fixture_folder()
+	folder := create_fixture_folder(probe_root)
 	sibling := '${folder}_secret'
 	os.mkdir_all(sibling)!
 	os.write_file(os.join_path(sibling, 'leak.txt'), 'leaked')!
@@ -280,34 +277,40 @@ fn test_serving_the_filesystem_root_preserves_descendant_access() {
 	$if windows {
 		return
 	}
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	mut h := handler(os.path_separator, 'index.html', false)
 	r := fetch(mut h, '${folder}/hello.txt')
 	assert r.status_code == 200
 	assert r.body == 'hello world'
 }
 
-// NOTE: the parent-directory cell is emitted as
-// `<td><a href="/sub/..">..</td>` - the anchor and the cell are both left
-// unclosed. Current markup is asserted verbatim.
-fn test_the_parent_row_keeps_its_unclosed_markup() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+fn test_parent_row_closes_its_anchor() {
+	folder := shared_fixture_folder()
 	mut h := handler(folder, 'index.html', true)
-	r := fetch(mut h, '/sub')
-	assert r.body.contains('<td><a href="/sub/..">..</td>')
+	r := fetch(mut h, '/sub/')
+	assert r.body.contains('<td><a href="/sub/..">..</a></td>')
+}
+
+fn test_directory_urls_and_literal_path_characters() ! {
+	folder := create_fixture_folder(probe_root)
+	defer { os.rmdir_all(folder) or {} }
+	mut h := handler(folder, 'index.html', true)
+	os.write_file(os.join_path(folder, 'sub', 'index.html'), 'index')!
+	assert fetch(mut h, '/sub').header.get(.location)? == '/sub/'
+	assert fetch(mut h, '/sub/').body == 'index'
+	os.write_file(os.join_path(folder, 'a+b.txt'), 'plus')!
+	assert fetch(mut h, '/a+b.txt').body == 'plus'
+	$if !windows {
+		os.write_file(os.join_path(folder, 'a?b.txt'), 'question')!
+		assert fetch(mut h, '/a%3Fb.txt?q=1').body == 'question'
+	}
+	os.write_file(os.join_path(folder, myexe_name + '.txt'), 'similar')!
+	assert get_folder_index_html(folder, '', true).contains(myexe_name + '.txt')
+	assert myexe_name == os.file_name(os.executable())
 }
 
 fn test_path_to_entity_builds_uri_relative_urls() {
-	folder := fixture_folder()
-	defer {
-		os.rmdir_all(folder) or {}
-	}
+	folder := shared_fixture_folder()
 	inner := path_to_entity(os.join_path(folder, 'sub', 'deep.txt'), 'sub')
 	assert inner.fname == 'deep.txt'
 	assert inner.url == '/sub/deep.txt'

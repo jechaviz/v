@@ -242,7 +242,7 @@ pub fn (a Any) default_to(value Any) Any {
 // `key` supports a small query syntax scheme:
 // Maps can be queried in "dotted" form e.g. `a.b.c`.
 // quoted keys are supported as `a."b.c"` or `a.'b.c'`.
-// Arrays can be queried with `a[0].b[1].[2]`.
+// Arrays accept consecutive non-negative decimal indices, as in `a[0].b[1][2]`.
 pub fn (m map[string]Any) value(key string) Any {
 	return Any(m).value(key)
 }
@@ -257,12 +257,31 @@ pub fn (m map[string]Any) as_strings() map[string]string {
 	return result
 }
 
+// is_bare_toml_key returns whether `k` is a valid TOML bare key
+// (`[A-Za-z0-9_-]+`). Any other key must be quoted on encode, or it either
+// fails to parse again (e.g. a `#` truncated by a comment) or silently
+// becomes a dotted path (`a.b` decodes as the table `a` holding `b`).
+fn is_bare_toml_key(k string) bool {
+	if k == '' {
+		return false
+	}
+	for c in k.bytes() {
+		match c {
+			`a`...`z`, `A`...`Z`, `0`...`9`, `_`, `-` {}
+			else {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // to_toml returns the contents of the map
 // as a TOML encoded `string`.
 pub fn (m map[string]Any) to_toml() string {
 	mut toml_text := ''
 	for k, v in m {
-		key := if k.contains(' ') { '"${k}"' } else { k }
+		key := if is_bare_toml_key(k) { k } else { '"${escape_basic_string(k)}"' }
 		toml_text += '${key} = ${v.to_toml()}\n'
 	}
 	toml_text = toml_text.trim_right('\n')
@@ -275,7 +294,7 @@ pub fn (m map[string]Any) to_inline_toml() string {
 	mut toml_text := '{'
 	mut i := 1
 	for k, v in m {
-		key := if k.contains(' ') { '"${k}"' } else { k }
+		key := if is_bare_toml_key(k) { k } else { '"${escape_basic_string(k)}"' }
 		delimiter := if i < m.len { ',' } else { '' }
 		toml_text += ' ${key} = ${v.to_toml()}${delimiter}'
 		i++
@@ -317,16 +336,16 @@ pub fn (a []Any) to_toml() string {
 // `key` supports a small query syntax scheme:
 // Maps can be queried in "dotted" form e.g. `a.b.c`.
 // quoted keys are supported as `a."b.c"` or `a.'b.c'`.
-// Arrays can be queried with `a[0].b[1].[2]`.
+// Arrays accept consecutive non-negative decimal indices, as in `a[0].b[1][2]`.
 pub fn (a Any) value(key string) Any {
-	key_split := parse_dotted_key(key) or { return null }
+	key_split := parse_key_parts(key) or { return null }
 	return a.value_(a, key_split)
 }
 
 // value_opt queries a value from the current element's tree. Returns an error
 // if the key is not valid or there is no value for the key.
 pub fn (a Any) value_opt(key string) !Any {
-	key_split := parse_dotted_key(key) or { return error('invalid dotted key') }
+	key_split := parse_key_parts(key) or { return error('invalid dotted key') }
 	x := a.value_(a, key_split)
 	if x is Null {
 		return error('no value for key')
@@ -335,21 +354,24 @@ pub fn (a Any) value_opt(key string) !Any {
 }
 
 // value_ returns the `Any` value found at `key`.
-fn (a Any) value_(value Any, key []string) Any {
+fn (a Any) value_(value Any, key []KeyPart) Any {
 	if key.len == 0 {
 		return null
 	}
-	mut any_value := null
-	k, index := parse_array_key(key[0])
-	if k == '' {
-		arr := value as []Any
-		any_value = arr[index] or { return null }
+	name_len, indices := parse_array_key(key[0]) or { return null }
+	mut any_value := value
+	if name_len > 0 {
+		if value is map[string]Any {
+			any_value = value[key[0].name[..name_len]] or { return null }
+		} else {
+			return null
+		}
 	}
-	if value is map[string]Any {
-		any_value = value[k] or { return null }
-		if index > -1 {
-			arr := any_value as []Any
-			any_value = arr[index] or { return null }
+	for index in indices {
+		if any_value is []Any {
+			any_value = any_value[index] or { return null }
+		} else {
+			return null
 		}
 	}
 	if key.len <= 1 {
@@ -360,7 +382,7 @@ fn (a Any) value_(value Any, key []string) Any {
 			return a.value_(any_value, key[1..])
 		}
 		else {
-			return value
+			return null
 		}
 	}
 }

@@ -2,6 +2,7 @@ module main
 
 import os
 import rand
+import v.cmdexec
 import v.vmod
 import test_utils { cmd_fail_args, cmd_ok_args }
 
@@ -27,6 +28,15 @@ fn testsuite_begin() {
 
 fn testsuite_end() {
 	os.rmdir_all(test_path) or {}
+}
+
+fn run_local_install_variant(exe string, c LocalInstallCase, store string) os.Result {
+	// Keep the per-store settings local to the child while the launcher runs.
+	return cmdexec.run_in_merged_with_env(exe, ['install', ...c.args], c.workdir, {
+		'VMODULES':             store
+		'VTMP':                 os.join_path(store, 'vtmp')
+		local_installs_dir_env: os.join_path(store, 'local_installs')
+	})
 }
 
 fn test_install_from_local_git_repository_variants() ! {
@@ -86,23 +96,19 @@ fn test_install_from_local_git_repository_variants() ! {
 			workdir:     test_path
 		},
 	]
+	stores := []string{len: cases.len, init: os.join_path(test_path, 'vmodules_case_${index}')}
+	// The path-with-spaces case exercises the launcher, which may need to build VPM.
+	// Use the linked CLI for the other repositories while that build runs.
+	launcher := spawn run_local_install_variant(@VEXE, cases[0], stores[0])
+	mut results := []os.Result{len: cases.len}
+	for i in 1 .. cases.len {
+		results[i] = run_local_install_variant(local_vpm, cases[i], stores[i])
+	}
+	results[0] = launcher.wait()
 	for i, c in cases {
-		vmodules_path := os.join_path(test_path, 'vmodules_case_${i}')
-		test_utils.set_test_env(vmodules_path)
-		old_dir := os.getwd()
-		if c.workdir != '' {
-			os.chdir(c.workdir) or { panic(err) }
-		}
-		mut argv := [local_vpm, 'install']
-		if i == 0 {
-			// Keep the path-with-spaces case as an end-to-end launcher check.
-			argv[0] = @VEXE
-		}
-		argv << c.args
-		res := cmd_ok_args(@LOCATION, argv)
-		if c.workdir != '' {
-			os.chdir(old_dir) or {}
-		}
+		vmodules_path := stores[i]
+		res := results[i]
+		assert res.exit_code == 0, '${c.args}: ${res.output}'
 		assert res.output.contains('Installed `${c.module_name}`'), res.output
 		manifest := vmod.from_file(os.join_path(vmodules_path, c.module_name, 'v.mod')) or {
 			panic('Failed to parse v.mod for `${c.module_name}`. ${err}')
@@ -229,6 +235,25 @@ fn test_root_install_does_not_replace_existing_module_namespace() {
 	assert os.exists(os.join_path(vmodules_path, 'foo', 'bar', 'v.mod'))
 	entries := os.ls(os.join_path(vmodules_path, 'foo')) or { panic(err) }
 	assert entries == ['bar']
+}
+
+fn test_install_continues_after_refusing_local_git_changes() ! {
+	store := os.join_path(test_path, 'vmodules_dirty')
+	test_utils.set_test_env(store)
+	first := os.join_path(test_path, 'dirty_first')
+	second := os.join_path(test_path, 'dirty_second')
+	create_local_git_module(first, 'first')
+	create_local_git_module(second, 'second')
+	cmd_ok_args(@LOCATION, [local_vpm, 'install', first])
+	local_file := os.join_path(store, 'first', 'v.mod')
+	local_changes := os.read_file(local_file)!.replace('0.0.1', '0.0.2')
+	os.write_file(local_file, local_changes)!
+
+	res := cmd_fail_args(@LOCATION, [local_vpm, 'install', first, second])
+	assert res.output.contains('local git work that would be lost'), res.output
+	assert os.read_file(local_file)! == local_changes
+	assert os.is_file(os.join_path(store, 'second', 'v.mod')), res.output
+	assert os.walk_ext(os.join_path(store, 'vtmp'), '.mod').len == 0
 }
 
 fn test_direct_install_rejects_different_repository_at_same_path() {
@@ -1047,4 +1072,65 @@ fn file_url(path string) string {
 		normalized_path = '/${normalized_path}'
 	}
 	return 'file://${normalized_path}'
+}
+
+fn test_mercurial_source_preserves_git_suffix() ! {
+	hg := os.find_abs_path_of_executable('hg') or { return }
+	path := os.join_path(test_path, 'hg_identity')
+	cmd_ok_args(@LOCATION, [hg, 'init', path])
+	os.write_file(os.join_path(path, '.hg', 'hgrc'), '[paths]\ndefault = https://example.invalid/pkg\n')!
+	mut m := Module{
+		vcs:          VCS.hg
+		install_path: path
+		url:          'https://example.invalid/pkg'
+	}
+	assert m.existing_checkout_matches_source()
+	m.url += '.git'
+	assert !m.existing_checkout_matches_source()
+}
+
+fn test_reinstall_preserves_local_mercurial_work() ! {
+	hg := os.find_abs_path_of_executable('hg') or { return }
+	store := os.join_path(test_path, 'vmodules_hg')
+	test_utils.set_test_env(store)
+	source := os.join_path(test_path, 'hg_source')
+	cmd_ok_args(@LOCATION, [hg, 'init', source])
+	os.write_file(os.join_path(source, 'v.mod'), "Module { name: 'sample_hg' }\n")!
+	data := os.join_path(source, 'data')
+	os.write_file(data, 'one')!
+	cmd_ok_args(@LOCATION, [hg, '--cwd', source, 'add', 'v.mod', 'data'])
+	cmd_ok_args(@LOCATION, [hg, '-R', source, 'commit', '-u', 'V CI', '-m', 'initial'])
+	cmd_ok_args(@LOCATION, [local_vpm, 'install', '--hg', source])
+	installed := os.join_path(store, 'sample_hg')
+	file := os.join_path(installed, 'data')
+	assert os.read_file(file)! == 'one'
+
+	os.write_file(data, 'two')!
+	cmd_ok_args(@LOCATION, [hg, '-R', source, 'commit', '-u', 'V CI', '-m', 'second'])
+	reinstall := [local_vpm, 'install', '--hg', '--force', source]
+	cmd_ok_args(@LOCATION, reinstall)
+	assert os.read_file(file)! == 'two'
+
+	os.write_file(file, 'shelved')!
+	cmd_ok_args(@LOCATION, [hg, '-R', installed, '--config', 'extensions.shelve=', 'shelve', '--name',
+		'draft'])
+	assert os.read_file(file)! == 'two'
+	shelved := cmd_fail_args(@LOCATION, [local_vpm, 'install', '--hg', '--force', source + '@default'])
+	assert shelved.output.contains('shelved changes'), shelved.output
+	cmd_ok_args(@LOCATION, [hg, '-R', installed, '--config', 'extensions.shelve=', 'unshelve',
+		'--name', 'draft'])
+	assert os.read_file(file)! == 'shelved'
+
+	os.write_file(file, 'local')!
+	dirty := cmd_fail_args(@LOCATION, reinstall)
+	assert dirty.output.contains('uncommitted changes'), dirty.output
+	assert os.read_file(file)! == 'local'
+	cmd_ok_args(@LOCATION, [hg, '-R', installed, 'commit', '-u', 'V CI', '-m', 'unpublished'])
+	ahead := cmd_fail_args(@LOCATION, reinstall)
+	assert ahead.output.contains('unpushed local commits'), ahead.output
+	assert os.read_file(file)! == 'local'
+	cmd_ok_args(@LOCATION, [hg, '-R', installed, 'phase', '--force', '--secret', '-r', '.'])
+	secret := cmd_fail_args(@LOCATION, reinstall)
+	assert secret.output.contains('unpushed local commits'), secret.output
+	assert os.read_file(file)! == 'local'
 }

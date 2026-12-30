@@ -20,7 +20,7 @@ isn't vulnerable to CSRF-attacks.
 
 To enable CSRF-protection for your veb app you must embed the `CsrfContext` struct
 on your `Context` struct. You must also provide configuration options
-(see [configuration & security](#configuration--security-considerations)).
+(see [configuration and security](#configuration-and-security-considerations)).
 
 **Example:**
 
@@ -147,6 +147,14 @@ input into a veb HTML template without escaping or adding quotation marks.
 If the handler is not covered by `csrf.middleware`, assign `ctx.config = csrf_config`
 first so the generated cookie and token use the same configuration.
 
+If the request already carries a still valid token cookie pair, `set_token` returns
+that token unchanged instead of rotating it. Rendering a form in a second tab
+therefore does not invalidate a form that is already on screen. A token is only
+replaced when it is missing, expired, no longer matches the session, or does not
+match the signed cookie. To force a new token, for example after a login, call
+`clear_csrf_token` first. If login changes the session cookie, set it on the response
+before calling `set_token` so the token matches the session on the next request.
+
 **Example:**
 
 ```v ignore
@@ -158,9 +166,10 @@ fn (app &App) index(mut ctx) veb.Result {
 
 ### Clearing the anti-CSRF token
 
-To clear the anti-CSRF cookie, call `clear_csrf_token` with the user context.
-The cookie expires immediately with `Max-Age=0`, using `ctx.config.cookie_name`
-and `ctx.config.cookie_path` to match the original cookie.
+To clear the anti-CSRF cookies, call `clear_csrf_token` with the user context.
+Both the signed cookie and the cookie holding the token expire immediately with
+`Max-Age=0`, using the same `cookie_name`, `cookie_path` and `cookie_domain` as the
+original cookies.
 
 **Example:**
 
@@ -184,9 +193,15 @@ is why is it important to **not leak the CSRF-token** via an url, or some other 
 by default the `HTTPOnly` flag on the cookie is set to true.
 See [client side CSRF][client-side-csrf] for more information.
 
+The token is also kept in an http-only companion cookie named `${cookie_name}_token`, so
+`set_token` can hand out the same token again for the lifetime of the cookie pair instead
+of replacing it on every call. Before reusing it, the token is checked against the signed
+cookie, its expiration time and the session id; a changed session or a tampered cookie
+causes a new token to be issued.
+
 This is a high level overview of the implementation.
 
-## Configuration & Security Considerations
+## Configuration and Security Considerations
 
 ### The secret key
 
@@ -243,10 +258,11 @@ In some cases (like if your server is behind a proxy), the Origin or Referer hea
 not be present. If that is your case you can set `check_origin_and_referer` to `false`.
 Request will now be accepted when the Origin _or_ Referer header is valid.
 
-### Share csrf cookie with subdomains
+### Share CSRF cookies with subdomains
 
-If you need to share the CSRF-token cookie with subdomains, you can set
-`same_site` to `.same_site_lax_mode`.
+By default, both cookies omit the `Domain` attribute and apply only to the host that set them.
+To share both cookies with all subdomains of `example.com`, set `cookie_domain: 'example.com'`
+in `CsrfConfig`. Use this only if you trust all those subdomains.
 
 ## Configuration
 

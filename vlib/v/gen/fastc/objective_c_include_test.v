@@ -1,4 +1,6 @@
-module fastc
+// vtest build: macos
+
+module main
 
 import os
 import v.cmdexec

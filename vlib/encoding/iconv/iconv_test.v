@@ -78,6 +78,33 @@ fn test_encoding_to_vstring() {
 	}
 }
 
+fn test_utf16_utf32_surrogate_pairs() {
+	// A code point outside the BMP is one UTF-32 unit but a pair of UTF-16
+	// units, so the conversions must read and write both halves.
+	for cp in [0x10000, 0x1F600, 0xEFFFF, 0x10FFFF] {
+		s := rune(cp).str()
+		utf16le := iconv.vstring_to_encoding(s, 'UTF-16LE')!
+		utf32le := iconv.vstring_to_encoding(s, 'UTF-32LE')!
+		assert utf32le.len == 4
+		assert iconv.encoding_to_vstring(utf16le, 'UTF-16LE')! == s
+		assert iconv.encoding_to_vstring(utf32le, 'UTF-32LE')! == s
+	}
+}
+
+fn test_utf32_range() {
+	// U+10FFFF is the last valid code point, U+110000 is not.
+	valid := [u8(0xFF), 0xFF, 0x10, 0x00]
+	assert iconv.encoding_to_vstring(valid, 'UTF-32LE')! == rune(0x10FFFF).str()
+	// Only the Windows converter is implemented in V; other systems use the
+	// system libiconv, and macOS libiconv accepts U+110000.
+	$if windows {
+		invalid := [u8(0x00), 0x00, 0x11, 0x00]
+		if _ := iconv.encoding_to_vstring(invalid, 'UTF-32LE') {
+			assert false, 'U+110000 must be rejected'
+		}
+	}
+}
+
 fn test_create_utf_string_with_bom() {
 	// bug ? vfmt create strange format here
 	// vfmt off
@@ -98,6 +125,22 @@ fn test_remove_utf_string_with_bom() {
 	assert iconv.remove_utf_string_with_bom([u8(0xFF), 0xFE, 0, 0, 97, 0, 0, 0, 98, 0, 0, 0, 99, 0, 0, 0], 'UTF-32LE') == [u8(97), 0, 0, 0, 98, 0, 0, 0, 99, 0, 0, 0]
 	assert iconv.remove_utf_string_with_bom([u8(0), 0, 0xFE, 0xFF, 0, 0, 0, 97, 0, 0, 0, 98, 0, 0, 0, 99], 'UTF-32BE') == [u8(0), 0, 0, 97, 0, 0, 0, 98, 0, 0, 0, 99]
 	// vfmt on
+}
+
+fn test_remove_utf_string_with_bom_only() {
+	assert iconv.remove_utf_string_with_bom([u8(0xEF), 0xBB, 0xBF], 'UTF-8') == []
+	assert iconv.remove_utf_string_with_bom([u8(0xFF), 0xFE], 'UTF-16LE') == []
+	assert iconv.remove_utf_string_with_bom([u8(0xFE), 0xFF], 'UTF-16BE') == []
+	assert iconv.remove_utf_string_with_bom([u8(0xFF), 0xFE, 0, 0], 'UTF-32LE') == []
+	assert iconv.remove_utf_string_with_bom([u8(0), 0, 0xFE, 0xFF], 'UTF-32BE') == []
+}
+
+fn test_read_file_encoding_missing_file() {
+	if _ := iconv.read_file_encoding('/no/such/file_iconv_missing', 'UTF-8') {
+		assert false, 'missing file should return error'
+	} else {
+		assert err.msg().len > 0
+	}
 }
 
 fn my_test_read_file_encoding_write_file_encoding(txt string, encoding string, bom bool, bytes []u8) ! {

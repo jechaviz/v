@@ -202,29 +202,22 @@ fn (mut context Context) flushed_print(s string) {
 }
 
 fn (mut context Context) expand_all_commands(commands []string) []string {
-	mut all_commands := []string{}
+	mut unique := map[string]bool{}
 	for cmd in commands {
-		maincmd := context.cmd_template.replace('{T}', cmd)
-		mut substituted_commands := []string{}
-		substituted_commands << maincmd
-		for paramk, paramlist in context.cmd_params {
-			for paramv in paramlist {
-				mut new_substituted_commands := []string{}
-				for cscmd in substituted_commands {
-					scmd := cscmd.replace('{${paramk}}', paramv)
-					new_substituted_commands << scmd
+		mut expanded := [context.cmd_template.replace('{T}', cmd)]
+		for name, values in context.cmd_params {
+			placeholder := '{${name}}'
+			mut next := map[string]bool{}
+			for value in values {
+				for current in expanded {
+					next[current.replace(placeholder, value)] = true
 				}
-				substituted_commands << new_substituted_commands
 			}
+			expanded = next.keys()
 		}
-		all_commands << substituted_commands
-	}
-	mut unique := map[string]int{}
-	for x in all_commands {
-		if x.contains('{') && x.contains('}') {
-			continue
+		for current in expanded {
+			unique[current] = true
 		}
-		unique[x] = 1
 	}
 	return unique.keys()
 }
@@ -236,7 +229,6 @@ fn (mut context Context) run() {
 			mut sum := i64(0)
 			mut avg := f64(0)
 			mut duration := i64(0)
-			mut oldres := ''
 			series_label := '${icmd + 1}/${context.commands.len}, ${si + 1}/${context.series}'
 			line_prefix := '${context.cgoback}Command: ${c(tgray, cmd)}, ${series_label:9}'
 			if context.series != 1 || context.commands.len != 1 {
@@ -289,15 +281,14 @@ fn (mut context Context) run() {
 				avg = (f64(sum) / f64(i + 1))
 				cavg := '${avg / 1000:9.3f}ms'
 				context.flushed_print('${line_prefix}, current average: ${c(tgreen, cavg)}, run ${i + 1:4}/${context.run_count:-4}, took: ${f64(duration) / 1000:6} ms')
-				if context.show_output {
-					context.flushed_print(' | result: ${oldres:s}')
-				}
 				trimmed_output := res.output.trim_right('\r\n')
 				trimmed_normalized := trimmed_output.replace('\r\n', '\n')
+				if context.show_output {
+					context.flushed_print(' | result: ' + trimmed_normalized.replace('\n', ' '))
+				}
 				lines := trimmed_normalized.split('\n')
 				context.results[icmd].outputs << lines
 				context.results[icmd].timings << duration
-				oldres = res.output.replace('\n', ' ')
 				if should_show_fail_output {
 					report_command_failure('run', i + 1, cmd, res, duration)
 				}
@@ -383,7 +374,8 @@ fn (mut context Context) show_diff_summary() {
 	}
 	base := context.results[0].atiming.average
 	context.results.sort_with_compare(compare_by_average)
-	mut first_cmd_percentage := f64(100.0)
+	// How much slower the first command is than the fastest of the others, in percent.
+	mut first_cmd_percentage := f64(0)
 	mut first_marker := ''
 	if context.results.len == 1 {
 		gcmd := c(tgreen, context.results[0].cmd)
@@ -395,7 +387,6 @@ fn (mut context Context) show_diff_summary() {
 			cpercent := (r.atiming.average / base) * 100 - 100
 			if r.icmd == 0 {
 				first_marker = bold('>')
-				first_cmd_percentage = cpercent
 			}
 			mut comparison := ''
 			if r.atiming.average != base {
@@ -408,6 +399,15 @@ fn (mut context Context) show_diff_summary() {
 			gcmd := c(tgreen, r.cmd)
 			println(' ${first_marker}${(i + 1):3} ${comparison:7} ${tcomparison:5} ${r.atiming} `${gcmd}`')
 		}
+	}
+	if context.results.len > 1 {
+		// The results are sorted by their average time by now.
+		fastest_other := if context.results[0].icmd == 0 {
+			context.results[1]
+		} else {
+			context.results[0]
+		}
+		first_cmd_percentage = (base / fastest_other.atiming.average) * 100 - 100
 	}
 	$if debugcontext ? {
 		println('context: ${context}')
@@ -486,26 +486,24 @@ fn (mut context Context) parse_options() ! {
 		context.is_silent = true
 	}
 	context.show_output = fp.bool('output', `O`, false,
-		'Show command stdout/stderr in the progress indicator for each command. Note: slower, for verbose commands.')
+		"Show the current run's stdout and stderr in its progress line.")
 	context.verbose = fp.bool('verbose', `v`, false,
 		'Print each command, its exit code, and its output.')
 	context.fail_on_maxtime = fp.int('max_time', `m`, max_time,
 		'Fail with exit code 2, when first cmd takes above M milliseconds (regression). Default: ${max_time}')
 	context.fail_on_regress_percent = fp.int('fail_percent', `f`, max_fail_percent,
-		'Fail with exit code 3, when first cmd is X% slower than the rest (regression). Default: ${max_fail_percent}')
+		'Fail with exit code 3, when first cmd is X% slower than the fastest of the rest (regression). Default: ${max_fail_percent}')
 	context.cmd_template = fp.string('template', `t`, '{T}',
 		'Command template. {T} will be substituted with the current command. Default: {T}. \n                            Here is an example, that will produce and run 24 permutations = (3 for opt) x (2 for source) x (4 = v names):\n                               v repeat -p opt=-check-syntax,-check,"-o x.c" -p source=examples/hello_world.v,examples/hanoi.v --template "./{T} {opt} {source}" vold vnew vold_prod vnew_prod')
 	cmd_params := fp.string_multi('parameter', `p`,
-		'A parameter substitution list. `pp=val1,val2,val2` means that {pp} in the template, will be substituted with *each* of val1, val2, val3.')
+		'Use name=value1,value2 to replace {name} with each value. Values may contain =. Other braces stay literal.')
 	context.nmins = fp.int('nmins', `i`, 0,
 		'Ignore the BOTTOM X results (minimum execution time). Makes the results more robust to performance flukes. Default: 0')
 	context.nmaxs = fp.int('nmaxs', `a`, 0,
 		'Ignore the TOP X results (maximum execution time). Makes the results more robust to performance flukes. Default: 0')
 	for p in cmd_params {
-		parts := p.split('=')
-		if parts.len > 1 {
-			context.cmd_params[parts[0].trim('{}')] = parts[1].split(',')
-		}
+		name, values := p.split_once('=') or { continue }
+		context.cmd_params[name.trim('{}')] = values.split(',')
 	}
 	if context.show_help {
 		println(fp.usage())

@@ -196,10 +196,10 @@ fn extract_tokens(s string) ![]string {
 // dddd - day of week, Sunday..Saturday
 // H - hour, 0..23
 // HH - hour, 00..23
-// h - hour, 0..23
-// hh - hour, 0..23
-// k - hour, 0..23
-// kk - hour, 0..23
+// h - hour, 0..23 (1..12 with an A/a marker)
+// hh - hour, 00..23 (01..12 with an A/a marker)
+// k - hour, 0..24 (24 means midnight)
+// kk - hour, 00..24 (24 means midnight)
 // m - minute, 0..59
 // mm - minute, 0..59
 // s - second, 0..59
@@ -266,17 +266,23 @@ fn (mut p DateTimeParser) parse() !Time {
 			'DD' {
 				day_in_month = p.must_be_int(2) or {
 					return error_invalid_time(0,
-						'end of string reached before the month was specified')
+						'end of string reached before the day was specified')
 				}
 				if day_in_month < 1 || day_in_month > 31 {
 					return error_invalid_time(0, 'day must be  between 01 and 31')
 				}
 			}
 			'd' {
-				p.must_be_int(1) or { return err }
+				weekday := p.must_be_int(1) or { return err }
+				if weekday > 6 {
+					return error_invalid_time(0, 'weekday must be between 0 and 6')
+				}
 			}
 			'c' {
-				p.must_be_int(1) or { return err }
+				weekday := p.must_be_int(1) or { return err }
+				if weekday < 1 || weekday > 7 {
+					return error_invalid_time(0, 'weekday must be between 1 and 7')
+				}
 			}
 			'dd' {
 				p.must_be_valid_two_letter_week_day() or { return err }
@@ -328,8 +334,11 @@ fn (mut p DateTimeParser) parse() !Time {
 					return error_invalid_time(0,
 						'end of string reached before hours where specified')
 				}
-				if hour_ < 0 || hour_ > 23 {
-					return error_invalid_time(0, 'hour must be  between 0 and 23')
+				if hour_ < 0 || hour_ > 24 {
+					return error_invalid_time(0, 'hour must be  between 0 and 24')
+				}
+				if hour_ == 24 {
+					hour_ = 0
 				}
 			}
 			'kk' {
@@ -337,8 +346,11 @@ fn (mut p DateTimeParser) parse() !Time {
 					return error_invalid_time(0,
 						'end of string reached before hours where specified')
 				}
-				if hour_ < 0 || hour_ > 23 {
-					return error_invalid_time(0, 'hour must be  between 00 and 23')
+				if hour_ < 0 || hour_ > 24 {
+					return error_invalid_time(0, 'hour must be  between 00 and 24')
+				}
+				if hour_ == 24 {
+					hour_ = 0
 				}
 			}
 			'm' {
@@ -405,7 +417,7 @@ fn (mut p DateTimeParser) parse() !Time {
 	if month_ == 2 {
 		feb_days_in_year := if is_leap_year(year_) { 29 } else { 28 }
 		if day_in_month > feb_days_in_year {
-			return error_invalid_time(0, 'February has only 28 days in the given year')
+			return error_invalid_time(0, 'February has only ${feb_days_in_year} days in the given year')
 		}
 	} else if day_in_month == 31 && month_ != 0 && month_ !in [1, 3, 5, 7, 8, 10, 12] {
 		month_name := Time{

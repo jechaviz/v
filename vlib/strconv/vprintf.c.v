@@ -29,7 +29,7 @@ enum Char_parse_state {
 // when your format string is known at compile time.
 @[unsafe]
 pub fn v_printf(str string, pt ...voidptr) {
-	print(unsafe { v_sprintf(str, ...pt) })
+	print(v_sprintf(str, ...pt))
 }
 
 // v_sprintf returns a sprintf-like formatted `string`.
@@ -106,7 +106,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			v_sprintf_panic(p_index, pt.len)
 			// Integer arguments, including runes and bytes, use an `int` storage slot.
 			// Read that slot before narrowing so its byte order does not affect the rune.
-			mut r := rune(unsafe { *(&int(pt[p_index])) })
+			mut r := rune(*(&int(pt[p_index])))
 			if r > 0x10ffff || (r >= 0xd800 && r <= 0xdfff) {
 				r = rune(0xfffd) // not a valid code point
 			}
@@ -121,7 +121,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 		if ch == `p` && status == .field_char {
 			v_sprintf_panic(p_index, pt.len)
 			res.write_string('0x')
-			res.write_string(ptr_str(unsafe { pt[p_index] }))
+			res.write_string(ptr_str(pt[p_index]))
 			status = .reset_params
 			p_index++
 			i++
@@ -203,7 +203,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 		if status == .check_float {
 			if ch == `*` && i + 1 < str.len && str[i + 1] == `s` {
 				v_sprintf_panic(p_index, pt.len)
-				len1 = unsafe { *(&int(pt[p_index])) }
+				len1 = *(&int(pt[p_index]))
 				p_index++
 				status = .check_type
 				i++
@@ -215,6 +215,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 				i++
 				continue
 			}
+			len1 = 0 // A bare dot specifies zero precision.
 			status = .check_type
 			continue
 		}
@@ -263,7 +264,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					// hh for 8 bit int
 					`h` {
 						v_sprintf_panic(p_index, pt.len)
-						x := unsafe { *(&int(pt[p_index])) }
+						x := *(&int(pt[p_index]))
 						if ch2 == `h` {
 							sx := i8(x)
 							positive = if sx >= 0 { true } else { false }
@@ -292,14 +293,14 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 						}
 						*/
 						v_sprintf_panic(p_index, pt.len)
-						x := unsafe { *(&i64(pt[p_index])) }
+						x := *(&i64(pt[p_index]))
 						positive = if x >= 0 { true } else { false }
 						d1 = if positive { u64(x) } else { u64(0) - u64(x) }
 					}
 					// default int
 					else {
 						v_sprintf_panic(p_index, pt.len)
-						x := unsafe { *(&int(pt[p_index])) }
+						x := *(&int(pt[p_index]))
 						positive = if x >= 0 { true } else { false }
 						d1 = if positive { u64(x) } else { u64(0) - u64(x) }
 					}
@@ -315,7 +316,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
+				tmp.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -332,7 +333,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					// h for 16 bit unsigned int
 					// hh for 8 bit unsigned int
 					`h` {
-						x := unsafe { *(&int(pt[p_index])) }
+						x := *(&int(pt[p_index]))
 						if ch2 == `h` {
 							d1 = u64(u8(x))
 						} else {
@@ -350,11 +351,11 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 							d1 = u64(*(&u64(pt[p_index])))
 						}
 						*/
-						d1 = u64(unsafe { *(&u64(pt[p_index])) })
+						d1 = u64(*(&u64(pt[p_index])))
 					}
 					// default int
 					else {
-						d1 = u64(u32(unsafe { *(&int(pt[p_index])) }))
+						d1 = u64(u32(*(&int(pt[p_index]))))
 					}
 				}
 
@@ -367,7 +368,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
+				tmp.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -381,7 +382,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					// h for 16 bit int
 					// hh fot 8 bit int
 					`h` {
-						x := unsafe { *(&int(pt[p_index])) }
+						x := *(&int(pt[p_index]))
 						if ch2 == `h` {
 							s = i8(x).hex()
 						} else {
@@ -401,11 +402,11 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 							s = x.hex()
 						}
 						*/
-						x := unsafe { *(&i64(pt[p_index])) }
+						x := *(&i64(pt[p_index]))
 						s = x.hex()
 					}
 					else {
-						x := unsafe { *(&int(pt[p_index])) }
+						x := *(&int(pt[p_index]))
 						s = x.hex()
 					}
 				}
@@ -413,12 +414,12 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 				if ch == `X` {
 					tmp := s
 					s = s.to_upper()
-					unsafe { tmp.free() }
+					tmp.free()
 				}
 				if alt {
 					tmp := s
 					s = v_sprintf_alt_form(ch, s, if pad_ch == `0` { len0 } else { 0 })
-					unsafe { tmp.free() }
+					tmp.free()
 				}
 
 				tmp := format_str(s,
@@ -430,8 +431,8 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
-				unsafe { s.free() }
+				tmp.free()
+				s.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -442,7 +443,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			if ch in [`f`, `F`] {
 				$if !nofloat ? {
 					v_sprintf_panic(p_index, pt.len)
-					x := unsafe { *(&f64(pt[p_index])) }
+					x := *(&f64(pt[p_index]))
 					positive := !format_has_sign_bit(x)
 					len1 = if len1 >= 0 { len1 } else { def_len1 }
 					len0 = v_sprintf_blank_sign(mut res, blank && positive && !sign, len0)
@@ -457,11 +458,11 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					if ch == `F` {
 						tmp := s.to_upper()
 						res.write_string(tmp)
-						unsafe { tmp.free() }
+						tmp.free()
 					} else {
 						res.write_string(s)
 					}
-					unsafe { s.free() }
+					s.free()
 				}
 				status = .reset_params
 				p_index++
@@ -470,7 +471,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			} else if ch in [`e`, `E`] {
 				$if !nofloat ? {
 					v_sprintf_panic(p_index, pt.len)
-					x := unsafe { *(&f64(pt[p_index])) }
+					x := *(&f64(pt[p_index]))
 					positive := !format_has_sign_bit(x)
 					len1 = if len1 >= 0 { len1 } else { def_len1 }
 					len0 = v_sprintf_blank_sign(mut res, blank && positive && !sign, len0)
@@ -485,11 +486,11 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					if ch == `E` {
 						tmp := s.to_upper()
 						res.write_string(tmp)
-						unsafe { tmp.free() }
+						tmp.free()
 					} else {
 						res.write_string(s)
 					}
-					unsafe { s.free() }
+					s.free()
 				}
 				status = .reset_params
 				p_index++
@@ -498,7 +499,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			} else if ch in [`g`, `G`] {
 				$if !nofloat ? {
 					v_sprintf_panic(p_index, pt.len)
-					x := unsafe { *(&f64(pt[p_index])) }
+					x := *(&f64(pt[p_index]))
 					positive := !format_has_sign_bit(x)
 					mut s := ''
 					len0 = v_sprintf_blank_sign(mut res, blank && positive && !sign, len0)
@@ -517,7 +518,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 							align:        align
 							rm_tail_zero: true
 						)
-						unsafe { tmp.free() }
+						tmp.free()
 					} else {
 						len1 = if len1 >= 0 { len1 + 1 } else { def_len1 }
 						tmp := s
@@ -530,7 +531,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 							align:        align
 							rm_tail_zero: true
 						)
-						unsafe { tmp.free() }
+						tmp.free()
 					}
 					if ch == `G` {
 						tmp := s.to_upper()
@@ -539,7 +540,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					} else {
 						res.write_string(s)
 					}
-					unsafe { s.free() }
+					s.free()
 				}
 				status = .reset_params
 				p_index++
@@ -549,7 +550,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			// string
 			else if ch == `s` {
 				v_sprintf_panic(p_index, pt.len)
-				s1 := v_sprintf_str_precision(unsafe { *(&string(pt[p_index])) }, len1)
+				s1 := v_sprintf_str_precision(*(&string(pt[p_index])), len1)
 				pad_ch = ` `
 				tmp := format_str(s1,
 					pad_ch:    pad_ch
@@ -560,7 +561,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
+				tmp.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -574,7 +575,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					// h for 16 bit unsigned int
 					// hh for 8 bit unsigned int
 					`h` {
-						x := unsafe { *(&int(pt[p_index])) }
+						x := *(&int(pt[p_index]))
 						if ch2 == `h` {
 							d1 = u64(u8(x))
 						} else {
@@ -584,18 +585,18 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					// l  u64
 					// ll u64 for now
 					`l` {
-						d1 = unsafe { *(&u64(pt[p_index])) }
+						d1 = *(&u64(pt[p_index]))
 					}
 					// default int
 					else {
-						d1 = u64(u32(unsafe { *(&int(pt[p_index])) }))
+						d1 = u64(u32(*(&int(pt[p_index]))))
 					}
 				}
 				mut s := format_uint(d1, if ch == `o` { 8 } else { 2 })
 				if alt {
 					tmp := s
 					s = v_sprintf_alt_form(ch, s, if pad_ch == `0` { len0 } else { 0 })
-					unsafe { tmp.free() }
+					tmp.free()
 				}
 				tmp := format_str(s,
 					pad_ch:    pad_ch
@@ -606,8 +607,8 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
-				unsafe { s.free() }
+				tmp.free()
+				s.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -617,7 +618,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			else if ch == `t` {
 				v_sprintf_panic(p_index, pt.len)
 				// a `bool` argument is stored in one byte
-				b1 := unsafe { *(&u8(pt[p_index])) }
+				b1 := *(&u8(pt[p_index]))
 				s1 := if b1 != 0 { 'true' } else { 'false' }
 				pad_ch = ` `
 				tmp := format_str(s1,
@@ -629,7 +630,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
+				tmp.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -638,7 +639,7 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 			// string, as a double-quoted literal
 			else if ch == `q` {
 				v_sprintf_panic(p_index, pt.len)
-				s1 := quote(unsafe { *(&string(pt[p_index])) })
+				s1 := quote(*(&string(pt[p_index])))
 				pad_ch = ` `
 				tmp := format_str(s1,
 					pad_ch:    pad_ch
@@ -649,8 +650,8 @@ pub fn v_sprintf(str string, pt ...voidptr) string {
 					align:     align
 				)
 				res.write_string(tmp)
-				unsafe { tmp.free() }
-				unsafe { s1.free() }
+				tmp.free()
+				s1.free()
 				status = .reset_params
 				p_index++
 				i++
@@ -792,7 +793,7 @@ pub fn format_fl_old(f f64, p BF_param) string {
 		}
 		mut res := strings.new_builder(if p.len0 > fs.len { p.len0 } else { fs.len })
 		defer {
-			unsafe { res.free() }
+			res.free()
 		}
 
 		mut sign_len_diff := 0
@@ -860,11 +861,9 @@ fn format_es_old(f f64, p BF_param) string {
 		}
 		mut res := strings.new_builder(if p.len0 > fs.len { p.len0 } else { fs.len })
 		defer {
-			unsafe {
-				res.free()
-				fs.free()
-				s.free()
-			}
+			res.free()
+			fs.free()
+			s.free()
 		}
 
 		mut sign_len_diff := 0

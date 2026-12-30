@@ -51,6 +51,27 @@ void goroutines_set_current_m(void *mp) {
         abort();
     }
 }
+#elif defined(__APPLE__) && defined(__TINYC__)
+// TinyCC cannot resolve Darwin's thread-local variable bootstrap at runtime.
+#include <pthread.h>
+#include <stdlib.h>
+
+static pthread_key_t goroutines_m_key;
+static pthread_once_t goroutines_m_once = PTHREAD_ONCE_INIT;
+
+static void goroutines_make_m_key(void) {
+    if (pthread_key_create(&goroutines_m_key, NULL) != 0) abort();
+}
+
+void *goroutines_get_current_m(void) {
+    pthread_once(&goroutines_m_once, goroutines_make_m_key);
+    return pthread_getspecific(goroutines_m_key);
+}
+
+void goroutines_set_current_m(void *mp) {
+    pthread_once(&goroutines_m_once, goroutines_make_m_key);
+    if (pthread_setspecific(goroutines_m_key, mp) != 0) abort();
+}
 #else
 #if defined(_WIN32) || defined(_WIN64)
 #if defined(__GNUC__)
@@ -73,18 +94,6 @@ void goroutines_set_current_m(void *mp) {
 
 #if defined(_WIN32) || defined(_WIN64)
 // Windows atomic operations using MSVC intrinsics / WinAPI
-
-#if defined(__TINYC__)
-// The bundled TinyCC import library predates ConvertFiberToThread.
-int goroutines_convert_fiber_to_thread(void) {
-    typedef BOOL (WINAPI *convert_fiber_to_thread_fn)(void);
-    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
-    if (kernel32 == NULL) return 0;
-    convert_fiber_to_thread_fn convert =
-        (convert_fiber_to_thread_fn)GetProcAddress(kernel32, "ConvertFiberToThread");
-    return convert != NULL && convert();
-}
-#endif
 
 uint32_t goroutines_atomic_load_u32(volatile uint32_t *ptr) {
     return InterlockedCompareExchange((volatile LONG *)ptr, 0, 0);
@@ -199,6 +208,9 @@ void grt_spinlock_lock(volatile int32_t *lock) {
         // Spin with pause hint
         #if defined(__x86_64__) || defined(__i386__)
         __asm__ volatile("pause");
+        #elif defined(__aarch64__) && defined(__TINYC__)
+        // TinyCC cannot assemble the AArch64 YIELD mnemonic.
+        __asm__ volatile(".long 0xd503203f");
         #elif defined(__aarch64__)
         __asm__ volatile("yield");
         #endif

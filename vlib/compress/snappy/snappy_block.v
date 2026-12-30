@@ -6,6 +6,7 @@
 // Public API:
 //   compress(input []u8) []u8
 //   decompress(input []u8) ![]u8
+//   decompress_bounded(input []u8, max_output_size u64) ![]u8
 
 module snappy
 
@@ -18,6 +19,9 @@ const min_table_size = 1 << 8 // 256
 const max_table_size = 1 << 15 // 32 768  (fits in u16 alongside block_size-1)
 const input_margin = 15 // bytes of look-ahead the compressor needs
 const hash_magic = u32(0x1e35a7bd)
+// A 3-byte COPY_2 tag can emit up to 64 bytes, so decoded output is at most
+// 64/3 of the input; 22 is that ratio rounded up.
+const max_expansion_ratio = 22
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -65,6 +69,18 @@ pub fn compress(input []u8) []u8 {
 // decompress decompresses a Snappy-compressed slice.
 // It returns the original bytes, or an error if the data is malformed.
 pub fn decompress(input []u8) ![]u8 {
+	return decompress_bounded(input, 0)
+}
+
+// decompress_bounded decompresses a Snappy-compressed slice like decompress,
+// but additionally rejects a declared uncompressed length above `max_output_size`
+// before allocating the output buffer.
+// `max_output_size` 0 means only the built-in expansion bound applies.
+pub fn decompress_bounded(input []u8, max_output_size u64) ![]u8 {
+	return decompress_impl(input, max_output_size)
+}
+
+fn decompress_impl(input []u8, max_output_size u64) ![]u8 {
 	// Read the varint-encoded uncompressed length from the header.
 	ulen, hdr_end, ok := read_uvarint(input, 0)
 	if !ok {
@@ -75,6 +91,14 @@ pub fn decompress(input []u8) ![]u8 {
 	ilen := int(ulen)
 	if ilen < 0 {
 		return error('snappy: decoded length overflow')
+	}
+	// Bound the declared length by what the remaining input can expand to
+	// before allocating, so a few header bytes cannot request gigabytes.
+	if u64(ilen) > u64(input.len - hdr_end) * max_expansion_ratio {
+		return error('snappy: declared length ${ilen} exceeds the maximum expansion of the input')
+	}
+	if max_output_size > 0 && u64(ilen) > max_output_size {
+		return error('snappy: declared length ${ilen} exceeds max_output_size ${max_output_size}')
 	}
 
 	// Use a pre-sized buffer with a write cursor instead of dynamic appends.

@@ -81,8 +81,14 @@ const auto_complete_commands = [
 	'doc',
 	'vet',
 	// tools in one .v file or folder (typically has a "v" prefix)
+	'agent_ir',
+	'api',
+	'attest',
 	'bin2v',
+	'browser',
 	'bug',
+	'bug-report',
+	'bug-report-send',
 	'build-examples',
 	'build-tools',
 	'build-vbinaries',
@@ -93,14 +99,20 @@ const auto_complete_commands = [
 	'compress',
 	'cover',
 	'create',
+	'diff',
 	'doctor',
 	'download',
 	'env',
 	'fmt',
+	'generate',
 	'gret',
 	'git-fmt-hook',
 	'ls',
+	'mcp',
+	'memory',
+	'orm',
 	'pbgen',
+	'profile',
 	'quest',
 	'retry',
 	'reduce',
@@ -110,6 +122,11 @@ const auto_complete_commands = [
 	'setup-freetype',
 	'scan',
 	'shader',
+	'share',
+	'should-compile-all',
+	'show',
+	'skills',
+	'sqlite',
 	'symlink',
 	'test-all',
 	'test-cleancode',
@@ -117,9 +134,14 @@ const auto_complete_commands = [
 	'test-parser',
 	'test-self',
 	'test',
+	'time',
+	'timeout',
 	'tool',
-	'tracev',
+	'unsafe-report',
 	'up',
+	'vendor',
+	'verify',
+	'wasm',
 	'watch',
 	'where',
 	'wipe-cache',
@@ -128,13 +150,13 @@ const auto_complete_commands = [
 	'new',
 	'init',
 	'translate',
-	'self',
 	'search',
 	'install',
 	'link',
 	'update',
 	'upgrade',
 	'outdated',
+	'audit',
 	'list',
 	'remove',
 	'unlink',
@@ -144,7 +166,6 @@ const auto_complete_commands = [
 	'version',
 	'run',
 	'build',
-	'build-module',
 	'missdoc',
 	'mod',
 ]
@@ -164,6 +185,7 @@ const auto_complete_flags = [
 	'-check-syntax',
 	'-check',
 	'-json-errors',
+	'-agent-errors',
 	'-?',
 	'-h',
 	'-help',
@@ -236,6 +258,7 @@ const auto_complete_flags = [
 	'-show-c-output',
 	'-show-callgraph',
 	'-show-depgraph',
+	'--changed',
 	'-run-only',
 	'-exclude',
 	'-test-runner',
@@ -273,6 +296,11 @@ const auto_complete_flags = [
 	'-thread-stack-size',
 	'-cc',
 	'-c++',
+	'-std',
+	'-c-extensions',
+	'-cxx-std',
+	'-error-c-std-downgrade',
+	'-strict-c',
 	'-checker-match-exhaustive-cutoff-limit',
 	'-o',
 	'-output',
@@ -282,6 +310,7 @@ const auto_complete_flags = [
 	'-es5',
 	'-path',
 	'-bare-builtin-dir',
+	'-platform',
 	'-custom-prelude',
 	'-raw-vsh-tmp-prefix',
 	'-cmain',
@@ -378,8 +407,6 @@ const auto_complete_flags_shader = [
 	'-v',
 	'--slang',
 	'-l',
-	'--output',
-	'-o',
 ]
 const auto_complete_flags_missdoc = [
 	'--help',
@@ -414,8 +441,12 @@ const auto_complete_flags_where = [
 	'-v',
 ]
 const auto_complete_flags_reduce = [
-	'-e',
+	'-m',
 	'--error_msg',
+	'-p',
+	'--cp',
+	'-t',
+	'--to',
 	'-c',
 	'--command',
 	'-w',
@@ -553,19 +584,6 @@ fn append_separator_if_dir(path string) string {
 	return path
 }
 
-// nearest_path_or_root returns the nearest valid path searching
-// backwards from `path`.
-fn nearest_path_or_root(path string) string {
-	mut fixed_path := path
-	if !os.is_dir(fixed_path) {
-		fixed_path = path.all_before_last(os.path_separator)
-		if fixed_path == '' {
-			fixed_path = '/'
-		}
-	}
-	return fixed_path
-}
-
 fn completing_command(parts []string) bool {
 	mut i := 1
 	for i < parts.len - 1 {
@@ -601,6 +619,7 @@ fn auto_complete_request(args []string) []string {
 		}
 	} else {
 		mut part := parts.last().trim(' ')
+		is_command := completing_command(parts)
 		mut parent_command := ''
 		for i := parts.len - 1; i >= 0; i-- {
 			if parts[i].starts_with('-') {
@@ -622,46 +641,46 @@ fn auto_complete_request(args []string) []string {
 
 			match parent_command {
 				'bin2v' { // 'v bin2v -<tab>'
-					list = get_flags(auto_complete_flags_bin2v, part)
+					list = get_flags(auto_complete_flags_bin2v, part.clone())
 				}
 				'bump' { // 'v bump -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_bump, part)
+					list = get_flags(auto_complete_flags_bump, part.clone())
 				}
 				'build' { // 'v build -<tab>' -> flags.
-					list = get_flags(auto_complete_flags, part)
+					list = get_flags(auto_complete_flags, part.clone())
 				}
 				'cover' { // 'v cover -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_cover, part)
+					list = get_flags(auto_complete_flags_cover, part.clone())
 				}
 				'doc' { // 'v doc -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_doc, part)
+					list = get_flags(auto_complete_flags_doc, part.clone())
 				}
 				'download' { // 'v download -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_download, part)
+					list = get_flags(auto_complete_flags_download, part.clone())
 				}
 				'fmt' { // 'v fmt -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_fmt, part)
+					list = get_flags(auto_complete_flags_fmt, part.clone())
 				}
 				'missdoc' { // 'v missdoc -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_missdoc, part)
+					list = get_flags(auto_complete_flags_missdoc, part.clone())
 				}
 				'reduce' { // 'v reduce -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_reduce, part)
+					list = get_flags(auto_complete_flags_reduce, part.clone())
 				}
 				'retry' { // 'v retry -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_retry, part)
+					list = get_flags(auto_complete_flags_retry, part.clone())
 				}
 				'repeat' { // 'v repeat -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_repeat, part)
+					list = get_flags(auto_complete_flags_repeat, part.clone())
 				}
 				'self' { // 'v self -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_self, part)
+					list = get_flags(auto_complete_flags_self, part.clone())
 				}
 				'shader' { // 'v shader -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_shader, part)
+					list = get_flags(auto_complete_flags_shader, part.clone())
 				}
 				'where' { // 'v where -<tab>' -> flags.
-					list = get_flags(auto_complete_flags_where, part)
+					list = get_flags(auto_complete_flags_where, part.clone())
 				}
 				else {
 					for flag in auto_complete_flags {
@@ -686,7 +705,7 @@ fn auto_complete_request(args []string) []string {
 			if list.len == 1 && part == list[0] {
 				list.clear()
 			}
-		} else if completing_command(parts) {
+		} else if is_command {
 			match part {
 				'help' { // 'v help <tab>' -> top level commands except "help".
 					list = auto_complete_commands.filter(it != part && it != 'complete')
@@ -705,61 +724,23 @@ fn auto_complete_request(args []string) []string {
 		// Nothing of value was found.
 		// Mimic shell dir and file completion
 		if list.len == 0 {
-			mut ls_path := '.'
-			mut collect_all := part in auto_complete_commands
-			mut path_complete := false
+			collect_all := is_command && part in auto_complete_commands
 			do_home_expand = part.starts_with('~')
 			if do_home_expand {
 				add_sep := if part == '~' { os.path_separator } else { '' }
 				part = part.replace_once('~', os.home_dir().trim_right(os.path_separator)) + add_sep
 			}
-			is_abs_path :=
-				part.starts_with(os.path_separator) // TODO: Windows support for drive prefixes
-			if part.ends_with(os.path_separator) || part == '.' || part == '..' {
-				// 'v <command>(.*/$|.|..)<tab>' -> output full directory list
-				ls_path = '.' + os.path_separator + part
-				if is_abs_path {
-					ls_path = nearest_path_or_root(part)
-				}
-				collect_all = true
-			} else if !collect_all && part.contains(os.path_separator) && os.is_dir(os.dir(part)) {
-				// 'v <command>(.*/.* && os.is_dir)<tab>'  -> output completion friendly directory list
-				if is_abs_path {
-					ls_path = nearest_path_or_root(part)
-				} else {
-					ls_path = os.dir(part)
-				}
-				path_complete = true
+			if part in ['.', '..'] {
+				part += os.path_separator
 			}
-
+			// Shells replace the whole word, so retain the typed directory prefix.
+			last := part.all_after_last(os.path_separator)
+			prefix := part[..part.len - last.len]
+			ls_path := if prefix == '' { '.' } else { prefix }
 			entries := os.ls(ls_path) or { return list }
-			mut last := part.all_after_last(os.path_separator)
-			if is_abs_path && os.is_dir(part) {
-				last = ''
-			}
-			if path_complete {
-				path := part.all_before_last(os.path_separator)
-				for entry in entries {
-					if entry.starts_with(last) {
-						list << append_separator_if_dir(os.join_path(path, entry))
-					}
-				}
-			} else {
-				// Handle special case, where there is only one file in the directory
-				// being completed - if it can be resolved we return that since
-				// handling it in the generalized logic below will result in
-				// more complexity.
-				if entries.len == 1 && os.is_file(os.join_path(ls_path, entries[0])) {
-					mut keep_input_path_format := ls_path
-					if !part.starts_with('./') && ls_path.starts_with('./') {
-						keep_input_path_format = keep_input_path_format.all_after('./')
-					}
-					return [os.join_path(keep_input_path_format, entries[0])]
-				}
-				for entry in entries {
-					if collect_all || entry.starts_with(last) {
-						list << append_separator_if_dir(entry)
-					}
+			for entry in entries {
+				if collect_all || entry.starts_with(last) {
+					list << append_separator_if_dir(prefix + entry)
 				}
 			}
 		}
@@ -771,6 +752,12 @@ fn auto_complete_request(args []string) []string {
 }
 
 fn setup_for_shell(shell string) string {
+	escaped := match shell {
+		'powershell' { vexe.replace("'", "''") }
+		'fish' { vexe.replace('\\', '\\\\').replace("'", "\\'") }
+		else { vexe.replace("'", "'\\''") }
+	}
+	executable := "'${escaped}'"
 	mut setup := ''
 	match shell {
 		'bash' {
@@ -780,7 +767,7 @@ _v_completions() {
 	local limit
 	# Send all words up to the word the cursor is currently on
 	let limit=1+\$COMP_CWORD
-	src=\$(${vexe} complete bash \$(printf "%s\\n" \${COMP_WORDS[@]: 0:\$limit}))
+	src=\$(${executable} complete bash \$(printf "%s\\n" \${COMP_WORDS[@]: 0:\$limit}))
 	if [[ \$? == 0 ]]; then
 		eval \${src}
 		#echo \${src}
@@ -794,7 +781,7 @@ complete -o nospace -F _v_completions v
 			setup = '
 function __v_completions
 	# Send all words up to the one before the cursor
-	${vexe} complete fish (commandline -cop)
+	${executable} complete fish (commandline -cop)
 end
 complete -f -c v -a "(__v_completions)"
 '
@@ -805,7 +792,7 @@ complete -f -c v -a "(__v_completions)"
 _v() {
 	local src
 	# Send all words up to the word the cursor is currently on
-	src=\$(${vexe} complete zsh \$(printf "%s\\n" \${(@)words[1,\$CURRENT]}))
+	src=\$(${executable} complete zsh \$(printf "%s\\n" \${(@)words[1,\$CURRENT]}))
 	if [[ \$? == 0 ]]; then
 		eval \${src}
 		#echo \${src}
@@ -818,7 +805,7 @@ compdef _v v
 			setup = '
 Register-ArgumentCompleter -Native -CommandName v -ScriptBlock {
 	param(\$commandName, \$wordToComplete, \$cursorPosition)
-		${vexe} complete powershell "\$wordToComplete" | ForEach-Object {
+		& ${executable} complete powershell "\$wordToComplete" | ForEach-Object {
 			[System.Management.Automation.CompletionResult]::new(\$_, \$_, \'ParameterValue\', \$_)
 		}
 }

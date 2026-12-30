@@ -137,10 +137,59 @@ pub fn (mut b Builder) drain_builder(mut other Builder, other_new_cap int) {
 	other = new_builder(other_new_cap)
 }
 
+// swap exchanges the contents, capacity and storage metadata of two builders
+// without allocating or copying bytes. Both builders remain usable.
+// Swapping a builder with itself does nothing.
+@[inline; manualfree]
+pub fn (mut b Builder) swap(mut other Builder) {
+	// Use a raw stack header so autofree does not clone either allocation.
+	mut tmp := array{}
+	unsafe {
+		vmemcpy(&tmp, &b, int(sizeof(Builder)))
+		vmemmove(&b, &other, int(sizeof(Builder)))
+		vmemcpy(&other, &tmp, int(sizeof(Builder)))
+	}
+}
+
+// transfer_to appends all of b's contents to target, leaving b empty and reusable.
+// An independent empty target exchanges storage with b without copying bytes.
+// Otherwise, target appends the bytes and b is cleared, retaining its capacity
+// unless it shares storage with slices. Aliased buffers detach before transfer.
+// Transferring a builder to itself does nothing.
+@[manualfree]
+pub fn (mut b Builder) transfer_to(mut target Builder) {
+	if voidptr(&b) == voidptr(&target) || b.len == 0 {
+		return
+	}
+	// Compare allocation starts, including slices and buffers advanced by drop().
+	shared_storage := target.data != unsafe { nil }
+		&& unsafe { &u8(b.data) - b.offset == &u8(target.data) - target.offset }
+	if target.len == 0 {
+		if shared_storage {
+			// Do not give b an empty alias that could overwrite the transferred bytes.
+			target = new_builder(0)
+		}
+		b.swap(mut target)
+		return
+	}
+	// Detach the target before growth can invalidate an aliased source.
+	if shared_storage {
+		target = target.clone()
+		// The clone owns independent storage, so growth can free its old buffer.
+		unsafe { target.flags.set(.noslices) }
+	}
+	// The source stays alive until the synchronous append has finished.
+	unsafe { target.write_ptr(b.data, b.len) }
+	b.clear()
+}
+
 // byte_at returns a byte, located at a given index `i`.
-// Note: it can panic, if there are not enough bytes in the strings builder yet.
+// It panics, if `i` is negative or there are not enough bytes in the strings builder yet.
 @[inline]
 pub fn (b &Builder) byte_at(n int) u8 {
+	if n < 0 || n >= b.len {
+		panic('strings.Builder.byte_at: index ${n} out of range [0..${b.len})')
+	}
 	return unsafe { (&[]u8(b))[n] }
 }
 
@@ -148,6 +197,42 @@ pub fn (b &Builder) byte_at(n int) u8 {
 @[inline]
 pub fn (mut b Builder) write_string(s string) {
 	unsafe { b.write_ptr(s.str, s.len) }
+}
+
+// try_write_string appends the string `s` to the buffer, but only when the
+// buffer already has enough spare capacity. It never allocates: it returns
+// false and leaves the buffer unchanged when `s` does not fit, or when the
+// builder is a slice sharing its spare capacity with another array.
+@[inline]
+pub fn (mut b Builder) try_write_string(s string) bool {
+	return b.try_write_ptr(s.str, s.len)
+}
+
+// try_write appends the bytes of `data` to the buffer, but only when the
+// buffer already has enough spare capacity. It never allocates: it returns
+// false and leaves the buffer unchanged when `data` does not fit, or when the
+// builder is a slice sharing its spare capacity with another array.
+@[inline]
+pub fn (mut b Builder) try_write(data []u8) bool {
+	return b.try_write_ptr(data.data, data.len)
+}
+
+// try_write_ptr appends `len` bytes from `ptr`, but only within the existing
+// capacity of the buffer. It never grows the buffer.
+@[inline]
+fn (mut b Builder) try_write_ptr(ptr &u8, len int) bool {
+	if len <= 0 {
+		return true
+	}
+	if ptr == unsafe { nil } || len > b.cap - b.len || b.flags.has(.is_slice) {
+		return false
+	}
+	// The source may borrow the builder's buffer, including unused capacity.
+	unsafe {
+		vmemmove(&u8(b.data) + b.len, ptr, len)
+		b.len += len
+	}
+	return true
 }
 
 // write_string_borrowed is an immediate compiler-only consumer of a checked view.
@@ -337,6 +422,19 @@ pub fn (mut b Builder) str() string {
 	return s
 }
 
+// str_and_free copies the accumulated bytes into a string and resets the builder
+// to zero capacity. An owning builder releases its backing storage. A borrowed
+// slice leaves its parent's storage intact.
+// Safety: when freeing owned storage, no other live views may refer to it.
+@[manualfree; unsafe]
+pub fn (mut b Builder) str_and_free() string {
+	s := if b.len == 0 { '' } else { b.bytestr() }
+	// The caller guarantees exclusive ownership of any buffer being released.
+	unsafe { b.free() }
+	b = new_builder(0)
+	return s
+}
+
 // ensure_cap ensures that the buffer has enough space for at least `n` bytes by growing the buffer if necessary.
 pub fn (mut b Builder) ensure_cap(n int) {
 	// Work through the underlying array pointer, instead of taking a pointer
@@ -423,6 +521,26 @@ enum IndentState {
 	in_string // Inside a string literal, ignoring formatting characters
 }
 
+// is_indent_word_rune reports whether `r` is an ASCII letter, a digit or an underscore.
+fn is_indent_word_rune(r rune) bool {
+	return r < 128 && (u8(r).is_alnum() || r == `_`)
+}
+
+// is_apostrophe_in_word reports whether the single quote at `runes[pos]` continues a word,
+// as in `don't`. It is false after a whole word that is a string literal prefix: r, c, b, j or js.
+fn is_apostrophe_in_word(runes []rune, pos int) bool {
+	if pos == 0 || !is_indent_word_rune(runes[pos - 1]) {
+		return false
+	}
+	last := runes[pos - 1]
+	if pos == 1 || !is_indent_word_rune(runes[pos - 2]) {
+		return last !in [`r`, `c`, `b`, `j`]
+	}
+	is_js := last == `s` && runes[pos - 2] == `j`
+		&& (pos == 2 || !is_indent_word_rune(runes[pos - 3]))
+	return !is_js
+}
+
 // indent formats a string by applying structured indentation based on block delimiters.
 // It processes the input string `s` and writes the formatted output to the `Builder` `b`.
 // The function preserves content inside string literals (both single and double quotes) and
@@ -435,6 +553,8 @@ enum IndentState {
 // 4. Keeps empty blocks (e.g., {}) on the same line.
 // 5. Inserts newlines after `block_start` and before `block_end` (except for empty blocks).
 // 6. Maintains existing line breaks from the input.
+// 7. Treats an apostrophe inside a word (e.g. `don't`) as text, not as the start of a string
+//    literal. A quote after a literal prefix (e.g. `r'{a}'`) still starts one.
 //
 // Example:
 // ```v
@@ -454,23 +574,53 @@ pub fn (mut b Builder) indent(s string, param IndentParam) {
 	mut indent_level := param.starting_level
 	mut string_char := `\0`
 	mut at_line_start := true
-	for i := 0; i < s.len; i++ {
-		c := rune(s[i])
+	mut escaped := false
+	mut after_block_start := false
+	// Iterate by rune, not by byte, so that multi-byte UTF-8 characters are
+	// written back unchanged instead of being re-encoded byte by byte.
+	runes := s.runes()
+	for i, c in runes {
+		if after_block_start {
+			after_block_start = false
+			// Check for empty block (e.g., {})
+			// Empty blocks stay on the same line
+			if c == param.block_end {
+				b.write_rune(c)
+				continue
+			}
+			// Non-empty block: increase indentation and add newline
+			indent_level++
+			b.write_rune(`\n`)
+			at_line_start = true
+		}
 		match state {
 			// Normal state: process characters outside of string literals
 			.normal {
 				match c {
 					`"`, `'` { // Note: quote characters for editor display "
-						state = .in_string
-						string_char = c
-						// Add indentation if at the start of a line
-						if at_line_start {
-							b.write_repeated_rune(param.indent_char,
-								indent_level * param.indent_count)
-							at_line_start = false
+						// An apostrophe inside a word, as in `don't`, is not a string
+						// delimiter; treating it as one would leave the scanner in a
+						// string until the end of the input.
+						if c == `'` && is_apostrophe_in_word(runes, i) {
+							if at_line_start {
+								b.write_repeated_rune(param.indent_char,
+									indent_level * param.indent_count)
+								at_line_start = false
+							}
+							b.write_rune(c)
+						} else {
+							state = .in_string
+							string_char = c
+							escaped = false
+							// Add indentation if at the start of a line
+							if at_line_start {
+								b.write_repeated_rune(param.indent_char,
+									indent_level * param.indent_count)
+								at_line_start = false
+							}
+							// Write the opening quote
+							b.write_rune(c)
 						}
-						// Write the opening quote
-						b.write_rune(c)
 					}
 					param.block_start {
 						// Start of a new block
@@ -483,18 +633,8 @@ pub fn (mut b Builder) indent(s string, param IndentParam) {
 
 						// Write the block start character
 						b.write_rune(c)
-
-						// Check for empty block (e.g., {})
-						// Empty blocks stay on the same line
-						if i + 1 < s.len && s[i + 1] == param.block_end {
-							b.write_rune(param.block_end)
-							i++
-						} else {
-							// Non-empty block: increase indentation and add newline
-							indent_level++
-							b.write_rune(`\n`)
-							at_line_start = true
-						}
+						// The next rune decides whether this is an empty block.
+						after_block_start = true
 					}
 					param.block_end {
 						// End of a block
@@ -542,15 +682,23 @@ pub fn (mut b Builder) indent(s string, param IndentParam) {
 				// Inside a string literal: preserve all characters as-is
 				b.write_rune(c)
 
-				// Check for string termination
-				// The character must match the opening quote and not be escaped
-				if c == string_char {
-					if s[i - 1] != `\\` {
-						state = .normal
-						string_char = `\0`
-					}
+				// Check for string termination.
+				// The character must match the opening quote and not be escaped.
+				// A backslash toggles the escaped flag, so an escaped backslash
+				// (`\\`) does not escape the quote that follows it.
+				if escaped {
+					escaped = false
+				} else if c == `\\` {
+					escaped = true
+				} else if c == string_char {
+					state = .normal
+					string_char = `\0`
 				}
 			}
 		}
+	}
+	if after_block_start {
+		// The input ended right after an opening block delimiter.
+		b.write_rune(`\n`)
 	}
 }

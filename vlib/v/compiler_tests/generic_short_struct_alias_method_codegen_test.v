@@ -1,52 +1,28 @@
 import os
-
-const generic_compat_vexe = @VEXE
-const generic_compat_tests_dir = os.dir(@FILE)
-const generic_compat_v3_dir = os.dir(generic_compat_tests_dir)
-const generic_compat_vlib_dir = os.dir(generic_compat_v3_dir)
-const generic_compat_v3_source = os.join_path(generic_compat_v3_dir, 'v.v')
-
-fn generic_compat_tmp_path(name string) string {
-	return os.join_path(os.temp_dir(), 'v3_generic_compat_${name}_${os.getpid()}')
-}
-
-fn generic_compat_restore_env(name string, old_value ?string) {
-	if value := old_value {
-		os.setenv(name, value, true)
-	} else {
-		os.unsetenv(name)
-	}
-}
+import v.cmdexec
+import v.tempname
 
 fn test_generic_short_struct_and_alias_method_compile_without_fallback() {
-	v3_bin := generic_compat_tmp_path('compiler')
-	old_no_fallback := os.getenv_opt('V_MACOS_V3_NO_FALLBACK')
-	old_jobs := os.getenv_opt('VJOBS')
-	os.setenv('V_MACOS_V3_NO_FALLBACK', '1', true)
-	os.setenv('VJOBS', '1', true)
-	defer {
-		generic_compat_restore_env('V_MACOS_V3_NO_FALLBACK', old_no_fallback)
-		generic_compat_restore_env('VJOBS', old_jobs)
-		os.rm(v3_bin) or {}
+	root := os.join_path(os.vtmp_dir(), 'v_generic_compat_${tempname.unique_token()}')
+	os.mkdir(root)!
+	defer { os.rmdir_all(root) or {} }
+	vlib_dir := os.dir(os.dir(os.dir(@FILE)))
+	fixture_env := {
+		'VJOBS': '1'
 	}
-	build :=
-		os.exec([generic_compat_vexe, '-gc', 'none', '-path',
-			'${generic_compat_vlib_dir}' + '|@vlib|@vmodules', '-o', v3_bin, generic_compat_v3_source])
-	assert build.exit_code == 0, build.output
-
 	fixtures := [
-		'generic_fn_short_syntax_struct_param_test.v',
-		'generic_fn_type_generic_method_test.v',
+		'generic_fn_short_syntax_struct_param',
+		'generic_fn_type_generic_method',
 	]
-	for fixture_name in fixtures {
-		fixture := os.join_path(generic_compat_vlib_dir, 'v/tests/generics', fixture_name)
-		output := generic_compat_tmp_path(fixture_name.all_before_last('.'))
-		defer {
-			os.rm(output) or {}
-		}
-		compile := os.exec([v3_bin, '-gc', 'none', '-no-parallel', '-o', output, '${fixture}'])
-		assert compile.exit_code == 0, compile.output
-		run := os.exec([output])
-		assert run.exit_code == 0, run.output
+	inputs := fixtures.map(os.join_path(vlib_dir, 'v/tests/generics', '${it}_test.v'))
+	output := os.join_path(root, 'generic_compat')
+	compile := cmdexec.run_in_merged_with_env(@VEXE, ['-gc', 'none', '-no-parallel', '-stats',
+		'-skip-running', '-o', output, ...inputs], '', fixture_env)
+	assert compile.exit_code == 0, compile.output
+	run := cmdexec.run_in_merged_with_env(output, [], '', fixture_env)
+	assert run.exit_code == 0, run.output
+	// Each fixture has a test named after the file. Check that both ran.
+	for name in fixtures {
+		assert run.output.contains('test_${name}()'), 'missing ${name}: ${run.output}'
 	}
 }

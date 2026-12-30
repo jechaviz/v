@@ -1,5 +1,8 @@
 Read source code from stdin, output formatted file to stdout.
 
+On stdin, -verify exits 1 and -c exits 2 if formatting would change the input.
+-l reports stdin when changes are needed and exits successfully.
+
 Usage:
   v fmt [options] path_to_source.v [path_to_other_source.v]
   v fmt [options] path/to/dir [path/to/other_dir]
@@ -50,7 +53,8 @@ Options:
   -inprocess     Do everything in the same process. More prone to crashes in
                  case of parser bugs for invalid source files, and it needs
                  more memory, but it is faster for thousands of files, since
-                 it avoids the interprocess communication overhead.
+                 it avoids the interprocess communication overhead. Used with
+                 -verify or -l.
 
   -new_int       Forcefully cast the `int` type in @[translated] modules or
                  in the definition of `C.func` to the `i32` type.

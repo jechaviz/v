@@ -132,6 +132,10 @@ Data is stored in `os.getwd()/.vpm-registry`, from `registry_dir()` in
   trailing spaces or trailing dots.
 - `signing.key` — the hex ed25519 seed, read but never served.
 
+The server starts with an empty registry if the registry directory or its index is missing.
+If the registry path is blocked or the index cannot be read or parsed, startup fails and
+the error identifies the index path.
+
 The default port is 9090 (`default_registry_port`). The server binds `:9090`,
 which is every interface, although the message it prints names loopback.
 It serves plain HTTP from the root path and advertises `http://<Host>` in `/config.json`
@@ -214,7 +218,7 @@ replacing `index.json` underneath a running server has no effect until restart.
   deliberately excluded**, because `Change.occurred_at` is wall-clock time:
   including it would make an unchanged registry produce a different signature on
   every run, even though the metadata being signed had not moved. A test in
-  `registry_feed_test.v` asserts that a longer log leaves the signature
+  `registry_client_test.v` asserts that a longer log leaves the signature
   unchanged.
 - The signature is hex encoded, and is served at `GET /signature.sig` inside a
   JSON string. Measured with no key configured, that endpoint's body is `""`,

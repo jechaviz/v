@@ -223,13 +223,32 @@ fn (g &FlatGen) reflection_type_array_bytes(values []string, module_name string)
 }
 
 fn reflection_attributes_array(raw_attrs []string) string {
+	return reflection_attributes_with_kinds(raw_attrs, 0)
+}
+
+fn reflection_attributes_with_kinds(raw_attrs []string, kinds_id u32) string {
 	if raw_attrs.len == 0 {
 		return reflection_empty_array('VAttribute')
 	}
 	mut items := []string{cap: raw_attrs.len}
-	for raw in raw_attrs {
-		attr := reflection_attribute_info(raw)
-		items << '(VAttribute){.name = _S("${reflection_c_string(attr.name)}"), .has_arg = ${attr.has_arg}, .arg = _S("${reflection_c_string(attr.arg)}"), .kind = ${attr.kind}}'
+	// Field attribute names lose their quotes in the AST. Use the parser's
+	// kind bits to distinguish a literal colon from an argument separator.
+	kinds := if kinds_id != 0 { flat.source_type_name(kinds_id).split(',') } else { []string{} }
+	for i, raw in raw_attrs {
+		kind := if kinds.len == raw_attrs.len { kinds[i].int() } else { 0 }
+		attr := if kind & flat.attribute_kind_no_arg != 0 {
+			ReflectionAttributeInfo{
+				name: if kind & flat.attribute_kind_raw_string != 0 {
+					decode_attribute_string(raw)
+				} else {
+					decode_attribute_string("'${raw}'")
+				}
+				kind: kind & flat.attribute_kind_mask
+			}
+		} else {
+			reflection_attribute_info(raw)
+		}
+		items << '(VAttribute){.name = _S("${c_byte_string_escape(attr.name)}"), .has_arg = ${attr.has_arg}, .arg = _S("${c_byte_string_escape(attr.arg)}"), .kind = ${attr.kind}}'
 	}
 	return 'new_array_from_c_array(${items.len}, ${items.len}, sizeof(VAttribute), (VAttribute[]){${items.join(', ')}})'
 }
@@ -271,7 +290,7 @@ fn (g &FlatGen) reflection_struct_fields(info StructDeclInfo) string {
 		params := field.generic_params()
 		flags := if params.len > 0 { params[0] } else { '' }
 		attrs := if params.len > 1 { params[1..] } else { []string{} }
-		fields << '(reflection__StructField){.name = _S("${reflection_c_string(field.value)}"), .typ = ${g.reflection_field_type_id(field.typ, info.module)}, .attrs = ${reflection_attributes_array(attrs)}, .is_pub = ${flags.contains('p')}, .is_mut = ${flags.contains('m')}}'
+		fields << '(reflection__StructField){.name = _S("${reflection_c_string(field.value)}"), .typ = ${g.reflection_field_type_id(field.typ, info.module)}, .attrs = ${reflection_attributes_with_kinds(attrs, field.attribute_kinds_id())}, .is_pub = ${flags.contains('p')}, .is_mut = ${flags.contains('m')}}'
 	}
 	if fields.len == 0 {
 		return reflection_empty_array('reflection__StructField')
@@ -536,6 +555,37 @@ fn (mut g FlatGen) gen_reflection_functions() {
 		seen[key] = true
 		g.writeln('\t${reflection_c_prefix}add_func(${g.reflection_function(node_id, node)});')
 	}
+}
+
+// reflection_function_size is how much text of gen_reflection_data a function gets at least.
+const reflection_function_size = 16 * 1024
+
+// gen_reflection_functions_of_data emits the statements of gen_reflection_data as functions, which
+// `_vinit` calls, and returns how many they are. There are thousands of statements, with nested
+// literals; one function of them all took Clang 6 seconds without optimization, on arm64.
+fn (mut g FlatGen) gen_reflection_functions_of_data() int {
+	start := g.sb.len
+	g.gen_reflection_data()
+	data := g.sb.cut_to(start)
+	mut count := 0
+	mut size := 0
+	// Each statement is a line.
+	for statement in data.split_into_lines() {
+		if size == 0 {
+			g.writeln('void _v_reflection_data_${count}(void) {')
+			count++
+		}
+		g.writeln(statement)
+		size += statement.len + 1
+		if size >= reflection_function_size {
+			g.writeln('}')
+			size = 0
+		}
+	}
+	if size > 0 {
+		g.writeln('}')
+	}
+	return count
 }
 
 // gen_reflection_data registers source modules and structs after g_reflection is initialized.

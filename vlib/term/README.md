@@ -136,6 +136,14 @@ on interruption should arrange to return from `main` or call `exit()` from norma
 
 ## Visible width
 
+On Unix, `term.get_terminal_size()` uses 80 columns and 25 rows when the terminal size
+is unavailable. If only one dimension is zero, only that dimension uses its default.
+
+`term.h_divider`, `term.header` and `term.header_left` fill the terminal's display width.
+Titles and divider patterns are clipped at grapheme boundaries. Spaces fill any remaining
+columns when a wide character does not fit. Below five columns, headers with a title
+show only the clipped title and padding.
+
 `term.printable_len(text)` measures grapheme width after removing ANSI escape sequences,
 including color, hyperlinks, control strings and charset selection. It uses the same width
 rules as `utf8_str_visible_length(text)`. Cursor movements are skipped rather than simulated;
@@ -148,3 +156,13 @@ import term
 assert term.printable_len(term.red('世界')) == 4
 assert term.printable_len('n\u0303') == 1
 ```
+
+## Color and escape-sequence detection
+
+`term.can_show_color_on_stdout()` and `term.can_show_color_on_stderr()` check whether ANSI color
+output should be enabled on stdout or stderr. Both return `false` when `NO_COLOR` is set and
+non-empty, unless `VCOLORS=always` overrides it.
+
+`term.supports_escape_sequences(fd)` checks whether a file descriptor supports ANSI escape
+sequences (following `VCOLORS=always|never` and `TERM=dumb`, without being disabled by `NO_COLOR`),
+which is useful for cursor movement and progress rendering that does not depend on color.

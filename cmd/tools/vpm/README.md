@@ -3,8 +3,28 @@
 Install a package from VPM with:
 
 ```sh
-v install ui2
+v install ui
 ```
+
+Run `v install --help` or `v help install` to see installation options such as `--once` and `--git`.
+
+The [`cli` module](https://github.com/vlang/cli) moved out of the standard library.
+If the compiler cannot resolve `import cli`, it suggests running `v install cli`.
+Existing programs can keep their imports.
+
+Trailing slashes on repository URLs do not change the inferred module name.
+In an HTTP or HTTPS repository URL, the `@` after a username belongs to the URL.
+Append a version after the repository path, as in `https://user@git.example.test/team/pkg@v1.2.3`.
+If installing a module would discard local Git work, VPM preserves that checkout,
+continues with the remaining modules and reports failure.
+`v install --hg` recognizes a clean Mercurial checkout from the same source.
+Even with `--force`, it refuses to replace uncommitted changes, shelves or unpublished commits.
+
+When `v install` encounters a malformed project manifest, it prints the
+manifest path and the parser error without requiring `-v`.
+If a registered package has a `v.mod` that V cannot parse, VPM reports the error
+and skips that release. Check that your V version supports the fields in the manifest.
+Registered packages without a `v.mod` still install with a warning.
 
 `v install -v` reports each candidate module's dependency count and list when it has
 dependencies. The resolver can report a module more than once while backtracking.
@@ -16,6 +36,9 @@ Git installs use shallow clones. Branch updates follow their configured upstream
 fast-forward pull; detached tag or lockfile checkouts outside constrained projects follow the
 origin's default branch. Updates refuse uncommitted changes or unpublished local commits.
 Exact project refs stay pinned along with their lockfile entries.
+
+Git updates skip the registry download counter when the revision is unchanged.
+A counter failure does not fail an install or update. Use `-v` to see the warning.
 
 ## Precompiled native assets
 
@@ -103,6 +126,9 @@ Complete project resolution drops lock entries for dependencies no longer reacha
 The lockfile format remains version 1, with an optional package-content SHA256 hash.
 Independent clones exclude VCS metadata and hash relative paths, file bytes and symlink targets.
 Hash mismatches stop locked installation before any installed checkout changes.
+An installed checkout at the locked revision has to match the hash too, including files that Git
+ignores. Otherwise `v install` fails without changing the lockfile, and `v install -f` in the
+project directory replaces the checkout with the locked content.
 
 ## Updating constrained projects
 
@@ -131,7 +157,7 @@ apply. Rewriting `v.mod` retains its fields but uses the manifest encoder's form
 These options require a project. Projects without ranges retain branch-based update behavior.
 `--dry-run` resolves and reports proposed versions without changing installed checkouts,
 `v.mod`, or `v.mod.lock`. For branch updates it reads the origin HEAD without fetching into
-the installed repository.
+the installed repository. Both SHA-1 and SHA-256 Git object IDs are supported.
 
 ## Inspecting versions and requirements
 
@@ -155,10 +181,37 @@ For projects using ranges, `v outdated` prints these columns for installed depen
 
 `-` means no tagged version is available. Unlike `Current`, the other columns inspect remote
 release tags; `Resolvable` also reads candidate manifests. This command changes neither installed
-checkouts nor the lockfile. Outside constrained projects, `v outdated` reports all installed
-packages using the same columns;
-`Resolvable` there considers direct root requirements when available. Commit-based upgrade checks
-retain their previous behavior.
+checkouts nor the lockfile. Outside constrained projects, `v outdated` uses the same columns
+but omits Git branches that are ahead of their upstream with no missing commits.
+In this case, `Resolvable` considers direct root requirements when available.
+
+For Git checkouts, `v upgrade` selects modules with upstream commits missing locally.
+Local commits alone do not trigger an upgrade.
+
+## Auditing installed modules
+
+`v audit` matches installed module versions against a JSON advisory feed. It lists
+modules with unknown versions as unchecked and prints one line per advisory match.
+It exits with status 1 if any advisory matches, the feed cannot be loaded or parsed,
+or a requested module is missing. Otherwise it exits with status 0.
+
+```sh
+v audit                      # installed modules with known versions
+v audit vsl markdown         # only these modules
+v audit --advisories advisories.json
+```
+
+Each entry names a module and a semantic-version range:
+
+```json
+[{"id": "V-2026-0001", "module": "vsl", "affected": ">=0.1.0 <0.1.50",
+  "severity": "high", "summary": "...", "url": "..."}]
+```
+
+`--advisories` takes a local path or an HTTP(S) URL; without it the configured
+registry's `/advisories.json` is used. The in-tree registry serves that route
+from `.vpm-registry/advisories.json`, answering with an empty array when the
+file is absent.
 
 ## Root metadata, release policy and vendoring
 
@@ -170,8 +223,10 @@ checks every regular and development requirement on a package, including exact v
 dependency modules are excluded. `v update --latest` widens a development requirement in
 `dev_dependencies`, keeping it separate from regular requirements in `v.mod`.
 
-Only the root manifest supplies `dependency_overrides`. Global `package: ref` selectors apply
-throughout the graph; `parent>package: ref` selectors apply on that parent's requiring edge.
+The root manifest and every workspace member manifest may supply
+`dependency_overrides`; the root is parsed first and wins on duplicate selectors.
+Global `package: ref` selectors apply throughout the graph; `parent>package: ref`
+selectors apply on that parent's requiring edge.
 A conditional `parent@range>package: version` selector applies when the override version
 satisfies `range`; it does not select by the parent's own version.
 A matching scoped selector takes precedence. Use `-` as the selected ref to remove an edge.
@@ -188,7 +243,9 @@ release and exclude matching tags. Invalid retraction ranges are errors. Existin
 revisions, exact pins, and `--precise` selections remain reproducible, even when retracted.
 
 `v vendor` copies the complete installed dependency graph into `vendor/` at the nearest
-project root. Publication uses a complete staged copy; missing modules and existing
+project root. It excludes files and directories named `.git`, `.hg`, or `.svn` at any depth,
+including Git worktree pointer files. It keeps `.gitignore` files.
+Publication uses a complete staged copy. Missing modules and existing
 vendor destinations cause an error. Set `VMODULES` to the project's absolute `vendor` path
 when compiling from that copy.
 
@@ -196,6 +253,32 @@ Manifest `catalog: { package: 'range' }` and `workspaces: ['path/*']` metadata a
 available through `v.vmod.Manifest` and preserved by `vmod.encode`. Catalog keys may
 be quoted. Duplicate keys, malformed values and non-string workspaces are errors.
 These fields store metadata without expanding dependency aliases.
+
+When a root manifest declares `workspaces`, vpm treats the root and every matching
+member directory that contains a `v.mod` as one project:
+
+```text
+Module {
+	name: 'myapp'
+	workspaces: ['packages/*', 'tools']
+	dependencies: ['foo']
+}
+```
+
+Member globs expand relative to the workspace root (absolute patterns are used
+as-is). Only directories holding a `v.mod` become members. Empty patterns, `.`,
+and the root itself are skipped. Matches are de-duplicated and sorted, so
+aggregation order is deterministic. Running `v install`, `v update`, `v outdated`,
+`v why`, `v mod graph`, or `v vendor` from a member directory or any subdirectory
+anchors to the workspace root: dependencies of the root and all members resolve,
+install, and lock together, with `v.mod.lock` (and `vendor/`) written at the root.
+Only manifests whose constraints actually widened are rewritten, so an unaffected
+member keeps its `v.mod` byte-identical. `v update --latest` widens each manifest
+separately: root and member constraints land in the `v.mod` that declares them.
+The compiler resolves workspace siblings by manifest name, so a member imports
+another member (or the root imports a member) without installing it first.
+Declared workspace members take precedence over installed copies in `VMODULES`
+or `~/.vmodules`. The standard library and explicit `-path` choices retain priority.
 Registry-qualified dependency keys remain distinct in lock data.
 
 The candidate search behind `resolve_with_pubgrub` is test-only: it delegates to the consistent

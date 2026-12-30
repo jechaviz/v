@@ -22,6 +22,7 @@ There are three different ways to parse an XML Document:
 1. Pass the entire XML document as a string to `XMLDocument.from_string`.
 2. Specify a file path to `XMLDocument.from_file`.
 3. Use a source that implements `io.Reader` and pass it to `XMLDocument.from_reader`.
+   A reader can return parts of a tag or declaration across multiple reads.
 
 ```v
 import encoding.xml
@@ -31,6 +32,28 @@ doc := xml.XMLDocument.from_file('test/sample.xml')!
 ```
 
 Attribute names must be unique within an element. Repeated attribute names produce a parse error.
+Literal tabs, line breaks and CRLF pairs in attribute values are read as single spaces, as
+XML 1.0 requires; use `&#9;`, `&#10;` or `&#13;` to keep those characters. Serialization writes
+them as such references, so attribute values survive a round trip.
+
+### Parsing One XML Document from a String
+
+Use `XMLDocument.from_string_with_consumed` to get both the document and the byte offset
+immediately after its root element. Check the remaining input when it must contain only XML
+whitespace.
+
+Pass `preserve_text: true` to retain literal leading and trailing whitespace and line endings in
+character data. `strict_markup: true` requires exact opening-tag and empty-element delimiters and
+rejects a CDATA terminator in ordinary text in this mode.
+
+With preserved text, an optional `inline_markup` callback can handle `<!` and `<?` inside the root
+element. It receives the source and the byte offset of the opening `<` and returns a child node and
+the offset immediately after that markup.
+
+With `borrow_text: true`, plain ASCII attribute values and preserved entity-free character
+data can reference the original string.
+Keep the string alive until the tree is no longer used or its text has been copied.
+
 
 ### External DOCTYPE Identifiers
 
@@ -52,7 +75,10 @@ Check the `get_element...` methods defined on the XMLDocument struct.
 Parsing decodes predefined entities, decimal and hexadecimal character references, and
 entities declared in the document's internal DTD in text and attribute values. Unknown entities
 and references to invalid XML characters produce an error. Numeric references to whitespace
-are preserved, including at the edges of text nodes. CDATA is left unchanged.
+are preserved, including at the edges of text nodes. CDATA sections must start with
+`<![CDATA[`. The parser preserves their contents, including leading and trailing whitespace.
+Internal DTD entity values also decode decimal and hexadecimal character references.
+The expansion limit counts the decoded UTF-8 bytes each time the entity is used.
 Literal formatting whitespace is trimmed at element boundaries. Comments and CDATA split
 text fragments without removing separator whitespace inside the same text run.
 
@@ -70,4 +96,4 @@ XML attributes require a name and a quoted value. Missing values, unterminated q
 attributes without a name produce parse errors. Values may contain the other kind of quote.
 Text, comments and CDATA retain their document order and the separator whitespace between
 fragments. Truncated nodes and markup produce errors naming the construct that was left open.
-Processing instructions are reported as unsupported.
+The default parser reports processing instructions as unsupported.

@@ -68,7 +68,12 @@ pub fn verbose_trace_strong(label string, omessage string) {
 	}
 }
 
+// verbose_trace_exec_result prints an execution result when verbose tracing is enabled.
 pub fn verbose_trace_exec_result(x os.Result) {
+	trace_exec_result(&x)
+}
+
+fn trace_exec_result(x &os.Result) {
 	if os.getenv('VERBOSE').len > 0 {
 		failed := if x.exit_code == 0 { 'false' } else { 'true' }
 		reason := if x.exit_code == 0 { 'completed' } else { 'child_exit_nonzero' }
@@ -121,9 +126,11 @@ pub fn mkdir_all(path string) ! {
 	}
 }
 
+// rmrf removes files, directory trees and symlinks, including dangling links.
+// Missing paths are ignored.
 pub fn rmrf(path string) {
 	verbose_trace_strong(modfn(@MOD, @FN), 'rm -rf ${path}')
-	if os.exists(path) {
+	if os.exists(path) || os.is_link(path) {
 		if os.is_dir(path) {
 			os.rmdir_all(path) or { panic(err) }
 		} else {
@@ -148,7 +155,7 @@ pub fn exec(cmd string) !os.Result {
 			command: cmd
 		))
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	return x
 }
 
@@ -165,7 +172,7 @@ pub fn run(cmd string) string {
 		verbose_trace(modfn(@MOD, @FN), '## failed.')
 		return ''
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	if x.exit_code == 0 {
 		return x.output.trim_right('\r\n')
 	}
@@ -191,7 +198,7 @@ pub fn frun(cmd string) !string {
 		}
 		return error_with_code(report, x.exit_code)
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	return x.output.trim_right('\r\n')
 }
 
@@ -208,7 +215,7 @@ pub fn exit_0_status(cmd string) bool {
 		verbose_trace(modfn(@MOD, @FN), '## failed.')
 		return false
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	if x.exit_code == 0 {
 		return true
 	}
@@ -234,7 +241,7 @@ pub fn used_tools_must_exist(tools []string) {
 
 pub fn show_sizes_of_files(files []string) {
 	for f in files {
-		size := os.file_size(f)
+		size := os.file_size(f.clone())
 		println('${size} ${f}') // println('${size:10d} ${f}')
 	}
 }
@@ -247,7 +254,7 @@ pub fn exec_args(args []string) !os.Result {
 		verbose_trace(modfn(@MOD, @FN), '## failed.')
 		return error(x.output)
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	return x
 }
 
@@ -259,7 +266,7 @@ pub fn run_args(args []string) string {
 		verbose_trace(modfn(@MOD, @FN), '## failed.')
 		return ''
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	if x.exit_code == 0 {
 		return x.output.trim_right('\r\n')
 	}
@@ -276,7 +283,7 @@ pub fn frun_args(args []string) !string {
 		verbose_trace(modfn(@MOD, @FN), '## failure output: ${x.output}')
 		return error_with_code('failed args: ${args}', x.exit_code)
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	return x.output.trim_right('\r\n')
 }
 
@@ -288,7 +295,7 @@ pub fn exit_0_status_args(args []string) bool {
 		verbose_trace(modfn(@MOD, @FN), '## failed.')
 		return false
 	}
-	verbose_trace_exec_result(x)
+	trace_exec_result(&x)
 	if x.exit_code == 0 {
 		return true
 	}

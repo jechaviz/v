@@ -60,7 +60,7 @@ fn test_target_module_signature_preserves_variadic_and_synthetic_marker_rules() 
 		mut tc := types.TypeChecker.new(&a)
 		tc.cur_module = 'main'
 		tc.imports['short'] = 'library'
-		tc.cur_scope.insert('short', types.Type(types.int_))
+		tc.cur_scope.insert_id(flat.source_type_id('short'), 'short', types.Type(types.int_))
 		tc.fn_param_types['short.work'] = [types.Type(types.Array{ elem_type: types.Type(types.int_) })]
 		tc.fn_variadic['short.work'] = true
 		mut g := FlatGen.new()
@@ -121,4 +121,20 @@ fn test_transformed_method_keeps_source_and_emitted_parameter_lookup() {
 		assert g.gen_transformed_method_ident_call(call, a.node(call), a.node(callee))
 		assert g.sb.str() == 'int__read(7)'
 	}
+}
+
+fn test_generic_declaration_matches_module_and_receiver() {
+	mut a := flat.FlatAst.new()
+	mut tc := types.TypeChecker.new(&a)
+	tc.fn_generic_params['other.Holder.copy'] = types.generic_param_ids(['T'])
+	tc.fn_generic_params['local.Other.copy'] = types.generic_param_ids(['T'])
+	tc.cur_module = 'local'
+	mut g := FlatGen.new()
+	g.a = &a
+	g.tc = &tc
+	g.cur_fn_name = 'Holder.copy'
+	assert !g.cur_fn_declares_generic_param_name('T')
+	tc.fn_generic_params['local.Holder.copy'] = types.generic_param_ids(['S'])
+	assert !g.cur_fn_declares_generic_param_name('T')
+	assert g.cur_fn_declares_generic_param_name('S')
 }

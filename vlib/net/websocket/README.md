@@ -13,11 +13,28 @@ be forwarded as `mut unsafe { &Context(ctx) }` to a function taking `mut context
 A server's `on_connect` callback runs before its handshake response is written. Use
 `on_attached` or `on_attached_ref` to push frames after the handshake response has been written
 and the client's callbacks have been registered.
+The server closes the connection with code 1002 as soon as the first two bytes indicate an
+unmasked client frame, without waiting for an extended payload length.
 
-## Explicit write batching
+## Client URLs
+
+Use brackets around IPv6 literals, for example `ws://[::1]:8080/chat?next=/a?b=1`.
+The dial address and HTTP `Host` header use `[::1]:8080`. The request target keeps
+the complete query, including additional question marks.
+
+If dialing or the opening handshake fails, `connect()` and `connect_with_dialer()`
+return the error and leave the client closed. You can retry on the same client.
+
+## Opening handshakes
+
+The standalone listener requires `Sec-WebSocket-Version: 13`. A missing version returns
+HTTP 400. An unsupported version returns HTTP 426 and advertises version 13.
+Clients and servers check for each required upgrade header separately.
 
 Opening handshakes reject empty input and malformed header lines with an error.
 Each nonempty header line needs a name followed by a colon; values may contain further colons.
+
+## Explicit write batching
 
 `client.write_messages([]websocket.Message)` sends the supplied complete frames
 in order without waiting to collect more traffic. It uses one socket write and
@@ -56,8 +73,32 @@ Set `ClientOpt.max_message_bytes` or `ServerOpt.max_message_bytes` to a positive
 limit for the application. A frame or fragmented message that exceeds it is
 closed with status 1009 before its payload is read.
 
+A `Server` listens on every address of its family unless `ServerOpt.host` names one:
+`websocket.new_server(.ip, 8080, '', host: '127.0.0.1')` accepts connections from the
+local machine only. The host must be an address of the server's family (`'::1'` for `.ip6`).
+
+The third argument to `new_server` sets the exact path for `listen()`. An empty path accepts
+all paths. A listener on `/chat` accepts `/chat?room=1` and returns HTTP 404 for `/other`.
+HTTP handlers that perform their own upgrades remain responsible for routing.
+Repeated accept failures pause the listener for 5 ms, doubling up to 200 ms until success.
+
 ## Owning a client connection
 
+Each connection emits one close event. The listener preserves a peer's valid close code
+and reason. It accepts 1000–1003, 1007–1014 and 3000–4999. Other received codes cause
+a protocol error (1002). An unexpected read failure without a close frame reports 1006,
+which is never sent as a close frame.
+
+When `listen()` is running, `close()` sends the closing frame and shuts down the TCP
+socket to wake the reader. The listener then closes the descriptor, releases TLS and
+fragment state, and emits the close event. Join the listener before reconnecting or
+disposing the client. Closing a client without a running listener performs cleanup
+synchronously. Pending frame writes finish before the socket is released.
+Winsock does not wake a blocked wait when another thread shuts the socket down, so on
+Windows a plain socket reader rechecks for `close()` every 100 ms while it waits.
+
+The client treats schemes case-insensitively. For example, `WSS://` selects TLS and defaults to
+port 443.
 Plain `ws://` clients and accepted server connections do not create TLS contexts.
 Only `wss://` clients allocate them, including the fresh context retained for reconnection
 after `close`.
@@ -71,3 +112,20 @@ A custom dialer must provide any proxy tunnel itself; `proxy_url` is rejected on
 After joining all readers and writers, call `client.dispose()` to release the connection and
 TLS resources. It is safe before connecting, after a failed connection, or more than once.
 Disposal is terminal: create a new client for a later connection.
+
+## Upgrading an existing server transport
+
+Both `handle_handshake` and `handle_transport_handshake` use the server's logger.
+They receive no request target, so `ServerClient.resource_name` is empty. Keep
+the original request target in the HTTP handler if you need it. On an open server,
+all upgraded connections share one server-wide ping loop.
+
+After parsing and validating an HTTP upgrade request, pass its stream and
+`Sec-WebSocket-Key` to `server.handle_transport_handshake(transport, is_ssl, key)`.
+The `ServerTransport` provides `read`, `write`, and `close`. Its reads must include
+any unread bytes already buffered by the HTTP parser. A TLS adapter must
+serialize access to its TLS session while allowing pending writes to proceed.
+Its `close` method must be safe to call from another thread and wake a pending `read`.
+
+The method sends the opening response, dispatches callbacks until the connection
+ends, and closes the transport on both success and failure.

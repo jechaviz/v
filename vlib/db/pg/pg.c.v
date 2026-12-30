@@ -1,6 +1,7 @@
 module pg
 
 import io
+import os
 import orm
 import time
 
@@ -80,8 +81,8 @@ $if windows {
 @[heap]
 pub struct Conn {
 mut:
-	conn       voidptr = unsafe { nil }
-	pool       &Pool   = unsafe { nil }
+	conn       voidptr = nil
+	pool       &Pool   = nil
 	created_at time.Time
 	bad        bool
 }
@@ -186,6 +187,9 @@ pub struct C.PGresult {}
 @[typedef]
 pub struct C.PGconn {}
 
+@[typedef]
+pub struct C.PGcancel {}
+
 // PGnotify represents a notification received from the server via LISTEN/NOTIFY
 @[typedef]
 pub struct C.PGnotify {
@@ -237,6 +241,12 @@ fn C.PQerrorMessage(const_conn &C.PGconn) &char
 
 fn C.PQexec(res &C.PGconn, const_query &char) &C.PGresult
 
+fn C.PQgetCancel(conn &C.PGconn) &C.PGcancel
+
+fn C.PQcancel(cancel &C.PGcancel, errbuf &char, errbufsize i32) i32
+
+fn C.PQfreeCancel(cancel &C.PGcancel)
+
 //
 
 fn C.PQgetisnull(const_res &C.PGresult, i32, i32) i32
@@ -244,6 +254,10 @@ fn C.PQgetisnull(const_res &C.PGresult, i32, i32) i32
 fn C.PQgetvalue(const_res &C.PGresult, i32, i32) &char
 
 fn C.PQresultStatus(const_res &C.PGresult) i32
+
+fn C.PQcmdStatus(res &C.PGresult) &char
+
+fn C.PQresultErrorField(const_res &C.PGresult, fieldcode i32) &char
 
 fn C.PQntuples(const_res &C.PGresult) i32
 
@@ -276,6 +290,10 @@ fn C.PQputCopyData(conn &C.PGconn, const_buffer &char, nbytes i32) i32
 fn C.PQputCopyEnd(conn &C.PGconn, const_errmsg &char) i32
 
 fn C.PQgetCopyData(conn &C.PGconn, buffer &&char, async i32) i32
+
+fn C.PQgetResult(conn &C.PGconn) &C.PGresult
+
+fn C.PQresultErrorMessage(res &C.PGresult) &char
 
 fn C.PQprepare(conn &C.PGconn, const_stmtName &char, const_query &char, nParams i32, const_param_types &&char) &C.PGresult
 
@@ -407,7 +425,7 @@ fn connect_slot(conninfo string) !IdleSlot {
 // physical_close_handle tears down a raw libpq handle. Used by the pool when
 // it discards an expired/broken slot or unwinds during shutdown.
 fn physical_close_handle(handle voidptr) {
-	if handle != unsafe { nil } {
+	if handle != nil {
 		C.PQfinish(handle)
 	}
 }
@@ -421,16 +439,18 @@ fn slot_expired(slot IdleSlot, max_lifetime time.Duration) bool {
 	return time.now() - slot.created_at > max_lifetime
 }
 
-// slot_bad reports whether the libpq handle in `slot` is no longer usable.
+// slot_bad reports whether the libpq handle in `slot` is unsafe to reuse.
 fn slot_bad(slot IdleSlot) bool {
 	if slot.bad {
 		return true
 	}
-	if slot.handle == unsafe { nil } {
+	if slot.handle == nil {
 		return true
 	}
 	status := unsafe { ConnStatusType(C.PQstatus(slot.handle)) }
-	return status == .bad
+	// Closing a non-idle session rolls back any unfinished transaction before
+	// another borrower can inherit it, without running SQL under the pool lock.
+	return status == .bad || C.PQtransactionStatus(slot.handle) != C.PQTRANS_IDLE
 }
 
 // ensure_active errors if this wrapper has been detached from its handle.
@@ -449,7 +469,7 @@ pub fn (mut c Conn) is_bad() bool {
 	if c.bad {
 		return true
 	}
-	if c.conn == unsafe { nil } {
+	if c.conn == nil {
 		return true
 	}
 	status := unsafe { ConnStatusType(C.PQstatus(c.conn)) }
@@ -469,9 +489,9 @@ pub fn (mut c Conn) is_expired(max_lifetime time.Duration) bool {
 // It is unsafe because the caller must not use the conn afterwards.
 @[unsafe]
 fn (mut c Conn) physical_close() {
-	if c.conn != unsafe { nil } {
+	if c.conn != nil {
 		C.PQfinish(c.conn)
-		c.conn = unsafe { nil }
+		c.conn = nil
 	}
 }
 
@@ -567,7 +587,7 @@ pub fn (mut c Conn) close() ! {
 		unsafe { c.physical_close() }
 		return
 	}
-	mut pool := unsafe { c.pool }
+	mut pool := c.pool
 	pool.release(c)
 }
 
@@ -646,6 +666,7 @@ pub fn (mut c Conn) exec_one(query string) !Row {
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
+		C.PQclear(res)
 		return error('pg exec error: "${e}"')
 	}
 	row := rows_first_or_empty(res_to_rows(res))!
@@ -690,7 +711,8 @@ pub fn (mut c Conn) exec_param2(query string, param string, param2 string) ![]Ro
 	return c.exec_param_many(query, [param, param2])
 }
 
-// prepare submits a request to create a prepared statement with the given parameters, and waits for completion. You must provide the number of parameters (`$1, $2, $3 ...`) used in the statement
+// prepare creates a prepared statement. Pass zero to let PostgreSQL infer the parameters.
+// Prepared statements are session-scoped: prepare, execute, and deallocate them on the same connection.
 pub fn (mut c Conn) prepare(name string, query string, num_params int) ! {
 	c.ensure_active()!
 	res :=
@@ -728,6 +750,16 @@ pub fn (mut c Conn) exec_prepared_result(name string, params []string) !Result {
 	}
 }
 
+// deallocate releases a prepared statement created with prepare.
+// Prepared statements are session-scoped, so this must run on the connection that created it.
+pub fn (mut c Conn) deallocate(name string) ! {
+	c.ensure_active()!
+	quoted := '"' + name.replace('"', '""') + '"'
+	query := 'DEALLOCATE ${quoted}'
+	res := C.PQexec(c.conn, &char(query.str))
+	return c.handle_error(res, 'deallocate')
+}
+
 fn (mut c Conn) mark_bad_if_disconnected() {
 	status := unsafe { ConnStatusType(C.PQstatus(c.conn)) }
 	if status == .bad {
@@ -735,15 +767,81 @@ fn (mut c Conn) mark_bad_if_disconnected() {
 	}
 }
 
+// PgError is the error db.pg returns when the server refuses a statement. Its
+// `msg()` is the text db.pg has always returned; the fields carry what libpq
+// reports apart (`PQresultErrorField`), so that a caller can branch on the
+// SQLSTATE or the violated constraint without parsing the message:
+// ```v ignore
+// db.exec_param_many(query, params) or {
+// 	if err is pg.PgError && err.sqlstate == '23505' {
+// 		// unique_violation on err.constraint
+// 	}
+// }
+// ```
+// A field libpq does not report for the error is an empty string.
+pub struct PgError {
+	Error
+pub:
+	label      string // the db.pg operation that failed, e.g. `exec_param_many`
+	text       string // libpq's whole error message, as `PQerrorMessage` gives it
+	severity   string // `ERROR`, `FATAL` or `PANIC`, not localized
+	sqlstate   string // the five-character SQLSTATE, e.g. `23505`
+	primary    string // the primary message, one line
+	detail     string // the detail message; it can contain row values
+	hint       string // the hint
+	schema     string // the schema of the table or constraint the error names
+	table      string // the table the error names
+	column     string // the column the error names
+	data_type  string // the data type the error names
+	constraint string // the constraint the error names
+}
+
+// msg returns the message db.pg has always returned for a failed statement.
+pub fn (e PgError) msg() string {
+	return 'pg ${e.label} error:\n${e.text}'
+}
+
+// error_field returns a copy of one field of the error in `res`, or '' when it has none.
+fn error_field(res voidptr, code u8) string {
+	if res == nil {
+		return ''
+	}
+	field := C.PQresultErrorField(res, i32(code))
+	if field == nil {
+		return ''
+	}
+	return unsafe { cstring_to_vstring(field) }
+}
+
+// result_error builds the error of a failed statement, and clears `res`.
+// It must be called before `res` is cleared: the fields live in it.
+fn (mut c Conn) result_error(res voidptr, elabel string, e string) PgError {
+	err := PgError{
+		label:      elabel
+		text:       e.clone()
+		severity:   error_field(res, `V`)
+		sqlstate:   error_field(res, `C`)
+		primary:    error_field(res, `M`)
+		detail:     error_field(res, `D`)
+		hint:       error_field(res, `H`)
+		schema:     error_field(res, `s`)
+		table:      error_field(res, `t`)
+		column:     error_field(res, `c`)
+		data_type:  error_field(res, `d`)
+		constraint: error_field(res, `n`)
+	}
+	C.PQclear(res)
+	c.mark_bad_if_disconnected()
+	$if trace_pg_error ? {
+		eprintln('pg error: ${err.text}')
+	}
+	return err
+}
+
 fn (mut c Conn) handle_error_or_rows(res voidptr, elabel string) ![]Row {
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
-		C.PQclear(res)
-		c.mark_bad_if_disconnected()
-		$if trace_pg_error ? {
-			eprintln('pg error: ${e}')
-		}
-		return error('pg ${elabel} error:\n${e}')
+		return c.result_error(res, elabel, e)
 	}
 	return res_to_rows(res)
 }
@@ -751,12 +849,7 @@ fn (mut c Conn) handle_error_or_rows(res voidptr, elabel string) ![]Row {
 fn (mut c Conn) handle_error_or_rows_no_null(res voidptr, elabel string) ![]RowNoNull {
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
-		C.PQclear(res)
-		c.mark_bad_if_disconnected()
-		$if trace_pg_error ? {
-			eprintln('pg error: ${e}')
-		}
-		return error('pg ${elabel} error:\n${e}')
+		return c.result_error(res, elabel, e)
 	}
 	return res_to_rows_no_null(res)
 }
@@ -765,12 +858,7 @@ fn (mut c Conn) handle_error_or_rows_no_null(res voidptr, elabel string) ![]RowN
 fn (mut c Conn) handle_error_or_result(res voidptr, elabel string) !Result {
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
-		C.PQclear(res)
-		c.mark_bad_if_disconnected()
-		$if trace_pg_error ? {
-			eprintln('pg error: ${e}')
-		}
-		return error('pg ${elabel} error:\n${e}')
+		return c.result_error(res, elabel, e)
 	}
 	return res_to_result(res)
 }
@@ -778,16 +866,53 @@ fn (mut c Conn) handle_error_or_result(res voidptr, elabel string) !Result {
 fn (mut c Conn) handle_error(res voidptr, elabel string) ! {
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
-		C.PQclear(res)
-		c.mark_bad_if_disconnected()
-		$if trace_pg_error ? {
-			eprintln('pg error: ${e}')
+		return c.result_error(res, elabel, e)
+	}
+	// The success path still owns `res`, so it must be cleared here.
+	C.PQclear(res)
+}
+
+// drain_results consumes and clears every result libpq still has queued for
+// this connection. When a COPY ends, libpq keeps the final result pending;
+// leaving it unread makes the next PQexec fail with
+// "another command is already in progress".
+fn (mut c Conn) drain_results() {
+	for {
+		res := C.PQgetResult(c.conn)
+		if res == nil {
+			break
 		}
-		return error('pg ${elabel} error:\n${e}')
+		C.PQclear(res)
 	}
 }
 
-// copy_expert executes COPY command
+// discard_copy_out consumes and frees the remaining COPY OUT data, so the
+// connection reaches the end of the COPY and its final result can be drained.
+fn (mut c Conn) discard_copy_out() {
+	for {
+		address := &char(nil)
+		n_bytes := C.PQgetCopyData(c.conn, &address, 0)
+		if n_bytes <= 0 {
+			// -1: end of COPY data; -2: read error. Both end the COPY stream.
+			break
+		}
+		if address != 0 {
+			C.PQfreemem(address)
+		}
+	}
+}
+
+// copy_read_chunk normalizes both reader EOF conventions to a zero-length read.
+fn copy_read_chunk(mut file io.ReaderWriter, mut buf []u8) !int {
+	return file.read(mut buf) or {
+		if err is io.Eof || err is os.Eof {
+			return 0
+		}
+		return err
+	}
+}
+
+// copy_expert executes a COPY command. COPY FROM STDIN finishes normally at EOF.
 // https://www.postgresql.org/docs/9.5/libpq-copy.html
 pub fn (mut c Conn) copy_expert(query string, mut file io.ReaderWriter) !int {
 	c.ensure_active()!
@@ -795,6 +920,12 @@ pub fn (mut c Conn) copy_expert(query string, mut file io.ReaderWriter) !int {
 	status := unsafe { ExecStatusType(C.PQresultStatus(res)) }
 	defer {
 		C.PQclear(res)
+	}
+	// COPY switches the connection to COPY_IN/COPY_OUT, so every exit path below
+	// ends the COPY (if one is open) before this drain; otherwise PQgetResult would
+	// wait for copy data forever.
+	defer {
+		c.drain_results()
 	}
 
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
@@ -805,7 +936,7 @@ pub fn (mut c Conn) copy_expert(query string, mut file io.ReaderWriter) !int {
 	if status == .copy_in {
 		mut buf := []u8{len: 4 * 1024}
 		for {
-			n := file.read(mut buf) or {
+			n := copy_read_chunk(mut file, mut buf) or {
 				msg := 'pg copy error: Failed to read from input'
 				C.PQputCopyEnd(c.conn, &char(msg.str))
 				return err
@@ -816,12 +947,13 @@ pub fn (mut c Conn) copy_expert(query string, mut file io.ReaderWriter) !int {
 
 			code := C.PQputCopyData(c.conn, buf.data, n)
 			if code == -1 {
-				copy_error := unsafe { C.PQerrorMessage(c.conn).vstring() }.trim_space()
-				return error('pg.copy.failed=true\npg.copy.reason=send_data_failed\npg.copy.action=abort_copy_and_report_connection_error\npg.copy.message=failed to send COPY data to PostgreSQL\npg.copy.code=${code}\npg.copy.error=${pg_report_value(copy_error)}')
+				msg := 'pg copy error: Failed to send data'
+				C.PQputCopyEnd(c.conn, &char(msg.str))
+				return error('${msg}, code=${code}')
 			}
 		}
 
-		code := C.PQputCopyEnd(c.conn, &char(unsafe { nil }))
+		code := C.PQputCopyEnd(c.conn, &char(nil))
 
 		if code != 1 {
 			copy_error := unsafe { C.PQerrorMessage(c.conn).vstring() }.trim_space()
@@ -829,13 +961,16 @@ pub fn (mut c Conn) copy_expert(query string, mut file io.ReaderWriter) !int {
 		}
 	} else if status == .copy_out {
 		for {
-			address := &char(unsafe { nil })
+			address := &char(nil)
 			n_bytes := C.PQgetCopyData(c.conn, &address, 0)
 			if n_bytes > 0 {
 				mut local_buf := []u8{len: n_bytes}
 				unsafe { C.memcpy(&u8(local_buf.data), address, n_bytes) }
 				file.write(local_buf) or {
 					C.PQfreemem(address)
+					// The COPY must still run to completion before the drain
+					// below, so discard the rest of the output.
+					c.discard_copy_out()
 					return err
 				}
 			} else if n_bytes == -1 {
@@ -848,6 +983,22 @@ pub fn (mut c Conn) copy_expert(query string, mut file io.ReaderWriter) !int {
 				C.PQfreemem(address)
 			}
 		}
+	}
+
+	// Ending the data stream does not imply that the server accepted the COPY.
+	// The deferred drain still clears any results after this command.
+	if status in [.copy_in, .copy_out] {
+		final_result := C.PQgetResult(c.conn)
+		if final_result == nil {
+			c.mark_bad_if_disconnected()
+			return error('pg copy error: missing final result')
+		}
+		if C.PQresultStatus(final_result) != C.PGRES_COMMAND_OK {
+			// result_error copies the message before clearing final_result.
+			message := unsafe { C.PQresultErrorMessage(final_result).vstring() }
+			return c.result_error(final_result, 'copy', message)
+		}
+		C.PQclear(final_result)
 	}
 
 	return 0
@@ -895,7 +1046,10 @@ pub fn (mut c Conn) begin_on_conn(param PQTransactionParam) ! {
 		.serializable { sql_stmt += 'SERIALIZABLE' }
 	}
 
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -903,21 +1057,44 @@ pub fn (mut c Conn) begin_on_conn(param PQTransactionParam) ! {
 	}
 }
 
-// commit commits the current transaction on this connection.
+// An aborted transaction can complete COMMIT with a ROLLBACK command tag
+// and no libpq error.
+fn check_commit_tag(tag string) ! {
+	if tag == 'ROLLBACK' {
+		return error('pg: transaction was rolled back instead of committed')
+	}
+	if tag != 'COMMIT' {
+		return error('pg: unexpected command tag "${tag}" for COMMIT')
+	}
+}
+
+// commit commits the current transaction and returns an error if PostgreSQL rolled it back.
 pub fn (mut c Conn) commit() ! {
 	c.ensure_active()!
-	_ := C.PQexec(c.conn, c'COMMIT;')
+	res := C.PQexec(c.conn, c'COMMIT;')
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
 		return error('pg exec error: "${e}"')
 	}
+	if res == nil {
+		return error('pg: no result for COMMIT')
+	}
+	// The tag belongs to res and remains valid until the deferred PQclear.
+	tag := unsafe { C.PQcmdStatus(res).vstring() }
+	check_commit_tag(tag)!
 }
 
 // rollback rolls back the current transaction on this connection.
 pub fn (mut c Conn) rollback() ! {
 	c.ensure_active()!
-	_ := C.PQexec(c.conn, c'ROLLBACK;')
+	res := C.PQexec(c.conn, c'ROLLBACK;')
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -932,7 +1109,10 @@ pub fn (mut c Conn) rollback_to(savepoint string) ! {
 		return error('savepoint should be a identifier string')
 	}
 	sql_stmt := 'ROLLBACK TO SAVEPOINT ${savepoint};'
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -947,7 +1127,10 @@ pub fn (mut c Conn) savepoint(savepoint string) ! {
 		return error('savepoint should be a identifier string')
 	}
 	sql_stmt := 'SAVEPOINT ${savepoint};'
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -962,7 +1145,10 @@ pub fn (mut c Conn) release_savepoint(savepoint string) ! {
 		return error('savepoint should be a identifier string')
 	}
 	sql_stmt := 'RELEASE SAVEPOINT ${savepoint};'
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -978,6 +1164,9 @@ pub fn (mut c Conn) validate() !bool {
 
 // reset returns the connection to initial state for reuse
 pub fn (mut c Conn) reset() ! {
+	// Discard any result a failed/aborted command left pending, so a pooled
+	// connection cannot come back with "another command is already in progress".
+	c.drain_results()
 }
 
 // as_structs is a `Result` method that maps the results' rows based on the provided mapping function
@@ -990,15 +1179,23 @@ pub fn (res Result) as_structs[T](mapper fn (Result, Row) !T) ![]T {
 	return typed
 }
 
-// listen registers the connection to receive notifications on the specified channel.
-// After calling this, use consume_input() and get_notification() to receive notifications.
-pub fn (mut c Conn) listen(channel string) ! {
-	c.ensure_active()!
+fn quoted_channel(channel string) !string {
 	if !channel.is_identifier() {
 		return error('channel name should be a valid identifier')
 	}
-	sql_stmt := 'LISTEN ${channel};'
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
+	return '"${channel}"'
+}
+
+// listen registers the connection to receive notifications on the case-sensitive channel.
+// After calling this, use consume_input() and get_notification() to receive notifications.
+pub fn (mut c Conn) listen(channel string) ! {
+	c.ensure_active()!
+	name := quoted_channel(channel)!
+	sql_stmt := 'LISTEN ${name};'
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -1006,15 +1203,16 @@ pub fn (mut c Conn) listen(channel string) ! {
 	}
 }
 
-// unlisten unregisters the connection from receiving notifications on the specified channel.
+// unlisten unregisters the connection from the case-sensitive channel.
 // Use unlisten_all() to unregister from all channels.
 pub fn (mut c Conn) unlisten(channel string) ! {
 	c.ensure_active()!
-	if !channel.is_identifier() {
-		return error('channel name should be a valid identifier')
+	name := quoted_channel(channel)!
+	sql_stmt := 'UNLISTEN ${name};'
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
 	}
-	sql_stmt := 'UNLISTEN ${channel};'
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -1025,7 +1223,10 @@ pub fn (mut c Conn) unlisten(channel string) ! {
 // unlisten_all unregisters the connection from all notification channels.
 pub fn (mut c Conn) unlisten_all() ! {
 	c.ensure_active()!
-	_ := C.PQexec(c.conn, c'UNLISTEN *;')
+	res := C.PQexec(c.conn, c'UNLISTEN *;')
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -1038,7 +1239,7 @@ pub fn (mut c Conn) unlisten_all() ! {
 pub fn (mut c Conn) escape_literal(value string) !string {
 	c.ensure_active()!
 	escaped := C.PQescapeLiteral(c.conn, &char(value.str), uint(value.len))
-	if escaped == unsafe { nil } {
+	if escaped == nil {
 		e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 		return error('pg escape_literal error: "${e}"')
 	}
@@ -1047,21 +1248,22 @@ pub fn (mut c Conn) escape_literal(value string) !string {
 	return result
 }
 
-// notify sends a notification on the specified channel with an optional payload.
+// notify sends a notification on the case-sensitive channel with an optional payload.
 // All connections currently listening on that channel will receive the notification.
 pub fn (mut c Conn) notify(channel string, payload string) ! {
 	c.ensure_active()!
-	if !channel.is_identifier() {
-		return error('channel name should be a valid identifier')
-	}
+	name := quoted_channel(channel)!
 	mut sql_stmt := ''
 	if payload.len > 0 {
 		escaped := c.escape_literal(payload)!
-		sql_stmt = 'NOTIFY ${channel}, ${escaped};'
+		sql_stmt = 'NOTIFY ${name}, ${escaped};'
 	} else {
-		sql_stmt = 'NOTIFY ${channel};'
+		sql_stmt = 'NOTIFY ${name};'
 	}
-	_ := C.PQexec(c.conn, &char(sql_stmt.str))
+	res := C.PQexec(c.conn, &char(sql_stmt.str))
+	defer {
+		C.PQclear(res)
+	}
 	e := unsafe { C.PQerrorMessage(c.conn).vstring() }
 	if e != '' {
 		c.mark_bad_if_disconnected()
@@ -1089,16 +1291,17 @@ pub fn (mut c Conn) consume_input() !bool {
 pub fn (mut c Conn) get_notification() ?Notification {
 	c.ensure_active() or { return none }
 	notify := C.PQnotifies(c.conn)
-	if notify == unsafe { nil } {
+	if notify == nil {
 		return none
 	}
 	defer {
 		C.PQfreemem(notify)
 	}
+	// The strings are copied: the deferred PQfreemem frees the block they point into.
 	return Notification{
-		channel: unsafe { notify.relname.vstring() }
+		channel: unsafe { cstring_to_vstring(notify.relname) }
 		pid:     notify.be_pid
-		payload: unsafe { notify.extra.vstring() }
+		payload: unsafe { cstring_to_vstring(notify.extra) }
 	}
 }
 
@@ -1108,4 +1311,42 @@ pub fn (mut c Conn) get_notification() ?Notification {
 pub fn (mut c Conn) socket() int {
 	c.ensure_active() or { return -1 }
 	return C.PQsocket(c.conn)
+}
+
+// interrupt asks the server to abandon the command running on this connection.
+// It is meant to be called from another thread while a query blocks: PQcancel
+// is the libpq entry point that is safe to use from a separate thread. It is
+// best effort; the blocked call still returns when the server acknowledges the
+// cancel, and the connection should be discarded afterwards.
+pub fn (mut c Conn) interrupt() {
+	if isnil(c.conn) {
+		return
+	}
+	cancel := C.PQgetCancel(c.conn)
+	if isnil(cancel) {
+		return
+	}
+	defer {
+		C.PQfreeCancel(cancel)
+	}
+	mut errbuf := [256]char{}
+	C.PQcancel(cancel, &char(&errbuf[0]), i32(sizeof(errbuf)))
+}
+
+// last_id returns the latest sequence value or zero if no sequence has been used.
+pub fn (mut c Conn) last_id() int {
+	c.ensure_active() or { return 0 }
+	query := 'SELECT LASTVAL();'
+	if C.PQtransactionStatus(c.conn) != C.PQTRANS_INTRANS {
+		return c.q_int(query) or { 0 }
+	}
+	// A missing session sequence raises an error that would abort the caller's transaction.
+	point := 'v_orm_last_id'
+	c.savepoint(point) or { return 0 }
+	id := c.q_int(query) or {
+		c.rollback_to(point) or { return 0 }
+		0
+	}
+	c.release_savepoint(point) or { return 0 }
+	return id
 }

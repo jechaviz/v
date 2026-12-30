@@ -1,8 +1,8 @@
 module main
 
 import os
-import v.vmod
 import v.help
+import v.vmod
 
 enum InstallResult {
 	installed
@@ -12,7 +12,7 @@ enum InstallResult {
 
 fn vpm_install(query []string) {
 	if settings.is_help {
-		help.print_and_exit('vpm')
+		help.print_and_exit('install')
 	}
 	if settings.is_adopt {
 		vpm_adopt(query)
@@ -27,20 +27,31 @@ fn vpm_install(query []string) {
 
 	mut selector := new_install_server_selector()
 	dep_strings := if query.len == 0 {
-		if os.exists('./v.mod') {
-			// Case: `v install` was run in a directory of another V-module to install its dependencies
-			// - without additional module arguments.
-			println('Detected v.mod file inside the project directory. Using it...')
-			manifest := vmod.from_file('./v.mod') or {
-				vpm_error('failed to read `./v.mod`', details: err.msg())
-				exit(1)
-			}
-			project_dependencies(manifest)
-		} else {
+		// Case: `v install` was run in a directory of another V-module to install its dependencies
+		// - without additional module arguments. Inside a workspace this resolves to the
+		// workspace root, so members share one install and one lockfile.
+		root_dir := current_project_root()
+		if root_dir == '' {
 			vpm_error('specify at least one module for installation.',
 				details: 'example: `v install publisher.package` or `v install https://github.com/owner/repository`'
 			)
 			exit(2)
+		}
+		is_local_project := root_dir == os.real_path(os.getwd())
+		if is_local_project {
+			println('Detected v.mod file inside the project directory. Using it...')
+		} else {
+			println('Detected workspace root at `${root_dir}`. Using it...')
+		}
+		path := os.join_path(root_dir, 'v.mod')
+		manifest := vmod.from_file(path) or {
+			label := if is_local_project { './v.mod' } else { path }
+			vpm_error('failed to read `${label}`: ${err.msg()}')
+			exit(1)
+		}
+		project_deps_for_manifest(root_dir, manifest) or {
+			vpm_error(err.msg())
+			exit(1)
 		}
 	} else {
 		query
@@ -181,12 +192,7 @@ fn install_modules(modules []Module, selected_server_url string, mut scope LockS
 		}
 
 		if !m.is_external {
-			increment_module_download_count(m.name, selected_server_url) or {
-				vpm_error('failed to increment the download count for `${m.name}`',
-					details: err.msg()
-				)
-				errors++
-			}
+			report_module_download(m.name, selected_server_url, true)
 		}
 		println('Installed `${m.name}` in ${m.install_path_fmted} .')
 		m.warn_on_normalized_name()
@@ -255,23 +261,48 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 	reason := local_git_changes_reason(m.install_path)
 	if reason != '' {
 		vpm_error('refusing to install `${m.name}`: `${m.install_path_fmted}` has local git work that would be lost (${reason}). Commit and push your changes, or remove the directory manually before retrying.')
-		exit(1)
+		return .failed
 	}
 	if m.is_installed {
+		if (m.vcs or { settings.vcs }) == .hg {
+			hg_reason := local_hg_changes_reason(m.install_path, m.tmp_path)
+			if hg_reason != '' {
+				vpm_error('refusing to install `${m.name}`: `${m.install_path_fmted}` has local Mercurial work that could be lost (${hg_reason}).')
+				return .failed
+			}
+		}
+		mut is_locked_candidate := false
 		if !m.is_resolution_update {
 			if entry := scope.locked_entry(m.requested, m.url) {
-				if head_revision(m.tmp_path) == entry.revision && head_revision(m.install_path) != entry.revision {
-					println('Restoring `${m.name}` to the locked revision `${entry.revision}` ...')
-					(m.vcs or { settings.vcs }).checkout(m.install_path, entry.revision) or {
-						vpm_error('failed to restore `${m.name}`: ${err.msg()}')
+				is_locked_candidate = head_revision(m.tmp_path) == entry.revision
+				// `--force` replaces the checkout below, whatever it holds.
+				if is_locked_candidate && !settings.is_force {
+					// The installed checkout drifted from the locked revision: put the
+					// project back on the lock. The local-changes guard above already
+					// refused checkouts holding work that would be lost.
+					is_drifted := head_revision(m.install_path) != entry.revision
+					if is_drifted {
+						println('Restoring `${m.name}` to the locked revision `${entry.revision}` ...')
+						(m.vcs or { settings.vcs }).checkout(m.install_path, entry.revision) or {
+							vpm_error('failed to restore `${m.name}`: ${err.msg()}')
+							return .failed
+						}
+					}
+					// Check before anything records the installed content as locked.
+					content_mismatch := locked_content_mismatch(m.install_path, entry)
+					if content_mismatch != '' {
+						// The advice is not in `details`, since those are only shown with `-v`.
+						vpm_error('refusing to use `${m.name}`: ${content_mismatch}. ${m.reinstall_advice()}')
 						return .failed
 					}
-					scope.record(m)
-					m.install_prepared_binaries() or {
-						vpm_error(err.msg())
-						return .failed
+					if is_drifted {
+						scope.record(m)
+						m.install_prepared_binaries() or {
+							vpm_error(err.msg())
+							return .failed
+						}
+						return .skipped
 					}
-					return .skipped
 				}
 			}
 		}
@@ -289,35 +320,12 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 		// Case: installed, but not an explicit version. Update instead of continuing the installation,
 		// unless the lockfile of the project in scope records the module: installs honor
 		// the locked revision, and moving it forward is what `v update` is for.
-		if m.version == '' && m.installed_version == '' && !m.is_resolved {
-			// The lock only applies while the project still asks for the
-			// dependency string and source it was recorded under; a changed one
-			// falls through to the update below and is then locked anew.
-			if entry := scope.locked_entry(m.requested, m.url) {
-				installed_revision := head_revision(m.install_path)
-				if installed_revision == entry.revision {
-					verbose_println('`${m.name}` is already installed at the locked revision `${entry.revision}`.')
-					m.install_prepared_binaries() or {
-						vpm_error(err.msg())
-						return .failed
-					}
-					return .skipped
-				}
-				// The installed checkout drifted from the locked revision: put the
-				// project back on the lock, fetching the revision when the checkout
-				// is older than it. The local-changes guard above already refused
-				// checkouts holding work that would be lost.
-				println('Restoring `${m.name}` to the locked revision `${entry.revision}` ...')
-				(m.vcs or { settings.vcs }).checkout(m.install_path, entry.revision) or {
-					vpm_error('failed to restore `${m.name}` to the locked revision `${entry.revision}` in `${m.install_path_fmted}`: ${err.msg()}')
-					return .failed
-				}
-				m.install_prepared_binaries() or {
-					vpm_error(err.msg())
-					return .failed
-				}
-				return .skipped
-			}
+		// Without `--force` a locked module was handled above; with it, the
+		// checkout is replaced by the locked revision below.
+		// The lock only applies while the project still asks for the dependency
+		// string and source it was recorded under; a changed one is updated here
+		// and then locked anew.
+		if m.version == '' && m.installed_version == '' && !m.is_resolved && !is_locked_candidate {
 			if m.is_external && m.url.starts_with('http://') {
 				vpm_update([
 					m.install_path.all_after(settings.vmodules_path).trim_left(os.path_separator).replace(os.path_separator, '.'),
@@ -384,6 +392,18 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 	}
 	scope.record(m)
 	return .installed
+}
+
+// reinstall_advice tells how to replace the installed checkout of a locked module.
+// The name of a module is not enough: one that is requested by URL or path is not
+// known to the registry, and only a run in the project honors its lockfile.
+fn (m Module) reinstall_advice() string {
+	command := if settings.is_local {
+		'v install --local -f ${os.quoted_path(m.requested)}'
+	} else {
+		'v install -f'
+	}
+	return 'Reinstall it by running `${command}` in the project directory.'
 }
 
 fn install_path_is_in_vmodules(install_path string, vmodules_path string) bool {
@@ -505,6 +525,37 @@ fn local_git_changes_reason(path string) string {
 		return 'unpushed local commits detected'
 	}
 	return ''
+}
+
+// Compare against the staged clone so the check needs no second network request.
+fn local_hg_changes_reason(path string, staged string) string {
+	status := os.exec_opt(['hg', '-R', path, 'status']) or {
+		return 'failed to run `hg status`: ${err.msg()}'
+	}
+	if status.output.trim_space() != '' {
+		return 'uncommitted changes detected'
+	}
+	// Shelves are local to the checkout and do not appear in status or outgoing.
+	shelf_dir := os.join_path(path, '.hg', 'shelved')
+	if os.exists(shelf_dir) {
+		shelves := os.ls(shelf_dir) or { return 'failed to inspect Mercurial shelves: ${err.msg()}' }
+		if shelves.len > 0 {
+			return 'shelved changes detected'
+		}
+	}
+	// Secret changesets are excluded from outgoing even when they are local only.
+	secret := os.exec_opt(['hg', '-R', path, 'log', '-r', 'secret()', '--template', '{node}']) or {
+		return 'failed to check Mercurial phases: ${err.msg()}'
+	}
+	if secret.output.trim_space() != '' {
+		return 'unpushed local commits detected'
+	}
+	outgoing := os.exec(['hg', '-R', path, '--noninteractive', 'outgoing', '--quiet', staged])
+	return match outgoing.exit_code {
+		0 { 'unpushed local commits detected' }
+		1 { '' } // Mercurial reports no outgoing changesets with status 1.
+		else { 'failed to run `hg outgoing`: ${outgoing.output.trim_space()}' }
+	}
 }
 
 fn (m Module) remove() ! {

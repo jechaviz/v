@@ -40,6 +40,9 @@ mut:
 	exclude_newer string
 	// --minimum-release-age excludes tags newer than the given duration from resolution.
 	minimum_release_age string
+	// --advisories reads vulnerability advisories from a file or URL instead of
+	// the registry feed.
+	advisories string
 }
 
 // local_vmodules_path returns the directory `v install --local` installs into:
@@ -74,12 +77,15 @@ fn init_settings() VpmSettings {
 	is_no_inc := os.getenv('VPM_NO_INCREMENT') != ''
 	is_dbg := os.getenv('VPM_DEBUG') != ''
 	is_ci := os.getenv('CI') != ''
-	skip_client_home_setup := is_registry_command(args)
+	command := parse_vpm_command(args)
+	skip_client_home_setup := command in ['registry', 'memory']
 
 	mut logger := &log.Log{}
 	logger.set_output_stream(os.stderr())
 	if is_dbg {
 		logger.set_level(.debug)
+	} else if command == 'memory' && '-v' !in opts && '--verbose' !in opts {
+		logger.set_level(.info)
 	}
 	if !is_ci && !is_dbg && !skip_client_home_setup {
 		// Log by default, but only in the global location, no matter if --local was passed:
@@ -139,6 +145,7 @@ fn init_settings() VpmSettings {
 		is_dry_run:            '--dry-run' in opts
 		exclude_newer:         cmdline.option(args, '--exclude-newer', '')
 		minimum_release_age:   cmdline.option(args, '--minimum-release-age', '')
+		advisories:            cmdline.option(args, '--advisories', '')
 	}
 }
 

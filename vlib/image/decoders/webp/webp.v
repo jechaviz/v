@@ -4002,7 +4002,7 @@ fn (mut a Arena) push_block(block []u8) {
 			unsafe { np[i] = a.blocks[i] }
 		}
 		unsafe { a.blocks.free() }
-		unsafe { a.blocks = np }
+		a.blocks = np
 	}
 	unsafe { a.blocks[a.n] = block }
 	a.n++
@@ -4011,11 +4011,11 @@ fn (mut a Arena) push_block(block []u8) {
 // track registers an owned array so its backing block is freed in free_all().
 // Retain the header without copying the elements. Never call this on a slice view.
 fn (mut a Arena) track[T](arr []T) {
-	if arr.data == unsafe { nil } {
+	if arr.data == nil {
 		return
 	}
 	// Generic arrays share the builtin header layout; the arena owns this copy.
-	a.push_block(unsafe { *(&[]u8(voidptr(&arr))) })
+	a.push_block(*(&[]u8(voidptr(&arr))))
 }
 
 // push appends `val` to `arr`, growing it by allocating a fresh backing block and
@@ -4161,10 +4161,12 @@ pub:
 	bg_a       int
 }
 
+// frame_count returns the number of frames in the animation.
 pub fn (a &WebPAnimation) frame_count() int {
 	return a.frames.len
 }
 
+// total_duration_ms returns the summed duration of all frames in milliseconds.
 pub fn (a &WebPAnimation) total_duration_ms() int {
 	mut total := 0
 	for f in a.frames {
@@ -4173,6 +4175,7 @@ pub fn (a &WebPAnimation) total_duration_ms() int {
 	return total
 }
 
+// is_animated reports whether the animation has more than one frame.
 pub fn (a &WebPAnimation) is_animated() bool {
 	return a.frames.len > 1
 }
@@ -4953,7 +4956,6 @@ fn (mut d WebpDecoder) decode_alph(payload []u8, width int, height int) ![]int {
 	method := header & 0x03
 	filter_type := (header >> 2) & 0x03
 	pre_processing := (header >> 4) & 0x03
-	reserved := (header >> 6) & 0x03
 	if method != alpha_no_compression && method != alpha_lossless_compression {
 		return error('Unknown ALPH compression method: ${method}')
 	}
@@ -4962,9 +4964,6 @@ fn (mut d WebpDecoder) decode_alph(payload []u8, width int, height int) ![]int {
 	}
 	if pre_processing > alpha_preprocessed_levels {
 		return error('Unknown ALPH pre-processing: ${pre_processing}')
-	}
-	if reserved != 0 {
-		return error('ALPH reserved bits not zero: ${reserved}')
 	}
 	data := payload[alpha_header_len..]
 	mut alpha := []int{len: width * height}
@@ -5072,13 +5071,8 @@ fn (mut d WebpDecoder) parse_vp8x(payload []u8) ! {
 	if payload.len < vp8x_chunk_size {
 		return error('VP8X chunk too small: ${payload.len} bytes')
 	}
-	flags := int(payload[0])
-	if payload[1] != 0 || payload[2] != 0 || payload[3] != 0 {
-		return error('VP8X reserved bytes must be zero')
-	}
-	if flags & vp8x_reserved_flags != 0 {
-		return error('VP8X reserved flag bits must be zero, got 0x${flags:x}')
-	}
+	// RFC 9649 requires readers to ignore reserved bits and bytes.
+	flags := int(payload[0]) & ~vp8x_reserved_flags
 	d.vp8x_flags = flags
 	d.width = (int(payload[4]) | (int(payload[5]) << 8) | (int(payload[6]) << 16)) + 1
 	d.height = (int(payload[7]) | (int(payload[8]) << 8) | (int(payload[9]) << 16)) + 1
@@ -5127,9 +5121,6 @@ fn (mut d WebpDecoder) detect_layout() ! {
 		if has_alph && (d.vp8x_flags & vp8x_flag_alpha) == 0 {
 			return error('WEBP VP8X alpha flag not set but ALPH chunk present')
 		}
-		if (d.vp8x_flags & vp8x_flag_alpha) != 0 && fc_eq(image_fourcc, chunk_vp8) && !has_alph {
-			return error('WEBP VP8X alpha flag set but no ALPH chunk present')
-		}
 	} else {
 		if fc_eq(image_fourcc, chunk_vp8) {
 			d.layout = layout_lossy
@@ -5139,14 +5130,22 @@ fn (mut d WebpDecoder) detect_layout() ! {
 	}
 }
 
+// parse_metadata keeps the first ICCP, EXIF and XMP chunk of the file. The
+// container specification lets a reader ignore the later ones of each kind.
 fn (mut d WebpDecoder) parse_metadata() {
+	mut seen_icc := false
+	mut seen_exif := false
+	mut seen_xmp := false
 	for c in d.chunks {
-		if fc_eq(c.fourcc, chunk_iccp) {
+		if fc_eq(c.fourcc, chunk_iccp) && !seen_icc {
 			d.icc_profile = c.payload
-		} else if fc_eq(c.fourcc, chunk_exif) {
+			seen_icc = true
+		} else if fc_eq(c.fourcc, chunk_exif) && !seen_exif {
 			d.exif = c.payload
-		} else if fc_eq(c.fourcc, chunk_xmp) {
+			seen_exif = true
+		} else if fc_eq(c.fourcc, chunk_xmp) && !seen_xmp {
 			d.xmp = c.payload
+			seen_xmp = true
 		}
 	}
 }
@@ -7709,6 +7708,36 @@ pub fn (mut p WebpPlayer) free() {
 	unsafe {
 		p.anim.frames.free()
 	}
+}
+
+// Metadata holds the raw ICCP, EXIF and XMP chunks of a WEBP file.
+pub struct Metadata {
+pub:
+	icc_profile []u8 // ICC color profile
+	exif        []u8 // EXIF data, as stored in the file
+	xmp         []u8 // XMP packet
+}
+
+// decode_metadata returns the ICCP, EXIF and XMP chunks of a WEBP file,
+// without decoding its pixels. A chunk the file does not have is empty, and
+// only the first chunk of each kind is returned. The payloads are copies, so
+// they stay valid after `data` changes. The image bitstream is not validated.
+pub fn decode_metadata(data []u8) !Metadata {
+	mut d := WebpDecoder{
+		data:       data
+		max_sample: 255
+	}
+	d.parse() or {
+		d.cleanup()
+		return err
+	}
+	metadata := Metadata{
+		icc_profile: d.icc_profile.clone()
+		exif:        d.exif.clone()
+		xmp:         d.xmp.clone()
+	}
+	d.cleanup()
+	return metadata
 }
 
 // decode decodes a WEBP file into a common.Image (RGBA).

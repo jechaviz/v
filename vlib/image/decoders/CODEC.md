@@ -17,8 +17,8 @@ RGBA8 pixel buffer, or a `common.Animation` of coalesced frames.
 - `sniff(data)`: format detection by magic bytes (JPEG, PNG, BMP, GIF,
   WEBP, TIFF).
 - `decode(data)`: dispatch to the matching decoder.
-- `decode_animation(data)`: animated formats only (GIF); other formats
-  fall back to the static `decode()` path.
+- `decode_animation(data)` returns GIF, APNG and animated WebP frames, TIFF pages,
+  or one frame for a static image.
 - `decode_file(path)`: read a file from disk and decode it.
 
 ## JPEG (`image.decoders.jpeg`)
@@ -84,7 +84,8 @@ Supported:
   the predictor, color, color-index, and delta-palette transforms.
 - `VP8 ` lossy: keyframes with intra prediction and deblocking.
 - `ALPH` compressed alpha plane (spatial prediction + entropy coding).
-- `ICCP`, `EXIF`, `XMP` chunks are parsed and exposed.
+- `ICCP`, `EXIF`, `XMP` chunks: `decode_metadata` returns their raw bytes,
+  without decoding the pixels.
 - Output geometry through `Options`: crop and scale, using a port of the
   libwebp integer rescaler.
 - Animation: `ANIM`/`ANMF` with dispose-to-background, keep, alpha

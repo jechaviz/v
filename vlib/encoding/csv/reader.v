@@ -3,6 +3,8 @@
 // that can be found in the LICENSE file.
 module csv
 
+const default_comment = u8(`#`)
+
 // Once interfaces are further along the idea would be to have something similar to
 // go's io.reader & bufio.reader rather than reading the whole file into string, this
 // would then satisfy that interface. I designed it this way to be easily adapted.
@@ -46,14 +48,15 @@ mut:
 pub struct ReaderConfig {
 pub:
 	delimiter u8 = `,`
-	comment   u8 = `#`
+	comment   u8 = default_comment
 }
 
 // new_reader initializes a Reader with string data to parse and,
-// optionally, a custom delimiter. The final record may omit its line ending.
+// optionally, a custom delimiter. It skips one leading UTF-8 byte order mark.
+// The final record may omit its line ending.
 pub fn new_reader(data string, config ReaderConfig) &Reader {
 	return &Reader{
-		data:      data
+		data:      if data.starts_with('\xEF\xBB\xBF') { data[3..] } else { data }
 		delimiter: config.delimiter
 		comment:   config.comment
 	}

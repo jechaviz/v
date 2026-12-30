@@ -99,7 +99,7 @@ fn os_is_bsd_target(this_os string) bool {
 // split. Reading it as an architecture instead both hides the file from `-b wasm` and makes
 // every native host skip it as foreign. `arm64` is deliberately absent: `foo_test.arm64.v`
 // names an architecture, while the native backend is spelled `native` in a file name.
-pub const known_backend_suffixes = ['c', 'js', 'native', 'wasm']
+pub const known_backend_suffixes = ['c', 'js', 'ts', 'native', 'wasm']
 
 // suffix_is_backend_name reports whether a `.<name>.v` suffix names a backend.
 pub fn suffix_is_backend_name(name string) bool {
@@ -111,7 +111,8 @@ pub fn suffix_is_backend_name(name string) bool {
 pub const known_arch_names = ['amd64', 'x64', 'x86_64', 'arm64', 'aarch64', 'x86', 'i386', 'i486',
 	'i586', 'i686', 'x32', 'x86_32', 'ia-32', 'ia32', 'arm32', 'aarch32', 'arm', 'armv7', 'armv7l',
 	'rv32', 'risc-v32', 'riscv32', 'rv64', 'risc-v64', 'risc-v', 'riscv', 'riscv64', 'ppc', 'ppc32',
-	'powerpc', 'ppc64', 'ppc64le', 's390x', 'loongarch64', 'sparc64', 'wasm', 'wasm32']
+	'powerpc', 'ppc64', 'ppc64le', 's390x', 'loongarch64', 'mips64le', 'mips64', 'mips64el', 'sparc64',
+	'wasm', 'wasm32']
 
 // arch_from_string returns the canonical name of the architecture that name spells,
 // or none when name does not name an architecture at all (`c` and `js` name a backend).

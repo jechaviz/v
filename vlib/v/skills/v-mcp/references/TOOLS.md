@@ -38,6 +38,18 @@ modules.
 
 Omit `filter` for everything.
 
+For example, `v_modules` lists `util` when its only source is `util/strings.v`.
+
+```v
+import os
+
+fn create_module(root string) ! {
+	dir := os.join_path(root, 'util')
+	os.mkdir_all(dir)!
+	os.write_file(os.join_path(dir, 'strings.v'), 'module util\n')!
+}
+```
+
 ### `v_files`
 
 The V sources below a directory, with size and line count. Use it to find a file
@@ -48,6 +60,18 @@ before reading one.
 ```
 
 A `path` that is not a directory is reported as an error rather than an empty list.
+
+### `v_repo_brief`
+
+The whole repo in one call: the manifest, the dependencies, and the file list
+with sizes. The output is capped, so one call orients instead of N file reads.
+
+```json
+{"path": "src"}
+```
+
+Omit `path` for the whole project. `truncated` says whether the file list was
+cut; when it is true, the totals cover only the files listed.
 
 ## Code
 
@@ -101,25 +125,60 @@ The AST of one file, in exactly the format `v ast -p` prints.
 properties. Both keep the answer small enough to read in full. A large file is
 truncated, and the response says so.
 
+### `v_doc`
+
+Search the language reference with `{"query":"defer"}`. Choose an excerpt from
+`matches`, then call `v_doc` again with just that result's `line` to read the section.
+
 ### `v_stdlib_doc`
 
 The documentation of a standard library module or one of its symbols.
+
+Use `strings.Builder.write_string` to look up this method on a specific receiver.
+
+```v
+import strings
+
+mut b := strings.new_builder(8)
+b.write_string('hello')
+assert b.str() == 'hello'
+```
 
 ```json
 {"symbol": "strings"}
 {"symbol": "strings.Builder"}
 ```
 
-A bare module lists its documented symbols. A dotted name returns one member with
+Use `net.http` to list the documented symbols of this import.
+
+```v
+import net.http
+
+fn fetch(url string) !http.Response {
+	return http.get(url)
+}
+```
+
+A member query such as `net.http.get` returns one member with
 its signature, source file and line. An undocumented member reports `found: false`
 with a hint rather than an empty object.
+
+Use the parameter names and types in the signature to check a call like this one.
+
+```v
+import os
+
+fn save(path string, text string) ! {
+	os.write_file(path, text)!
+}
+```
 
 ## Checking
 
 ### `v_check`
 
-Type-check and return the diagnostics as records with file, line, column, kind and
-message. This is the authoritative answer to "does it compile"; it compiles
+Type-check and return the diagnostics as records with file, span, kind, message
+and details. This is the authoritative answer to "does it compile"; it compiles
 nothing and writes nothing.
 
 ```json
@@ -130,16 +189,94 @@ The response carries `started`. When it is `false` the compiler could not be
 launched and the response has an `error` instead of a result — a sandbox failure
 that would otherwise read as a failed check.
 
+`error_count` counts every diagnostic of kind `error`, including the ones with a
+`label`: a `builder error`, or each declaration of a redefinition, labelled
+`conflicting declaration`. Read `output` when it is present: it is compiler output
+that no diagnostic accounts for.
+
+### `v_build`
+
+A full-codegen build of a file or directory. Unlike `v_check`, this also
+catches backend and linker failures. The binary goes to a temp dir, never the
+project.
+
+```json
+{"path": "src"}
+```
+
+### `v_fmt_check`
+
+Whether files are formatted (`v fmt -c`). Check-only, never writes anything.
+
+```json
+{"path": "src"}
+```
+
+### `v_vet`
+
+Run `v vet` and return its warnings. Read-only, changes nothing.
+
+```json
+{"path": "src"}
+```
+
+### `v_affected`
+
+The test files a change can reach through the local import graph. Pass a file
+or directory, or omit it to use the git worktree (staged, unstaged and
+untracked files). Same-module tests count via their directory. Only modules
+under the project root are followed, and a project that is not a git checkout
+needs an explicit `path`.
+
+```json
+{"path": "src/parser.v"}
+```
+
+Run this before `v_test_run` to avoid the full suite after every small change, or
+pass `changed` to `v_test_run` to select and run in one call. The CLI equivalent
+of that selection is `v test --changed[=base]`.
+
+### `v_verify`
+
+Prove `requires`/`ensures` contracts, assertions and scalar arithmetic safety
+with an SMT solver. It starts the compiler and the solver, so it is slow, and it
+is read-only: it proves obligations about the project without editing it.
+
+```json
+{"path": "src", "solver_kind": "z3",
+ "resource_limit": 1000000, "timeout_ms": 60000, "allow_skips": false}
+```
+
+Only `path` is required. The response carries `started`, `exit_code`, a `result`
+label (`proved`, `unproved`, `invalid` or `incomplete`), the parsed counts when
+the verifier printed its summary (`proved`, `disproved`, `unknown`,
+`functions_checked`, `skipped`, `cached`) and the verifier's `output`.
+
+Pass `"agent": true` for a nested proof `report` and `"only": "successor"`
+to focus on one function and its proof dependencies.
+
+A supported function may generate no obligations. Inspect the counts even
+after exit 0. Exit 3 means incomplete coverage. When no functions qualify,
+`functions_checked` is zero and `skipped` reports the size of the skipped
+selection. The solver path is configured on the server. If a required solver
+cannot be started, the verifier exits with code 2.
+
 ### `v_test_run`
 
 Run the tests of a file or directory and report what passed, what failed and what
 the failures said.
 
 ```json
-{"path": "src", "only": "test_parse*", "silent": true}
+{"path": "src", "only": "parser", "changed": "HEAD~1"}
 ```
 
-`only` is the same glob `VTEST_ONLY_FN` takes. `env` passes extra variables.
+`only` is what `VTEST_ONLY` takes: comma-separated fragments, and a test file
+runs when its path contains one of them. It is not a glob, and it selects files,
+not test functions. The run is always silent, whatever `silent` says.
+
+`changed` runs only the tests affected by files changed since a Git ref, as
+`v test --changed[=base]` does: an empty string uses HEAD, and omitting it runs
+the whole target. `v_affected` lists the same selection without running it.
 
 ### `v_doctor`
 
@@ -187,12 +324,45 @@ behind the bundle. To add one: `v skills add <name>`.
 
 ## Resources
 
-The server also publishes two, readable without a tool call:
+The server also publishes these, readable without a tool call:
 
 | URI | What |
 | --- | --- |
-| `v://version` | the compiler version |
+| `v://version` | the workspace compiler’s `v version` output, including its commit |
 | `v://help/<topic>` | a `v help` topic |
+| `v://docs/language` | the language reference, the whole `doc/docs.md` |
+| `v://docs/<stem>` | another `doc/*.md` file, such as `v://docs/upcoming` |
+| `v://project/<relative-path>` | a workspace file selected with `--docs` |
+| `skill://<name>/<path>` | a file of a bundled agent skill |
+
+The catalog is fixed at startup, but file contents are read on every request.
+`--resource SPEC` (repeatable) selects the `v://` built-ins with a URI glob
+where `*` and `?` match any characters, including `/`. A bare token without
+`://` is shorthand for `v://help/<token>`; `all` and `none` select everything
+or nothing. The default is `v://version`, `v://help/*` and `v://docs/language`;
+`v://docs/<stem>` needs `--resource 'v://docs/*'`. The `v://help/{topic}`
+template is published only when at least one help topic is exposed.
+`--no-resources` means `--resource none` and cannot be combined with
+`--resource`. An unmatched `--resource` pattern is a startup error.
+
+`--docs SPEC` (repeatable) exposes workspace files as
+`v://project/<relative-path>`. `SPEC` is a workspace-relative file, directory
+or glob (`*`, `?`, `**`), and nothing is exposed without it. Wildcards, and a
+directory (which expands to `dir/**`), skip leading-dot files; name one
+explicitly to serve it. Absolute paths and `..` are rejected. An unmatched
+`--docs` spec only warns on stderr.
+
+```sh
+v mcp serve --resource 'v://version'
+v mcp serve --resource 'v://docs/*'
+v mcp serve --docs 'docs/**/*.md'
+```
+
+`skills/list` lists the bundled skills; `skills/get` takes a listed
+`skill://<name>/SKILL.md` URI and returns its metadata and file manifest.
+Use `resources/read` for a listed file, such as
+`skill://v-mcp/references/TOOLS.md`. Use `resources/directory/read` with
+`skill://v-mcp/references` to list that directory's direct children.
 
 And it publishes its model instructions at initialization, which describe the
 working order. The same text is what `v mcp serve --instructions` prints.

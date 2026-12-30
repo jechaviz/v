@@ -18,8 +18,13 @@ fn main() {
 }
 ```
 
+One-shot decompression caps the declared content size at 1 GiB, so crafted
+frames cannot force huge allocations. Pass `max_output_size` to `decompress`
+(or `load_array`) to change the cap, e.g.
+`zstd.decompress(compressed, max_output_size: 64 * 1024 * 1024)`.
+
 For a runnable example in this repository, see
 [examples/read_zstd_file.v](examples/read_zstd_file.v).
 
-`read_zstd_files_test.v` is a test file. Run it with
-`v test read_zstd_files_test.v`, not with `v read_zstd_files_test.v`.
+`zstd_files_and_tcc_compile_test.v` is a test file. Run it with
+`v test zstd_files_and_tcc_compile_test.v`, not with `v zstd_files_and_tcc_compile_test.v`.

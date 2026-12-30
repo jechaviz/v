@@ -2983,12 +2983,8 @@ fn source_type_syntax_miss(id u32) &SourceTypeSyntax {
 			unsafe { prealloc_scope_end(scratch_scope) }
 		}
 	}
-	source_type_lock()
-	defer { C.atomic_store_u32(&g_source_types_lock, 0) }
-	cached := source_type_syntax_find(id)
-	if !isnil(cached) {
-		return &cached.syntax
-	}
+	// The payload is packed in private memory without the writer lock, which
+	// guards only the recheck, the shared layout table and the publication below.
 	// Pack eagerly required immutable ID components into one aligned allocation.
 	// Lexical views publish their own storage only when first requested.
 	id_count := if parsed.name_packing {
@@ -3517,6 +3513,15 @@ fn source_type_syntax_miss(id u32) &SourceTypeSyntax {
 		unsafe { *&SourceTypeSyntaxSpan(&(&u32(payload.ids))[span_offset]) = span }
 		span_offset += 2
 	}
+	source_type_lock()
+	defer { C.atomic_store_u32(&g_source_types_lock, 0) }
+	// Another writer may have published this ID while the entry was packed.
+	cached := source_type_syntax_find(id)
+	if !isnil(cached) {
+		unsafe { node_payload_free(entry) }
+		return &cached.syntax
+	}
+	// source_type_syntax_layout shares its table under the writer lock.
 	unsafe {
 		*entry = SourceTypeSyntaxEntry{
 			syntax: SourceTypeSyntax{
@@ -4067,7 +4072,7 @@ fn source_type_syntax_cgen_collect_args(raw string, mut candidates []u32) {
 fn source_type_syntax_cgen_declaration(raw string) (bool, bool) {
 	clean := if raw.contains(' ') { raw.replace(' ', '') } else { raw }
 	authority := clean in ['Option', '__v_option', '__v_result'] || clean.starts_with('Option_')
-		|| clean.starts_with('__v_option_') || clean.starts_with('__v_result_')
+		|| clean.starts_with('__Vo_') || clean.starts_with('__Vr_')
 	unusable := authority || clean == 'void' || clean.starts_with('void[')
 		|| clean.ends_with(']void') || clean.contains(']void[')
 	return unusable, authority
@@ -4238,6 +4243,15 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 	top_space_head, top_space_tail, top_space_valid := source_type_syntax_top_space(raw)
 	tuple_like := raw.starts_with('(') && raw.ends_with(')')
 	first_close := raw.index_u8(`]`)
+	// first_bracket_end is the close that matches the first `[` when the text is
+	// balanced. The fixed array length can contain nested brackets, as in
+	// `[64 - sizeof([4]u64) % 64]u8`, so the first `]` is not always the end.
+	// Unbalanced text keeps the legacy first-`]` behavior.
+	first_bracket_end := if bracket >= 0 && bracket_end < raw.len {
+		bracket_end
+	} else {
+		first_close
+	}
 	mut top_level_dot := -1
 	mut top_dot_depth := 0
 	for i, c in raw {
@@ -4512,8 +4526,8 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		function_space_prefix:              raw.starts_with('fn ')
 		spaced:                             spaced
 		first_bracket_closed:               first_close > 0
-		first_bracket_base:                 if first_close > 0 {
-			source_type_syntax_child_range_id(id, raw, first_close + 1, raw.len)
+		first_bracket_base:                 if first_bracket_end > 0 {
+			source_type_syntax_child_range_id(id, raw, first_bracket_end + 1, raw.len)
 		} else {
 			u32(0)
 		}
@@ -4568,8 +4582,8 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		} else {
 			false
 		}
-		first_bracket_prefix:               if first_close > 0 {
-			source_type_syntax_child_range_id(id, raw, 0, first_close + 1)
+		first_bracket_prefix:               if first_bracket_end > 0 {
+			source_type_syntax_child_range_id(id, raw, 0, first_bracket_end + 1)
 		} else {
 			u32(0)
 		}
@@ -4592,6 +4606,8 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		legacy_parameter_mut_type:          legacy_parameter_mut_type
 		first_bracket_length:               if bracket < 0 && first_close < 0 {
 			clean_id
+		} else if bracket >= 0 && first_bracket_end > bracket {
+			source_type_syntax_child_id(id, raw, source_type_query_trim(raw[bracket + 1..first_bracket_end]))
 		} else {
 			source_type_syntax_child_id(id, raw, source_type_query_trim(raw.all_after('[').all_before(']')))
 		}
@@ -4632,8 +4648,8 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		} else {
 			source_type_syntax_child_id(id, raw, raw.replace('fn (', 'fn('))
 		}
-		first_bracket_raw_inner:            if bracket >= 0 && first_close > bracket {
-			source_type_syntax_child_range_id(id, raw, bracket + 1, first_close)
+		first_bracket_raw_inner:            if bracket >= 0 && first_bracket_end > bracket {
+			source_type_syntax_child_range_id(id, raw, bracket + 1, first_bracket_end)
 		} else {
 			u32(0)
 		}
@@ -4694,8 +4710,8 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		c_fixed_typedef_length:             c_fixed_typedef_length
 		c_fixed_typedef_valid:              c_fixed_typedef_valid
 		fixed_array_query_length:           if raw.starts_with('[') {
-			if first_close > 1 {
-				source_type_syntax_child_range_id(id, raw, 1, first_close)
+			if first_bracket_end > 1 {
+				source_type_syntax_child_range_id(id, raw, 1, first_bracket_end)
 			} else {
 				u32(0)
 			}
@@ -4858,8 +4874,8 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		cgen_decl_authority:                cgen_decl_authority
 		generic_encoded_fragment:           raw.contains('_T_')
 		fn_ptr_encoded_prefix:              raw.starts_with('_fn_ptr_')
-		c_result_prefix:                    raw.starts_with('__v_result')
-		c_option_prefix:                    raw.starts_with('__v_option_')
+		c_result_prefix:                    raw.starts_with('__v_result') || raw.starts_with('__Vr_')
+		c_option_prefix:                    raw.starts_with('__Vo_')
 		c_multi_return_prefix:              raw.starts_with('multi_return_')
 		c_lower_map_prefix:                 raw.starts_with('map_') && !raw.starts_with('map__')
 		open_generic_receiver_marker:       source_type_syntax_open_generic_receiver_marker(raw)
@@ -4908,7 +4924,7 @@ fn source_type_syntax_parse_scoped(id u32, raw string, scoped bool) (SourceTypeS
 		decimal_value:                      if decimal { integer_value } else { 0 }
 		integer_value:                      integer_value
 		encoded_alnum_dotted:               source_type_syntax_encoded_alnum_dotted(raw)
-		internal_symbol_prefix:             raw.starts_with('__v3_internal_symbol_')
+		internal_symbol_prefix:             raw.starts_with('__internal_symbol_')
 		main_at_base:                       if raw.starts_with('main.@') {
 			source_type_syntax_child_range_id(id, raw, 6, raw.len)
 		} else {
@@ -5229,8 +5245,8 @@ fn source_type_syntax_name(id u32, raw string, first_dot int, last_dot int) Sour
 		cgen_decl_authority:            cgen_decl_authority
 		generic_encoded_fragment:       raw.contains('_T_')
 		fn_ptr_encoded_prefix:          raw.starts_with('_fn_ptr_')
-		c_result_prefix:                raw.starts_with('__v_result')
-		c_option_prefix:                raw.starts_with('__v_option_')
+		c_result_prefix:                raw.starts_with('__v_result') || raw.starts_with('__Vr_')
+		c_option_prefix:                raw.starts_with('__Vo_')
 		c_multi_return_prefix:          raw.starts_with('multi_return_')
 		c_lower_map_prefix:             raw.starts_with('map_') && !raw.starts_with('map__')
 		open_generic_receiver_marker:   open_generic_receiver_marker
@@ -5254,7 +5270,7 @@ fn source_type_syntax_name(id u32, raw string, first_dot int, last_dot int) Sour
 		}
 		integer_value:                  integer_value
 		encoded_alnum_dotted:           last_underscore < 0
-		internal_symbol_prefix:         raw.starts_with('__v3_internal_symbol_')
+		internal_symbol_prefix:         raw.starts_with('__internal_symbol_')
 		main_at_base:                   id
 		mangled_open_generic_marker:    mangled_generic_marker
 		c_shared_fragment:              raw.contains('__shared__')
@@ -5624,9 +5640,9 @@ fn source_type_syntax_integer(text string) bool {
 }
 
 fn source_type_syntax_builtin(text string) bool {
-	return text in ['i8', 'u8', 'int', 'i16', 'i32', 'i64', 'u16', 'u32', 'u64', 'f32', 'f64',
-		'map', 'nil', 'bool', 'char', 'i128', 'rune', 'u128', 'uint', 'void', 'none', 'isize',
-		'usize', 'array', 'string', 'voidptr', 'charptr', 'byteptr']
+	return is_custom_integer_name(text) || text in ['i8', 'u8', 'int', 'i16', 'i32', 'i64', 'u16',
+		'u32', 'u64', 'f32', 'f64', 'map', 'nil', 'bool', 'char', 'i128', 'rune', 'u128', 'uint',
+		'void', 'none', 'isize', 'usize', 'array', 'string', 'voidptr', 'charptr', 'byteptr']
 }
 
 fn source_type_syntax_transform_length(text string) bool {

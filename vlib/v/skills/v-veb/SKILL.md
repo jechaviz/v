@@ -23,6 +23,7 @@ request runs with the whole `App` shared across threads.
 | A route | `@['/path']` above a `pub fn (mut app App) handler(mut ctx Context) veb.Result` |
 | A path parameter | `@['/users/:id']` and an extra `id string` argument |
 | A specific method | `@[post]` or `@['/upload'; post]` |
+| A fallible handler | `pub fn (mut app App) handler(mut ctx Context) !veb.Result` |
 | HTML | `return $veb.html()` or `return $veb.html('page.html')` |
 | JSON | `return ctx.json(payload)` |
 | Plain text | `return ctx.text('...')` |
@@ -72,8 +73,8 @@ Three things to notice:
 
 ## Routes
 
-The attribute is a list of paths. Without a leading `/`, it is an HTTP method with
-the default path.
+The attribute is a list of parts: at most one path, HTTP methods, and optional
+metadata. A part without a leading `/` is an HTTP method with the default path.
 
 ```v ignore
 @['/users/:user']
@@ -110,16 +111,20 @@ mut:
 }
 
 pub fn (mut app App) index(mut ctx Context) veb.Result {
+	mut hits := 0
 	lock app.state {
 		app.state.hits++
+		hits = app.state.hits
 	}
-	return ctx.text('${app.state.hits}')
+	return ctx.text('${hits}')
 }
 ```
 
-`shared` is what makes the field shared rather than per-request. Omitting it, or
-writing without the `lock`, is a data race — and it is the mistake that matters
-most in a veb app.
+The `App` is shared by every request, while each request gets its own `Context`.
+`shared` makes the compiler require a `lock` or `rlock` around every access to the
+field, including reads: copy the value out under the lock, as above. A plain
+mutable field written by concurrent requests is a data race — and it is the
+mistake that matters most in a veb app.
 
 ## Middleware
 
@@ -149,9 +154,10 @@ See `references/MIDDLEWARE.md`.
 
 ## Templates
 
-`$veb.html()` renders the templates directory; `$veb.html('name.html')` renders one
-file; `$tmpl` renders a string in memory, which is how a layout is composed with a
-page:
+`$veb.html()` renders the template named after the handler, `index.html` for
+`index`, found next to the source file or under `templates/`;
+`$veb.html('name.html')` renders the file it names; `$tmpl` renders a string in
+memory, which is how a layout is composed with a page:
 
 ```v ignore
 @['/']
@@ -162,10 +168,24 @@ pub fn (app &App) index(mut ctx Context) veb.Result {
 }
 ```
 
+In a template, `@include "partials.txt/header.txt"` uses that path as written.
+An extensionless include such as `footer` resolves to `footer.html`.
+
+For HTML that does not need veb, `$html('page.html')` returns a trusted
+`html.Html` and HTML-escapes every `${...}` interpolation; import
+`x.templating.html` to use it. `html.Html` is a nominal struct: use `.str()` to get
+the underlying string and `html.raw(...)` to construct a trusted value. Every template
+is a function: a template whose first line is `@params` declares parameters, and one
+without `@params` takes no arguments and cannot see the caller's locals.
+`@html('partial.html', args)` composes typed partials. `$html`
+rejects `@include`, `@js` and `@css`; veb tag sugar is rendered literally, so write
+real tags and use `@html` for composition.
+
 ## Validation
 
-A veb app is checked the same way as any V code, and `-check` catches most of it —
-including a handler whose signature does not match what veb expects:
+A veb app is checked the same way as any V code, and `-check` catches most of it:
+the generated dispatcher is type-checked, so a handler whose parameter types do
+not fit its route fails there:
 
 ```bash
 v -check -shared path/to/veb_app.v     # library-shaped: needs -shared

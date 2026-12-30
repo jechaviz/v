@@ -26,7 +26,8 @@ V integer literal analysis keeps bare leading zeros decimal; octal literals use 
 Bit size 0 uses the width of `int` in the selected target and backend, as given by
 `sizeof(int) * 8`. Explicit bit sizes from 1 to 64 select that many bits regardless of the target.
 `parse_int` saturates at the signed limits; `parse_uint` reports overflow as an error.
-`atoi` and `string.int()` retain their 32-bit range even on targets with a 64-bit `int`.
+`atoi` retains its 32-bit range; `string.int()` parses at the width of `int`, as bit size 0
+does.
 
 String numeric conveniences such as `.int()`, `.i64()`, `.u64()`, and their narrower variants
 also keep bare leading zeros decimal. Explicit `0b`, `0o`, and `0x` prefixes still select a base.
@@ -139,7 +140,8 @@ the destination builder can allocate. The `str_intp` runtime uses this path for 
 `f32` and `f64` values, including field width, sign, zero padding, and uppercase formats.
 For unpadded interpolation operands with up to 126 fractional digits, the C compiler uses
 bounded stack buffers until concatenation copies them into the result, preserving its existing
-rounding behaviour.
+rounding behaviour: it pads the shortest decimal representation when it fits the requested
+precision and rounds the exact value, half away from zero, when digits must be discarded.
 
 `write_dec` and `write_dec_u` write a decimal integer into a caller-provided `[]u8`
 buffer. They return the number of bytes written, or `-1` when the buffer is too small.

@@ -1,3 +1,4 @@
+// vtest batch: allowed
 module main
 
 import os
@@ -144,7 +145,6 @@ fn test_unknown_project_backend_is_reported_with_its_manifest() {
 fn run_launcher_in(dir string, args []string, stdin_path string) os.Result {
 	mut environment := os.environ()
 	environment['VFLAGS'] = ''
-	environment[v3_no_fallback_env] = '1'
 	mut process := os.new_process(@VEXE)
 	process.set_args(args)
 	process.set_work_folder(dir)
@@ -194,7 +194,7 @@ fn test_project_backend_does_not_keep_the_generated_c() {
 }
 
 fn test_test_command_hands_the_project_backend_to_the_test_runner() {
-	// The runner selects files and evaluates `// vtest build:` constraints for the backend in
+	// The runner selects files and evaluates `vtest build:` constraints for the backend in
 	// the options before `test`; its reproduction command shows those options.
 	root := project_backend_fixture('vtest', "Module {\n\tname: 'app'\n\tbackend: 'c'\n}\n")
 	os.write_file(os.join_path(root, 'sub', 'a_test.v'), 'fn test_a() {\n\tassert false\n}\n')!

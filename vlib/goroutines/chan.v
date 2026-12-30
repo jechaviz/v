@@ -23,7 +23,7 @@ pub mut:
 	qcount   u32      // total data in the queue
 	dataqsiz u32      // size of the circular buffer
 	buf      voidptr  // circular buffer for buffered channels
-	elemsize u16      // size of each element
+	elemsize u32      // size of each element
 	closed   bool     // true if channel is closed
 
 	sendx u32 // send index into circular buffer
@@ -38,7 +38,7 @@ pub mut:
 // Translated from Go's makechan() in chan.go.
 pub fn chan_make(elem_size int, buf_size int) &Chan {
 	mut c := &Chan{
-		elemsize: u16(elem_size)
+		elemsize: u32(elem_size)
 		dataqsiz: u32(buf_size)
 	}
 	if buf_size > 0 {
@@ -70,7 +70,7 @@ pub fn chan_send(c &Chan, ep voidptr, block bool) bool {
 	}
 
 	// Fast path: try to find a waiting receiver
-	sg := ch.recvq.dequeue()
+	sg := unsafe { ch.recvq.dequeue() }
 	if sg != unsafe { nil } {
 		// Found a waiting receiver - send directly
 		ch.mu.release()
@@ -98,7 +98,7 @@ pub fn chan_send(c &Chan, ep voidptr, block bool) bool {
 	}
 
 	// Block: enqueue ourselves on the send wait queue
-	gp := get_current_g()
+	gp := unsafe { get_current_g() }
 	if gp == unsafe { nil } {
 		panic('goroutines: chan_send with no current goroutine')
 	}
@@ -133,7 +133,7 @@ pub fn chan_recv(c &Chan, ep voidptr, block bool) (bool, bool) {
 	ch.mu.acquire()
 
 	// Fast path: try to find a waiting sender
-	sg := ch.sendq.dequeue()
+	sg := unsafe { ch.sendq.dequeue() }
 	if sg != unsafe { nil } {
 		// Buffered rendezvous also updates the ring indices and must hold mu.
 		recv_direct(ch, sg, ep)
@@ -170,7 +170,7 @@ pub fn chan_recv(c &Chan, ep voidptr, block bool) (bool, bool) {
 	}
 
 	// Block: enqueue ourselves on the recv wait queue
-	gp := get_current_g()
+	gp := unsafe { get_current_g() }
 	if gp == unsafe { nil } {
 		panic('goroutines: chan_recv with no current goroutine')
 	}
@@ -204,7 +204,7 @@ pub fn chan_close(c &Chan) {
 
 	// Wake all waiting receivers
 	for {
-		mut sg := ch.recvq.dequeue()
+		mut sg := unsafe { ch.recvq.dequeue() }
 		if sg == unsafe { nil } {
 			break
 		}
@@ -217,7 +217,7 @@ pub fn chan_close(c &Chan) {
 
 	// Wake all waiting senders (they will panic)
 	for {
-		mut sg := ch.sendq.dequeue()
+		mut sg := unsafe { ch.sendq.dequeue() }
 		if sg == unsafe { nil } {
 			break
 		}
@@ -230,7 +230,7 @@ pub fn chan_close(c &Chan) {
 
 // send_direct sends data directly from sender to a waiting receiver.
 // Translated from Go's send() in chan.go.
-fn send_direct(sg &Sudog, ep voidptr, elem_size u16) {
+fn send_direct(sg &Sudog, ep voidptr, elem_size u32) {
 	if sg.elem != unsafe { nil } {
 		unsafe { C.memcpy(sg.elem, ep, elem_size) }
 	}

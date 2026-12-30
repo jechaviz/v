@@ -8,9 +8,7 @@ import v.skills
 // spec_project_info declares `v_project_info`.
 fn spec_project_info() ToolSpec {
 	return read_only_spec('v_project_info',
-		'Describe the V project this server is pointed at: the v.mod manifest, the
-compiler in use, whether the tree is the V checkout itself, and which skills are
-installed for it. Start here, before reading any file.',
+		'Start here for v.mod, compiler, V checkout status and installed skills.',
 		one_string('include', 'Comma separated extra sections to include. One of:
 `installed_modules`, `skill_status`.'), tool_project_info)
 }
@@ -141,9 +139,7 @@ fn installed_modules() string {
 // spec_modules declares `v_modules`.
 fn spec_modules() ToolSpec {
 	return read_only_spec('v_modules',
-		'List the modules this project can import: the declared `v.mod`
-dependencies, the directories that hold local modules, and the modules already
-installed for the current user.',
+		'List importable modules from v.mod, local directories and user installations.',
 		one_string('filter', 'Optional substring; only modules whose name contains it
 are returned.'), tool_modules)
 }
@@ -197,14 +193,22 @@ fn local_module_dirs(ws &Workspace) []string {
 		}
 		// A directory is a module when it carries its own `v.mod`, or when it
 		// holds `.v` files directly, which is how a plain folder module is written.
-		if os.is_file(os.join_path_single(full, 'v.mod')) || os.is_file(os.join_path_single(full,
-			'${entry}.v'))
-		{
+		if os.is_file(os.join_path_single(full, 'v.mod')) || has_module_source(full) {
 			dirs << ws.relative(full)
 		}
 	}
 	dirs.sort()
 	return dirs
+}
+
+fn has_module_source(dir string) bool {
+	for entry in os.ls(dir) or { return false } {
+		if entry.ends_with('.v') && !entry.ends_with('_test.v')
+			&& os.is_file(os.join_path_single(dir, entry)) {
+			return true
+		}
+	}
+	return false
 }
 
 // filtered keeps the names containing `needle`, or all of them when it is empty.
@@ -218,9 +222,7 @@ fn filtered(names []string, needle string) string {
 // spec_files declares `v_files`.
 fn spec_files() ToolSpec {
 	return read_only_spec('v_files',
-		'List the V source files of the project, with their size and line count.
-Use it to find a file before reading or editing it, or to see the shape of a
-directory.',
+		'List project V source files with sizes and line counts.',
 		input_schema([], {
 			'path':          SchemaProperty{
 				kind:        'string'

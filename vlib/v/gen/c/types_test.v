@@ -4,6 +4,7 @@ import os
 import v.flat
 import v.parser
 import v.pref
+import v.token
 import v.types { unalias_type }
 
 fn test_codegen_generic_inference_retains_source_ids_and_first_binding() {
@@ -81,7 +82,7 @@ fn test_type_references_thread_through_containers() {
 		name_id: flat.source_type_id('thread')
 	})
 	thread_array := types.Type(types.Array{
-		elem_type: &types.Type(thread_type)
+		elem_type: types.new_type_reference(thread_type)
 	})
 	assert type_references_thread(thread_type)
 	assert type_references_thread(thread_array)
@@ -89,7 +90,7 @@ fn test_type_references_thread_through_containers() {
 		name_id: flat.source_type_id('thread dep.Result')
 	}))
 	assert type_references_thread(types.Type(types.Pointer{
-		base_type: &types.Type(thread_array)
+		base_type: types.new_type_reference(thread_array)
 	}))
 	assert !type_references_thread(types.Type(types.Array{
 		elem_type: &types.Type(types.int_)
@@ -164,7 +165,7 @@ fn test_optional_selection_handoff_preserves_signature_context_and_types() {
 		args.items <- items.clone()
 		support_thread.wait()
 		assert worker.needed_optional_types.ids == serial.needed_optional_types.ids
-		assert worker.needed_optional_types.contains('__v_option_payload__Data')
+		assert worker.needed_optional_types.contains('__Vo_payload__Data')
 		assert worker.optional_types_ready
 		assert worker.decl_types_ready
 		assert worker.multi_return_types_ready
@@ -392,7 +393,7 @@ fn test_specialized_generic_struct_default_value_preserves_field_defaults() {
 	assert string_default_value_text.contains('.ch = sync__new_channel_st((u32)(1), (u32)(sizeof(string)))'), string_default_value_text
 	assert string_default_value_text.contains('.size = sizeof(string)'), string_default_value_text
 	string_sid := g.intern_string('string')
-	assert string_default_value_text.contains('.name = _str_${string_sid}'), string_default_value_text
+	assert string_default_value_text.contains('.name = _s${string_sid}'), string_default_value_text
 	// The specialization context is restored after the defaults were emitted.
 	assert g.struct_default_generic_params.len == 0
 	assert g.struct_default_generic_args_text().len == 0
@@ -510,10 +511,58 @@ fn test_optional_scan_lanes_preserve_declaration_and_unresolved_call_types() {
 	assert split.multi_return_types_ready
 }
 
+fn test_unresolved_call_wrappers_use_the_call_site_type_scope() {
+	mut ast := flat.FlatAst.new()
+	mut files := token.FileSet.new()
+	ast.source_files[1] = files.add_file('left.v', 4)
+	ast.source_files[2] = files.add_file('right.v', 4)
+	for module_name in ['left', 'right'] {
+		ast.add_node(flat.Node{ kind: .file, value: '${module_name}.v' })
+		ast.add_node(flat.Node{ kind: .module_decl, value: module_name })
+		ast.add_node(flat.Node{ kind: .sizeof_expr, value: '?&OnlySizeof' })
+	}
+	wrapped := flat.source_type_id('?&Item')
+	ast.add_node(flat.Node{ kind: .call, typ: wrapped, pos: token.new_pos(1, 1) })
+	ast.add_node(flat.Node{ kind: .call, typ: wrapped, pos: token.new_pos(2, 1) })
+	for file_id in [1, 2, 1, 2] {
+		child := ast.add_node(flat.Node{ kind: .ident, pos: token.new_pos(file_id, 1) })
+		start := ast.begin_children()
+		ast.add_child(child)
+		ast.add_node(flat.Node{
+			kind:           .call
+			typ:            flat.source_type_id('!&Item')
+			children_start: start
+			children_count: 1
+		})
+	}
+	mut tc := types.TypeChecker.new(&ast)
+	tc.file_modules['left.v'] = 'left'
+	tc.file_modules['right.v'] = 'right'
+	tc.structs[flat.source_type_id('left.Item')] = []types.StructField{}
+	tc.structs[flat.source_type_id('right.Item')] = []types.StructField{}
+	tc.structs[flat.source_type_id('left.OnlySizeof')] = []types.StructField{}
+	tc.structs[flat.source_type_id('right.OnlySizeof')] = []types.StructField{}
+	tc.cur_file = 'right.v'
+	tc.cur_module = 'right'
+	mut g := FlatGen.new()
+	g.a = &ast
+	g.tc = &tc
+	g.collect_unresolved_call_optional_types()
+	assert g.needed_optional_types.contains('__Vo_left__Itemptr')
+	assert g.needed_optional_types.contains('__Vo_right__Itemptr')
+	assert g.needed_optional_types.contains('__Vr_left__Itemptr')
+	assert g.needed_optional_types.contains('__Vr_right__Itemptr')
+	assert g.needed_optional_types.contains('__Vo_left__OnlySizeofptr')
+	assert g.needed_optional_types.contains('__Vo_right__OnlySizeofptr')
+	assert g.needed_optional_types.keys().last() == '__Vo_right__OnlySizeofptr'
+	assert tc.cur_file == 'right.v'
+	assert tc.cur_module == 'right'
+}
+
 fn test_void_pointer_predicate_preserves_alias_and_named_type_rules() {
 	void_alias := types.Type(types.Alias{ name_id: flat.source_type_id('Nothing'), base_type: &types.Type(types.void_) })
 	for typ in [types.Type(types.voidptr_),
-		types.Type(types.Pointer{ base_type: &types.Type(void_alias) }),
+		types.Type(types.Pointer{ base_type: types.new_type_reference(void_alias) }),
 		types.Type(types.Alias{ name_id: flat.source_type_id('Opaque'), base_type: &types.Type(types.voidptr_) }),
 		types.Type(types.Alias{ name_id: flat.source_type_voidptr, base_type: &types.Type(types.int_) }),
 		types.Type(types.Struct{ name_id: flat.source_type_voidptr }),
@@ -532,7 +581,7 @@ fn test_void_pointer_predicate_preserves_alias_and_named_type_rules() {
 }
 
 fn test_enum_autostr_emission_follows_used_function_filter() {
-	test_dir := os.join_path(os.vtmp_dir(), 'v3_enum_autostr_used_${os.getpid()}')
+	test_dir := os.join_path(os.vtmp_dir(), 'v_enum_autostr_used_${os.getpid()}')
 	os.rmdir_all(test_dir) or {}
 	os.mkdir_all(test_dir) or { panic(err) }
 	defer {
@@ -612,7 +661,7 @@ fn test_optional_typedef_collection_ignores_incomplete_call_type_text() {
 	g.a = ast
 	g.tc = &tc
 	g.collect_optional_typedefs()
-	assert g.needed_optional_types.contains('__v_option_string')
+	assert g.needed_optional_types.contains('__Vo_string')
 	assert g.needed_optional_types.ids.len == 1
 }
 
@@ -648,10 +697,10 @@ fn test_optional_payload_qualifies_concrete_generic_struct() {
 		elem_type: &types.Type(types.int_)
 	})) == 'Array'
 	result_type := types.Type(types.ResultType{
-		base_type: &types.Type(value_type)
+		base_type: types.new_type_reference(value_type)
 	})
-	assert g.optional_type_name(result_type) == '__v_result_json2__StructKeyDecodeResult_TestEchoArgs'
-	assert flat.source_type_name(g.needed_optional_types.value_id('__v_result_json2__StructKeyDecodeResult_TestEchoArgs')) == 'json2__StructKeyDecodeResult_TestEchoArgs'
+	assert g.optional_type_name(result_type) == '__Vr_json2__StructKeyDecodeResult_TestEchoArgs'
+	assert flat.source_type_name(g.needed_optional_types.value_id('__Vr_json2__StructKeyDecodeResult_TestEchoArgs')) == 'json2__StructKeyDecodeResult_TestEchoArgs'
 }
 
 fn test_concrete_optional_enum_uses_common_int_abi() {
@@ -665,7 +714,7 @@ fn test_concrete_optional_enum_uses_common_int_abi() {
 	})
 	assert g.optional_type_name(option_enum) == '__v_option'
 	assert g.optional_type_name(option_enum) == '__v_option'
-	assert !g.needed_optional_types.contains('__v_option_int')
+	assert !g.needed_optional_types.contains('__Vo_int')
 }
 
 fn test_value_type_qualifies_concrete_generic_struct() {
@@ -680,7 +729,7 @@ fn test_value_type_qualifies_concrete_generic_struct() {
 		name_id: flat.source_type_id('QueryBuilder_User')
 	})
 	pointer_type := types.Type(types.Pointer{
-		base_type: &types.Type(value_type)
+		base_type: types.new_type_reference(value_type)
 	})
 	assert g.value_c_type(value_type) == 'orm__QueryBuilder_User'
 	assert g.value_c_type(pointer_type) == 'orm__QueryBuilder_User*'
@@ -863,9 +912,9 @@ fn test_optional_payload_qualifies_interface() {
 	})
 	assert g.optional_payload_c_type(value_type) == 'firebird__Value'
 	result_type := types.Type(types.ResultType{
-		base_type: &types.Type(value_type)
+		base_type: types.new_type_reference(value_type)
 	})
-	assert g.optional_type_name(result_type) == '__v_result_firebird__Value'
+	assert g.optional_type_name(result_type) == '__Vr_firebird__Value'
 }
 
 fn test_optional_payload_keeps_concrete_c_type_with_interface_collision() {
@@ -882,9 +931,9 @@ fn test_optional_payload_keeps_concrete_c_type_with_interface_collision() {
 	assert g.value_c_type(value_type) == 'Value'
 	assert g.optional_payload_c_type(value_type) == 'Value'
 	result_type := types.Type(types.ResultType{
-		base_type: &types.Type(value_type)
+		base_type: types.new_type_reference(value_type)
 	})
-	assert g.optional_type_name(result_type) == '__v_result_Value'
+	assert g.optional_type_name(result_type) == '__Vr_Value'
 }
 
 fn test_c_alias_value_type_preserves_the_system_typedef() {
@@ -894,7 +943,7 @@ fn test_c_alias_value_type_preserves_the_system_typedef() {
 		base_type: &types.Type(types.u32_)
 	})
 	assert g.value_c_type(c_alias) == 'DWORD'
-	assert g.value_c_type(types.Type(types.Pointer{ base_type: &types.Type(c_alias) })) == 'DWORD*'
+	assert g.value_c_type(types.Type(types.Pointer{ base_type: types.new_type_reference(c_alias) })) == 'DWORD*'
 }
 
 fn test_optional_typedef_keeps_qualified_interface_with_struct_collision() {
@@ -906,8 +955,8 @@ fn test_optional_typedef_keeps_qualified_interface_with_struct_collision() {
 	g.a = ast
 	g.tc = &tc
 
-	assert g.emit_optional_typedef('__v_option_cipher__Block', 'cipher__Block')
-	assert g.sb.str().contains('cipher__Block value; } __v_option_cipher__Block;')
+	assert g.emit_optional_typedef('__Vo_cipher__Block', 'cipher__Block')
+	assert g.sb.str().contains('cipher__Block value; } __Vo_cipher__Block;')
 }
 
 fn test_precomputed_qualified_struct_c_types_preserve_ambiguity_checks() {
@@ -959,8 +1008,8 @@ fn test_optional_array_typedef_ignores_nominal_name_collisions() {
 
 	assert g.stale_ambiguous_qualified_interface_c_type('Array')
 	assert g.stale_ambiguous_qualified_struct_c_type('Array')
-	assert g.emit_optional_typedef('__v_option_Array', 'Array')
-	assert g.sb.str().contains('Array value; } __v_option_Array;')
+	assert g.emit_optional_typedef('__Vo_Array', 'Array')
+	assert g.sb.str().contains('Array value; } __Vo_Array;')
 }
 
 fn test_optional_builtin_typedef_ignores_nominal_name_collisions() {
@@ -973,8 +1022,22 @@ fn test_optional_builtin_typedef_ignores_nominal_name_collisions() {
 	g.tc = &tc
 
 	assert g.stale_ambiguous_qualified_struct_c_type('u64')
-	assert g.emit_optional_typedef('__v_option_u64', 'u64')
-	assert g.sb.str().contains('u64 value; } __v_option_u64;')
+	assert g.emit_optional_typedef('__Vo_u64', 'u64')
+	assert g.sb.str().contains('u64 value; } __Vo_u64;')
+}
+
+fn test_optional_enum_typedef_ignores_struct_name_collisions() {
+	mut ast := &flat.FlatAst{}
+	mut tc := types.TypeChecker.new(ast)
+	tc.enum_names[flat.source_type_id('input.Key')] = true
+	tc.structs[flat.source_type_id('config.Key')] = []types.StructField{}
+	mut g := FlatGen.new()
+	g.a = ast
+	g.tc = &tc
+
+	assert g.stale_missing_qualified_struct_c_type('input__Key')
+	assert g.emit_optional_typedef('__v_option_input__Key', 'input__Key')
+	assert g.sb.str().contains('input__Key value; } __v_option_input__Key;')
 }
 
 fn test_optional_sum_typedef_ignores_struct_name_collisions() {
@@ -989,8 +1052,8 @@ fn test_optional_sum_typedef_ignores_struct_name_collisions() {
 
 	assert g.stale_missing_qualified_struct_c_type('types__Type')
 	assert g.is_known_sum_c_type('types__Type')
-	assert g.emit_optional_typedef('__v_option_types__Type', 'types__Type')
-	assert g.sb.str().contains('types__Type value; } __v_option_types__Type;')
+	assert g.emit_optional_typedef('__Vo_types__Type', 'types__Type')
+	assert g.sb.str().contains('types__Type value; } __Vo_types__Type;')
 }
 
 fn test_sum_name_resolution_keeps_a_qualified_concrete_type_out_of_a_namesake_sum() {
@@ -1115,7 +1178,7 @@ fn test_declaration_signature_scan_ignores_unscoped_regular_fn_nodes() {
 	g.tc = &tc
 
 	g.collect_declaration_signature_types()
-	assert !g.needed_optional_types.contains('__v_option_json2__Image')
+	assert !g.needed_optional_types.contains('__Vo_json2__Image')
 }
 
 fn test_declaration_signature_scan_collects_specialized_fn_nodes() {
@@ -1132,7 +1195,7 @@ fn test_declaration_signature_scan_collects_specialized_fn_nodes() {
 	g.tc = &tc
 
 	g.collect_declaration_signature_types()
-	assert g.needed_optional_types.contains('__v_result_Data')
+	assert g.needed_optional_types.contains('__Vr_Data')
 }
 
 fn test_specialized_signature_scan_uses_declaration_module() {
@@ -1155,8 +1218,8 @@ fn test_specialized_signature_scan_uses_declaration_module() {
 	g.tc = &tc
 
 	g.collect_declaration_signature_types()
-	assert g.needed_optional_types.contains('__v_result_orm__QueryBuilder_Entityptr')
-	assert !g.needed_optional_types.contains('__v_result_QueryBuilder_Entityptr')
+	assert g.needed_optional_types.contains('__Vr_orm__QueryBuilder_Entityptr')
+	assert !g.needed_optional_types.contains('__Vr_QueryBuilder_Entityptr')
 }
 
 fn test_optional_value_info_preserves_pointer_payload_abi() {
@@ -1171,7 +1234,7 @@ fn test_optional_value_info_preserves_pointer_payload_abi() {
 			name_id: flat.source_type_id('Data')
 		})
 	})
-	payload_ct, payload_type := g.optional_value_info(option_type, '__v_option_Dataptr')
+	payload_ct, payload_type := g.optional_value_info(option_type, '__Vo_Dataptr')
 	assert payload_ct == 'Data*'
 	assert payload_type is types.Pointer
 	assert (payload_type as types.Pointer).base_type.name() == 'Data'
@@ -1181,14 +1244,14 @@ fn test_array_equality_depth_follows_the_resolved_element_type() {
 	mut elem_type := types.Type(types.int_)
 	for _ in 0 .. 8 {
 		elem_type = types.Type(types.Array{
-			elem_type: &types.Type(elem_type)
+			elem_type: types.new_type_reference(elem_type)
 		})
 	}
 	assert array_equality_depth_from_elem_type(elem_type) == 9
 }
 
 fn test_enum_decls_resets_checker_module_at_file_boundary() {
-	test_dir := os.join_path(os.vtmp_dir(), 'v3_enum_decls_module_reset_${os.getpid()}')
+	test_dir := os.join_path(os.vtmp_dir(), 'v_enum_decls_module_reset_${os.getpid()}')
 	os.rmdir_all(test_dir) or {}
 	os.mkdir_all(test_dir) or { panic(err) }
 	defer {
@@ -1333,7 +1396,7 @@ fn test_unalias_type_traverses_without_a_depth_limit() {
 	for i in 0 .. 2048 {
 		alias := types.Alias{
 			name_id:   flat.source_type_id('Alias${i}')
-			base_type: &types.Type(typ)
+			base_type: types.new_type_reference(typ)
 		}
 		typ = types.Type(alias)
 	}

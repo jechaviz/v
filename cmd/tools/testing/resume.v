@@ -37,18 +37,30 @@ fn (ts &TestSession) prepare_test_resume_dir() ! {
 	os.mkdir_all(ts.resume_dir)!
 }
 
-fn (ts &TestSession) test_resume(file string) !TestResume {
+fn (ts &TestSession) can_resume_file(file string) bool {
+	if ts.resume_dir == '' {
+		return false
+	}
 	is_test_file := ts.will_compile && ts.exec_mode == .compile_and_run
 		&& (file.ends_with('_test.v') || file.ends_with('_test.c.v')
 			|| file.ends_with('_test.js.v'))
-	is_source_check := ts.vargs.split(' ').any(it in ['vet', 'fmt'])
-	if ts.resume_dir == '' || (!is_test_file && !is_source_check) {
+	return is_test_file || ts.vargs.split(' ').any(it in ['vet', 'fmt'])
+}
+
+fn (ts &TestSession) test_resume(file string) !TestResume {
+	if !ts.can_resume_file(file) {
 		return TestResume{}
 	}
 	ts.prepare_test_resume_dir()!
+	return ts.read_test_resume(file, os.read_file(file)!)
+}
+
+fn (ts &TestSession) read_test_resume(file string, source string) !TestResume {
 	// Separate files and compiler options, including function filters. Hash the
 	// test source too, so editing a previously successful test makes it pending.
-	context := [
+	// A seeded session is a separate context: its records must not mark a run with
+	// another seed as passed.
+	mut context := [
 		os.real_path(ts.vexe),
 		ts.vargs,
 		ts.custom_defines.str(),
@@ -56,8 +68,12 @@ fn (ts &TestSession) test_resume(file string) !TestResume {
 		os.getenv('VTEST_ONLY_FN'),
 		file,
 	].str()
+	seed_record := if ts.seed != 0 { 'seed: ${ts.seed}\n' } else { '' }
+	if ts.seed != 0 {
+		context += '\nseed: ${ts.seed}'
+	}
 	path := os.join_path(ts.resume_dir, sha256.hexhash(context) + '.ok')
-	contents := 'vtest-resume-v1\n${file}\n${sha256.hexhash(os.read_file(file)!)}\n'
+	contents := 'vtest-resume-v1\n${file}\n${sha256.hexhash(source)}\n${seed_record}'
 	mut passed := false
 	if os.exists(path) {
 		if !os.is_file(path) {
@@ -93,6 +109,6 @@ fn (r TestResume) save() ! {
 
 fn (mut ts TestSession) fail_test_resume(err IError, cmd string, mtc MessageThreadContext) {
 	ts.benchmark_fail()
-	ts.add_failed_cmd(cmd)
+	ts.add_failed_test(mtc.file, cmd)
 	ts.append_message(.fail, 'Could not update test progress for ${mtc.file}: ${err}', mtc)
 }

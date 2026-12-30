@@ -18,6 +18,18 @@ Use `crypto.rand.bytes(n)` to allocate `n` cryptographically secure random bytes
 system's cryptographically secure random source and can return an error. The separate
 `rand` module provides faster, seedable pseudorandom generators for non-security-sensitive uses.
 
+## Submodules
+
+- Ciphers: `aes`, `blowfish`, `des`, `rc4`; the shared interfaces and block
+  modes (`cbc`, `ctr`, `ofb`, `cfb`) live in `cipher`.
+- Hashes: `md5`, `sha1`, `sha256`, `sha512`, `sha3`, `blake2b`, `blake2s`,
+  `blake3`, `ripemd160`.
+- MACs and key derivation: `hmac`, `hkdf`, `pbkdf2`, `scrypt`, `bcrypt`,
+  `argon2`.
+- Public key cryptography and certificates: `ecdsa`, `ed25519`, `x25519`, `x509`, `pem`.
+- Authentication: `scram`.
+- Randomness and constant-time helpers: `rand`, `subtle`.
+
 ## Examples
 
 ### Streamed SHA checksums
@@ -57,7 +69,7 @@ RSA modulus. `crypto.rand.safe_prime(bits)` additionally requires `(p - 1) / 2` 
 and is considerably slower. Both functions use the operating system's cryptographically
 secure random source and can return an error.
 
-```v
+```v norun
 import crypto.rand
 
 fn main() {
@@ -82,6 +94,28 @@ fn main() {
 }
 ```
 
+### Wiping secrets
+
+Use `subtle.secure_zero` to wipe a secret once you are done with it.
+The C compiler cannot optimize these writes away:
+
+```v
+import crypto.subtle
+
+fn main() {
+	mut key := [u8(1), 2, 3]
+	subtle.secure_zero(mut key)
+	assert key == [u8(0), 0, 0]
+}
+```
+
+An `hmac.Hmac` keeps states that are equivalent to its key. Wipe them with
+`unsafe { mac.wipe() }` when you are done with the key. See the README of `crypto.hmac`.
+An AES cipher keeps round keys that are equivalent to its key; `wipe()` wipes them.
+See the README of `crypto.aes`.
+An `ed25519.PrivateKey` is a byte array: wipe it with `subtle.secure_zero` too. See the README of
+`crypto.ed25519`.
+
 ### AES
 
 ```v
@@ -97,7 +131,7 @@ fn main() {
 	mut data := 'THIS IS THE DATA'.bytes()
 
 	println('generating cipher')
-	cipher := aes.new_cipher(key)!
+	mut cipher := aes.new_cipher(key)!
 
 	println('performing encryption')
 	mut encrypted := []u8{len: aes.block_size}
@@ -110,6 +144,11 @@ fn main() {
 	println(decrypted)
 
 	assert decrypted == data
+
+	// wipe the round keys once the key is no longer needed
+	if mut cipher is aes.AesCipher {
+		unsafe { cipher.wipe() }
+	}
 }
 ```
 

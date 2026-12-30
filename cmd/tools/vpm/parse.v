@@ -98,6 +98,17 @@ fn (mut p Parser) lookup_registered_name_for_url(manifest_name string, ident str
 	return none
 }
 
+// split_module_version ignores the @ in the URL authority or the git@ SSH prefix.
+// A version can itself contain slashes, for example @release/1.2.
+fn split_module_version(dep string) (string, string) {
+	ident, version := dep.rsplit_once('@') or { return dep, '' }
+	if ident == 'git' || ((ident.starts_with('https://') || ident.starts_with('http://')
+		|| ident.starts_with('ssh://')) && !ident.all_after('://').contains('/')) {
+		return dep, ''
+	}
+	return ident, version
+}
+
 fn (mut p Parser) parse_module(m string, mut selector VpmInstallServerSelector, mut scope LockScope) {
 	kind := match true {
 		m.starts_with('https://') { ModuleKind.https }
@@ -107,15 +118,7 @@ fn (mut p Parser) parse_module(m string, mut selector VpmInstallServerSelector, 
 		else { ModuleKind.registered }
 	}
 
-	ident, version := if kind == .ssh {
-		if m.count('@') > 1 {
-			m.all_before_last('@'), m.all_after_last('@')
-		} else {
-			m, ''
-		}
-	} else {
-		m.rsplit_once('@') or { m, '' }
-	}
+	ident, version := split_module_version(m)
 	p.encountered_range = p.encountered_range || is_version_range(version)
 	key := match kind {
 		.registered { m }
@@ -237,21 +240,6 @@ fn (mut p Parser) parse_module(m string, mut selector VpmInstallServerSelector, 
 			p.errors++
 			return
 		}
-		manifest := vmod.from_file(os.join_path(tmp_path, 'v.mod')) or {
-			// Add link with issue template requesting to add a manifest.
-			mut details := ''
-			new_issue_url := '${info.url}/issues/new'
-			verbose_println_more(@FILE_LINE, @FN, 'making a HEAD request to: ${new_issue_url} ...')
-			if resp := http.head(new_issue_url) {
-				if resp.status_code == 200 {
-					issue_tmpl_url := '${info.url}/issues/new?title=Missing%20Manifest&body=${info.name}%20is%20missing%20a%20manifest,%20please%20consider%20adding%20a%20v.mod%20file%20with%20the%20modules%20metadata.'
-					details = 'Please help us ensure future-compatibility, by adding a `v.mod` file or opening an issue at:\n`${issue_tmpl_url}`'
-				}
-			}
-			vpm_warn('`${info.name}` is missing a manifest file.', details: details)
-			vpm_log(@FILE_LINE, @FN, 'vpm manifest detection error: ${err}')
-			vmod.Manifest{}
-		}
 		Module{
 			name:          info.name
 			url:           info.url
@@ -260,7 +248,6 @@ fn (mut p Parser) parse_module(m string, mut selector VpmInstallServerSelector, 
 			vcs:           vcs
 			install_path:  os.abs_path(os.join_path(settings.vmodules_path, mod_path))
 			tmp_path:      tmp_path
-			manifest:      manifest
 		}
 	}
 	mod.install_path_fmted = fmt_mod_path(mod.install_path)
@@ -275,13 +262,28 @@ fn (mut p Parser) parse_module(m string, mut selector VpmInstallServerSelector, 
 	}
 }
 
+fn (m Module) warn_missing_manifest(reason string) {
+	// Add link with issue template requesting to add a manifest.
+	mut details := ''
+	new_issue_url := '${m.url}/issues/new'
+	verbose_println_more(@FILE_LINE, @FN, 'making a HEAD request to: ${new_issue_url} ...')
+	if resp := http.head(new_issue_url) {
+		if resp.status_code == 200 {
+			issue_tmpl_url := '${m.url}/issues/new?title=Missing%20Manifest&body=${m.name}%20is%20missing%20a%20manifest,%20please%20consider%20adding%20a%20v.mod%20file%20with%20the%20modules%20metadata.'
+			details = 'Please help us ensure future-compatibility, by adding a `v.mod` file or opening an issue at:\n`${issue_tmpl_url}`'
+		}
+	}
+	vpm_warn('`${m.name}` is missing a manifest file.', details: details)
+	vpm_log(@FILE_LINE, @FN, 'vpm manifest detection error: ${reason}')
+}
+
 fn is_local_repository(query string) bool {
 	if query.starts_with('file://') {
 		return true
 	}
 	mut path_candidates := [query]
 	if !query.starts_with('git@') {
-		ident, _ := query.rsplit_once('@') or { query, '' }
+		ident, _ := split_module_version(query)
 		if ident != query {
 			path_candidates << ident
 		}
@@ -325,6 +327,11 @@ fn path_shadows_installed_module(abs_path string, vmodules_real string, is_local
 
 fn (mut m Module) get_installed() {
 	if m.url != '' && !m.existing_checkout_matches_source() {
+		return
+	}
+	if (m.vcs or { settings.vcs }) == .hg {
+		// The source matched hg paths default above. Git cannot inspect this checkout.
+		m.is_installed = m.url != '' && os.is_dir(os.join_path(m.install_path, '.hg'))
 		return
 	}
 	refs := os.exec(['git', 'ls-remote', '--refs', m.install_path])
@@ -373,10 +380,14 @@ fn (m Module) existing_checkout_matches_source() bool {
 			result.output.trim_space()
 		}
 	}
-	return normalized_clone_source(existing_url) == normalized_clone_source(m.url)
+	return normalized_vcs_source(existing_url, vcs) == normalized_vcs_source(m.url, vcs)
 }
 
 fn normalized_clone_source(raw_source string) string {
+	return normalized_vcs_source(raw_source, .git)
+}
+
+fn normalized_vcs_source(raw_source string, vcs VCS) string {
 	raw := raw_source.trim_space()
 	mut local_path := os.expand_tilde_to_home(raw.trim_string_left('file://'))
 	// `file:///S:/x` keeps a slash before the drive letter. Drop it, or os.real_path
@@ -391,6 +402,10 @@ fn normalized_clone_source(raw_source string) string {
 	if raw.starts_with('file://') || os.is_abs_path(local_path) || raw.starts_with('./')
 		|| raw.starts_with('../') || raw.starts_with('~/') || os.exists(local_path) {
 		return 'file://' + os.real_path(local_path)
+	}
+	// Git URL aliases (including an optional .git suffix) do not apply to Mercurial.
+	if vcs == .hg {
+		return raw
 	}
 	return normalize_clone_source_url(raw) or { raw.trim_string_right('.git') }
 }

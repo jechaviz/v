@@ -36,7 +36,8 @@ v cover vcov/ -H          # the most frequently executed lines, hot spots first
 v cover vcov/ --lcov out.info
 ```
 
-`-H` is for finding the code that runs too often. `--lcov` writes the report in
+`-H` shows only lines that ran, ordered by descending hit count, then file path
+and line number. Add `-S` to include test files. `--lcov` writes the report in
 the format CI tools and editors read.
 
 ## Which functions no test calls
@@ -132,6 +133,9 @@ Both source and destination paths must resolve inside the working directory; a
 symlink to a test file outside that directory is refused too.
 
 `--dry-run` prints what it would write and writes nothing.
+
+`--fail-under <pct>` exits non-zero when total line coverage is below the
+percentage, or when no points matched, so CI can gate on it.
 
 **`--write-tests` requires `--filter`.** A coverage directory holds every file a
 run reached, so without a filter it would write beside sources you never named.

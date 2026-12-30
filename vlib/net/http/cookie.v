@@ -58,7 +58,7 @@ pub fn read_cookies(h Header, filter string) []&Cookie {
 		for line.len > 0 {
 			mut semicolon_position :=
 				line.index_any(';') // Store the position of the next semicolon
-			if semicolon_position > 0 { // So, there is a semicolon, let's parse until that position
+			if semicolon_position >= 0 { // So, there is a semicolon, let's parse until that position
 				line_parts :=
 					line[..semicolon_position].split(';') // split the line only until that semicolon
 				line = line[(semicolon_position + 1)..] // and then skip everything before the semicolon
@@ -215,7 +215,7 @@ fn valid_cookie_value_byte(b u8) bool {
 }
 
 fn valid_cookie_path_byte(b u8) bool {
-	return 0x20 <= b && b < 0x7f && b != `!`
+	return 0x20 <= b && b < 0x7f && b != `;`
 }
 
 fn valid_cookie_domain(v string) bool {
@@ -337,8 +337,9 @@ fn parse_cookie(line string) !Cookie {
 	}
 	parts[0] = parts[0].trim_space()
 	index := parts[0].index('=') or { return error('malformed cookie') }
-	name := parts[0][..index]
-	raw_value := parts[0][index + 1..]
+	// RFC 6265 §5.2: strip white space around cookie names and values.
+	name := parts[0][..index].trim_space()
+	raw_value := parts[0][index + 1..].trim_space()
 	if !is_cookie_name_readable(name) {
 		return error('malformed cookie')
 	}
@@ -357,8 +358,8 @@ fn parse_cookie(line string) !Cookie {
 		mut attr := parts[i]
 		mut raw_val := ''
 		if ind := parts[i].index('=') {
-			attr = parts[i][..ind]
-			raw_val = parts[i][ind + 1..]
+			attr = parts[i][..ind].trim_space()
+			raw_val = parts[i][ind + 1..].trim_space()
 		}
 		lower_attr := attr.to_lower()
 		val := parse_cookie_value(raw_val, false) or {

@@ -122,16 +122,7 @@ fn asm_add_rsp_imm32(mut g Gen, imm u32) {
 
 // add rax, rcx
 fn asm_add_rax_rcx(mut g Gen) {
-	g.emit(0x48)
-	g.emit(0x01)
-	g.emit(0xC8)
-}
-
-// sub rax, rcx
-fn asm_sub_rax_rcx(mut g Gen) {
-	g.emit(0x48)
-	g.emit(0x29)
-	g.emit(0xC8)
+	asm_binary_reg_reg(mut g, 0x01, rax, rcx)
 }
 
 // imul rax, rcx
@@ -178,25 +169,9 @@ fn asm_mov_rax_rdx(mut g Gen) {
 
 // === Logical ===
 
-// and rax, rcx
-fn asm_and_rax_rcx(mut g Gen) {
-	g.emit(0x48)
-	g.emit(0x21)
-	g.emit(0xC8)
-}
-
 // or rax, rcx
 fn asm_or_rax_rcx(mut g Gen) {
-	g.emit(0x48)
-	g.emit(0x09)
-	g.emit(0xC8)
-}
-
-// xor rax, rcx
-fn asm_xor_rax_rcx(mut g Gen) {
-	g.emit(0x48)
-	g.emit(0x31)
-	g.emit(0xC8)
+	asm_binary_reg_reg(mut g, 0x09, rax, rcx)
 }
 
 // xor eax, eax (clear rax, 2 bytes, also clears AL for variadic calls)
@@ -248,6 +223,14 @@ fn asm_shr_rax_cl(mut g Gen) {
 	g.emit(0xE8)
 }
 
+// Shift RAX by an immediate using the appropriate Group 2 opcode extension.
+fn asm_shift_rax_imm(mut g Gen, modrm u8, count u8) {
+	g.emit(0x48)
+	g.emit(0xc1)
+	g.emit(modrm)
+	g.emit(count)
+}
+
 // shl rcx, 3 (for GEP: index * 8)
 fn asm_shl_rcx_3(mut g Gen) {
 	g.emit(0x48)
@@ -268,9 +251,22 @@ fn asm_imul_rcx_rax(mut g Gen) {
 
 // cmp rax, rcx
 fn asm_cmp_rax_rcx(mut g Gen) {
+	asm_binary_reg_reg(mut g, 0x39, rax, rcx)
+}
+
+// cmp rcx, imm8
+fn asm_cmp_rcx_imm8(mut g Gen, imm u8) {
 	g.emit(0x48)
-	g.emit(0x39)
-	g.emit(0xC8)
+	g.emit(0x83)
+	g.emit(0xF9)
+	g.emit(imm)
+}
+
+// neg rax
+fn asm_neg_rax(mut g Gen) {
+	g.emit(0x48)
+	g.emit(0xF7)
+	g.emit(0xD8)
 }
 
 // test rax, rax
@@ -382,70 +378,38 @@ fn asm_mov_rax_mem_rcx(mut g Gen) {
 	g.emit(0x01)
 }
 
-// mov rax, [base + disp]
-fn asm_mov_rax_mem_base_disp(mut g Gen, base Reg, disp int) {
-	base_hw := g.map_reg(int(base))
-	mut rex := u8(0x48)
-	if base_hw >= 8 {
-		rex |= 1 // REX.B
-	}
-	g.emit(rex)
-	g.emit(0x8B)
-
-	rm := base_hw & 7
-	needs_sib := rm == 4 // rsp/r12
-
-	if disp == 0 && rm != 5 {
-		g.emit(rm)
-		if needs_sib {
-			g.emit(0x24)
-		}
+// Encode the common 64-bit ModR/M form for MOV and LEA. RSP and R12
+// require a SIB byte. RBP and R13 require an explicit displacement.
+fn asm_reg_mem(mut g Gen, opcode u8, reg Reg, base Reg, disp int) {
+	r := g.map_reg(int(reg))
+	b := g.map_reg(int(base))
+	g.emit(0x48 | ((r >> 3) << 2) | (b >> 3))
+	g.emit(opcode)
+	rm := b & 7
+	mode := if disp == 0 && rm != 5 {
+		u8(0)
 	} else if disp >= -128 && disp <= 127 {
-		g.emit(0x40 | rm)
-		if needs_sib {
-			g.emit(0x24)
-		}
-		g.emit(u8(disp))
+		u8(0x40)
 	} else {
-		g.emit(0x80 | rm)
-		if needs_sib {
-			g.emit(0x24)
-		}
+		u8(0x80)
+	}
+	g.emit(mode | ((r & 7) << 3) | rm)
+	if rm == 4 {
+		g.emit(0x24)
+	}
+	if mode == 0x40 {
+		g.emit(u8(disp))
+	} else if mode == 0x80 {
 		g.emit_u32(u32(disp))
 	}
 }
 
-// mov [base + disp], rax
+fn asm_mov_rax_mem_base_disp(mut g Gen, base Reg, disp int) {
+	asm_reg_mem(mut g, 0x8b, rax, base, disp)
+}
+
 fn asm_mov_mem_base_disp_rax(mut g Gen, base Reg, disp int) {
-	base_hw := g.map_reg(int(base))
-	mut rex := u8(0x48)
-	if base_hw >= 8 {
-		rex |= 1 // REX.B
-	}
-	g.emit(rex)
-	g.emit(0x89)
-
-	rm := base_hw & 7
-	needs_sib := rm == 4 // rsp/r12
-
-	if disp == 0 && rm != 5 {
-		g.emit(rm)
-		if needs_sib {
-			g.emit(0x24)
-		}
-	} else if disp >= -128 && disp <= 127 {
-		g.emit(0x40 | rm)
-		if needs_sib {
-			g.emit(0x24)
-		}
-		g.emit(u8(disp))
-	} else {
-		g.emit(0x80 | rm)
-		if needs_sib {
-			g.emit(0x24)
-		}
-		g.emit_u32(u32(disp))
-	}
+	asm_reg_mem(mut g, 0x89, rax, base, disp)
 }
 
 // === Sized Memory Access ===
@@ -785,43 +749,8 @@ fn asm_load_dword_sx_base_disp(mut g Gen, base Reg, disp int) {
 	}
 }
 
-// lea rax, [rbp + disp8]
-fn asm_lea_rax_rbp_disp8(mut g Gen, disp i8) {
-	g.emit(0x48)
-	g.emit(0x8D)
-	g.emit(0x45) // ModRM 01 = disp8
-	g.emit(u8(disp))
-}
-
-// lea rax, [rbp + disp32]
-fn asm_lea_rax_rbp_disp32(mut g Gen, disp i32) {
-	g.emit(0x48)
-	g.emit(0x8D)
-	g.emit(0x85) // ModRM 10 = disp32
-	g.emit_u32(u32(disp))
-}
-
-// lea reg, [rbp + disp32] (generic register)
-fn asm_lea_reg_rbp_disp32(mut g Gen, reg Reg, disp i32) {
-	hw_reg := g.map_reg(int(reg))
-	mut rex := u8(0x48)
-	if hw_reg >= 8 {
-		rex |= 4
-	}
-	g.emit(rex)
-	g.emit(0x8D)
-	if disp >= -128 && disp <= 127 {
-		g.emit(0x45 | ((hw_reg & 7) << 3))
-		g.emit(u8(disp))
-	} else {
-		g.emit(0x85 | ((hw_reg & 7) << 3))
-		g.emit_u32(u32(disp))
-	}
-}
-
-// lea reg, [rbp + disp] (auto-selects disp8/disp32)
 fn asm_lea_rbp_disp(mut g Gen, reg Reg, disp int) {
-	asm_lea_reg_rbp_disp32(mut g, reg, i32(disp))
+	asm_reg_mem(mut g, 0x8d, reg, rbp, disp)
 }
 
 // lea reg, [rip + disp32] (for globals/strings)
@@ -840,6 +769,11 @@ fn asm_lea_reg_rip(mut g Gen, reg Reg) {
 
 // mov dst, src (64-bit, handles REX)
 fn asm_mov_reg_reg(mut g Gen, dst Reg, src Reg) {
+	asm_binary_reg_reg(mut g, 0x89, dst, src)
+}
+
+// Register form with the destination in r/m and the source in reg.
+fn asm_binary_reg_reg(mut g Gen, opcode u8, dst Reg, src Reg) {
 	dst_hw := g.map_reg(int(dst))
 	src_hw := g.map_reg(int(src))
 	mut rex := u8(0x48)
@@ -850,8 +784,23 @@ fn asm_mov_reg_reg(mut g Gen, dst Reg, src Reg) {
 		rex |= 1
 	}
 	g.emit(rex)
-	g.emit(0x89)
+	g.emit(opcode)
 	g.emit(0xC0 | ((src_hw & 7) << 3) | (dst_hw & 7))
+}
+
+// Group 1 encodes bits 5:3 of the register opcode in ModR/M.reg.
+// Both immediate forms sign-extend their operand to 64 bits.
+fn asm_binary_reg_imm(mut g Gen, opcode u8, dst Reg, imm int) {
+	reg := g.map_reg(int(dst))
+	g.emit(0x48 | (reg >> 3))
+	short := imm >= -128 && imm <= 127
+	g.emit(if short { u8(0x83) } else { u8(0x81) })
+	g.emit(0xc0 | (opcode & 0x38) | (reg & 7))
+	if short {
+		g.emit(u8(imm))
+	} else {
+		g.emit_u32(u32(imm))
+	}
 }
 
 // === Move Immediate ===
@@ -882,38 +831,12 @@ fn asm_mov_reg_imm64(mut g Gen, reg Reg, imm u64) {
 
 // mov reg, [rbp + disp] (load)
 fn asm_load_reg_rbp_disp(mut g Gen, reg Reg, disp int) {
-	hw_reg := g.map_reg(int(reg))
-	mut rex := u8(0x48)
-	if hw_reg >= 8 {
-		rex |= 4
-	}
-	g.emit(rex)
-	g.emit(0x8B)
-	if disp >= -128 && disp <= 127 {
-		g.emit(0x45 | ((hw_reg & 7) << 3)) // ModRM 01 = disp8
-		g.emit(u8(disp))
-	} else {
-		g.emit(0x85 | ((hw_reg & 7) << 3)) // ModRM 10 = disp32
-		g.emit_u32(u32(disp))
-	}
+	asm_reg_mem(mut g, 0x8b, reg, rbp, disp)
 }
 
 // mov [rbp + disp], reg (store)
 fn asm_store_rbp_disp_reg(mut g Gen, disp int, reg Reg) {
-	hw_reg := g.map_reg(int(reg))
-	mut rex := u8(0x48)
-	if hw_reg >= 8 {
-		rex |= 4
-	}
-	g.emit(rex)
-	g.emit(0x89)
-	if disp >= -128 && disp <= 127 {
-		g.emit(0x45 | ((hw_reg & 7) << 3)) // ModRM 01 = disp8
-		g.emit(u8(disp))
-	} else {
-		g.emit(0x85 | ((hw_reg & 7) << 3)) // ModRM 10 = disp32
-		g.emit_u32(u32(disp))
-	}
+	asm_reg_mem(mut g, 0x89, reg, rbp, disp)
 }
 
 // === Branches ===
@@ -945,6 +868,12 @@ fn asm_js_rel32(mut g Gen) {
 fn asm_jb_rel32(mut g Gen) {
 	g.emit(0x0F)
 	g.emit(0x82)
+}
+
+// jae rel32
+fn asm_jae_rel32(mut g Gen) {
+	g.emit(0x0F)
+	g.emit(0x83)
 }
 
 // === Call ===
@@ -1170,10 +1099,15 @@ fn asm_cvtsd2ss_xmm0(mut g Gen) {
 
 // cvtss2sd xmm0, xmm0 (f32 to f64)
 fn asm_cvtss2sd_xmm0(mut g Gen) {
+	asm_cvtss2sd_xmm(mut g, 0)
+}
+
+// cvtss2sd xmmN, xmmN (f32 to f64, without clobbering earlier arguments)
+fn asm_cvtss2sd_xmm(mut g Gen, xmm u8) {
 	g.emit(0xF3)
 	g.emit(0x0F)
 	g.emit(0x5A)
-	g.emit(0xC0)
+	g.emit(0xC0 | ((xmm & 7) << 3) | (xmm & 7))
 }
 
 // movd xmm0, eax (move 32-bit int to xmm0)
@@ -1206,6 +1140,28 @@ fn asm_movd_eax_xmm0(mut g Gen) {
 	g.emit(0x0F)
 	g.emit(0x7E)
 	g.emit(0xC0)
+}
+
+// movq gp, xmmN (move a 64-bit xmm value to a general register)
+fn asm_movq_gp_xmm(mut g Gen, gp Reg, xmm u8) {
+	gp_hw := g.map_reg(int(gp))
+	g.emit(0x66)
+	g.emit(if gp_hw >= 8 { u8(0x49) } else { u8(0x48) })
+	g.emit(0x0F)
+	g.emit(0x7E)
+	g.emit(0xC0 | ((xmm & 7) << 3) | (gp_hw & 7))
+}
+
+// movd gp, xmmN (move the low 32 bits of an xmm register to a general register)
+fn asm_movd_gp_xmm(mut g Gen, gp Reg, xmm u8) {
+	gp_hw := g.map_reg(int(gp))
+	g.emit(0x66)
+	if gp_hw >= 8 {
+		g.emit(0x41)
+	}
+	g.emit(0x0F)
+	g.emit(0x7E)
+	g.emit(0xC0 | ((xmm & 7) << 3) | (gp_hw & 7))
 }
 
 // addss xmm0, xmm1
@@ -1293,6 +1249,13 @@ fn asm_cvtsi2ss_xmm0_rax(mut g Gen) {
 fn asm_ud2(mut g Gen) {
 	g.emit(0x0F)
 	g.emit(0x0B)
+}
+
+// asm_rep_words copies RCX words with REP MOVSQ or fills them from RAX with REP STOSQ.
+fn asm_rep_words(mut g Gen, fill bool) {
+	g.emit(0xf3)
+	g.emit(0x48)
+	g.emit(if fill { u8(0xab) } else { u8(0xa5) })
 }
 
 // rep stosb (memset: rdi=dest, rcx=count, al=value)

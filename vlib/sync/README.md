@@ -2,6 +2,15 @@
 
 `sync` provides cross platform handling of concurrency primitives.
 
+Linux amd64 and arm64 C builds with `-freestanding` use process-private futexes for
+`Mutex`, `RwMutex`, and `Semaphore`, including without `-d vlibc`. Their zero values
+are usable. Contended waits park in the kernel; semaphore timed waits retain a
+monotonic deadline across signals and spurious wakes. Reader/writer locks give
+queued writers priority over new readers. Semaphore counts range from zero through
+`u32`'s maximum; posting beyond that maximum panics without wrapping the count.
+`sync.thread_id()` uses the kernel thread ID on these targets. Other targets keep
+their existing native synchronization backends.
+
 On FreeBSD, mutexes store native `pthread_mutex_t` and `pthread_rwlock_t` values.
 
 On macOS and default pthread platforms, zero-value `RwMutex` try locks initialize the native lock
@@ -14,6 +23,69 @@ Channels can carry function values, including aliases such as `type Task = fn ()
 Function channels support explicit capacities and default initialization in structs
 and globals. Arrays of channels can use an explicit `init` expression to initialize
 each channel. A received function value can be called normally.
+
+## Task groups
+
+Use `with_task_group[T](body)` for a scope that joins every spawned task before
+returning, including when `body` returns early or propagates an error:
+
+```v
+import sync
+
+results := sync.with_task_group[int](fn (mut group sync.TaskGroup[int]) ! {
+	for i in 0 .. 4 {
+		id := i
+		group.spawn(fn [id] () !int {
+			return id * 10
+		})!
+	}
+})!
+assert results == [0, 10, 20, 30]
+```
+
+Results follow submission order. A child error cancels the group; the first child
+error is returned after all tasks finish. If the body returns an error, the helper
+cancels and joins the tasks before returning the body error, which takes precedence
+over child errors. The helper owns waiting, so `wait()` on its group returns an error.
+
+Tasks can use `ctx := group.context()` and `ctx.check_cancelled()!` to cooperate
+with cancellation. A task that ignores cancellation must still finish before the
+helper returns. Neither cancellation nor normal scope completion forcibly stops it.
+
+`new_task_group[T]()` exposes manual lifetime management: spawn tasks and call `wait()`
+once, including on early and error return paths. Dropping the group or calling `cancel()`
+does not join its tasks. Spawning after `wait()` starts or calling it twice returns an error.
+
+With `-ownership`, use `owner := sync.new_owned_task_group[int]()` and borrow
+`mut group := owner.get()`. Keep every group reference and task context within
+the owner's lifetime. If a child fails, `wait()` transfers the first error to
+the caller and drops all other errors and successful results. If you skip
+`wait()`, scope exit cancels the group, waits for all children, and drops all
+results and errors.
+A child that ignores cancellation can delay scope exit indefinitely.
+
+## parallel_for
+
+`sync.parallel_for(start, end, f, workers: n)` calls `f(i)` once for every index in
+`[start, end)`. The range is split into `min(workers, end - start)` contiguous chunks that
+run on separate threads; the calling thread runs the first chunk. Chunk boundaries are
+static and deterministic, and no work item is allocated per index or chunk. `workers: 0`,
+or omitting it, uses `runtime.nr_jobs()`, which honours `VJOBS` and otherwise uses the
+number of logical CPUs. The callback may run concurrently, so it must only write data
+private to each index or synchronize the accesses itself. With one worker the call is
+exactly a sequential loop on the calling thread, and an empty range calls nothing.
+
+```v
+import sync
+
+mut values := []i64{len: 1000}
+mut values_ref := &values
+sync.parallel_for(0, 1000, fn [mut values_ref] (i int) {
+	unsafe {
+		values_ref[i] = i64(i) * i64(i)
+	}
+}, workers: 4)
+```
 
 ## Barrier
 
@@ -43,6 +115,20 @@ select {
 	// another channel can be handled here
 }
 ```
+
+A successful `timer.stop()` prevents delivery, even if the duration has elapsed
+and the worker is still waiting for a receiver. Once the timer has delivered its
+value or been stopped, `stop()` returns `false`.
+
+With `-ownership`, use `owner := sync.new_owned_timer(duration)` for scope cleanup.
+Borrow the timer with `timer := owner.get()`. At scope exit the owner stops the timer,
+joins its worker and releases all three channels and the timer allocation. This also
+works after the timer fires or you call `timer.stop()` yourself.
+
+The timer and any copies of `timer.c` are valid only while the owner is alive.
+Finish all receives and join any borrowing threads before dropping the owner.
+Do not close the channel yourself. The pointer returned by `sync.new_timer` has
+no scope cleanup, and `stop()` alone does not release its storage.
 
 ### Concurrent maps
 
@@ -114,3 +200,27 @@ initialization. The initializer must not reenter `get()` on the same LazyLock.
 Construct these cells with their factory functions and share the returned pointers.
 The locks protect initialization and retrieval; a returned pointer, map, or array may
 alias the stored data. Synchronize any later mutation of shared returned data separately.
+
+## Freestanding synchronization
+
+AMD64 macOS C freestanding uses the same zero-value mutex, semaphore and reader-writer
+lock algorithms as Linux freestanding, parking with XNU ULock word waits instead
+of pthreads. Timed waits retain their original monotonic deadline across signals
+and spurious wakes. Hosted builds and ARM64 macOS retain their native synchronization backend.
+
+## Reference-counted atomics
+
+With ownership checking enabled, `sync.arc.new_atomic(value)` creates an
+`arc.Atomic[T]` whose clones share the same atomic storage. Move a clone to
+each worker. Each owner releases its reference when it is dropped.
+
+The methods support the same operations and value types as
+`stdatomic.AtomicVal[T]`. Ownership checking validates the type of the stored
+value at thread boundaries.
+
+## Scope-owned ConcurrentMap
+
+With `-ownership`, use `owner := sync.new_owned_concurrent_map[string, string]()`
+and borrow the map with `owner.get()`. Join all users before the owner leaves scope.
+It releases the shards, mutexes, map storage and keys. Values may be shared with
+callers and remain their responsibility. `new_concurrent_map` still returns a raw pointer.

@@ -48,17 +48,23 @@ fn main() {
 	assert model.length(data) == 5
 	assert embedded_text == "hello"
 	assert final_file_value() == 13
-	println("embedded across files")
+	println(embedded_text)
 }
 ') or { panic(err) }
-	binary := os.join_path(root, 'probe' + $if windows { '.exe' } $else { '' })
-	for mode in ['-g', '-prod'] {
-		build := os.exec([@VEXE, '-new-compiler', '-no-retry-compilation', mode, '-o', binary,
-			root])
-		assert build.exit_code == 0, '${mode}: ${build.output}'
-		run := os.exec([binary])
+	modes := [['-g'], ['-prod', '-no-prod-options']]
+	mut jobs := []thread os.Result{}
+	mut binaries := []string{}
+	for i, mode in modes {
+		binary := os.join_path(root, 'probe_${i}' + $if windows { '.exe' } $else { '' })
+		binaries << binary
+		jobs << spawn os.exec([@VEXE, '-no-retry-compilation', ...mode, '-o', binary, root])
+	}
+	results := jobs.wait()
+	for i, build in results {
+		assert build.exit_code == 0, '${modes[i]}: ${build.output}'
+		run := os.exec([binaries[i]])
 		assert run.exit_code == 0, run.output
-		assert run.output.trim_space() == 'embedded across files'
+		assert run.output.trim_space() == 'hello', run.output
 	}
 }
 
@@ -71,7 +77,7 @@ fn main() {
 	assert embedded_text == "hello"
 }
 ') or { panic(err) }
-	checked := os.exec([@VEXE, '-new-compiler', '-no-retry-compilation', '-check', root])
+	checked := os.exec([@VEXE, '-no-retry-compilation', '-check', root])
 	assert checked.exit_code != 0, checked.output
 	assert checked.output.contains('unknown module `embed_file`'), checked.output
 }
@@ -89,7 +95,7 @@ fn main() {
 }
 ') or { panic(err) }
 	binary := os.join_path(root, 'probe' + $if windows { '.exe' } $else { '' })
-	build := os.exec([@VEXE, '-new-compiler', '-no-retry-compilation', '-o', binary, root])
+	build := os.exec([@VEXE, '-no-retry-compilation', '-o', binary, root])
 	assert build.exit_code == 0, build.output
 	run := os.exec([binary])
 	assert run.exit_code == 0, run.output

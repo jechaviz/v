@@ -33,6 +33,33 @@ fn test_constant_fold_preserves_float_comparisons() {
 	}
 }
 
+fn test_reduce_unsigned_div_rem_by_high_bit() {
+	for i, op in [ssa.OpCode.udiv, .urem] {
+		mut m := ssa.Module.new()
+		typ := m.type_store.get_uint(64)
+		func_id := m.new_function('high_bit_divisor', typ)
+		entry := m.add_block(func_id, 'entry')
+		value := m.add_value(.argument, typ, 'value', 0)
+		m.func_add_param(func_id, value)
+		divisor := m.get_or_add_const(typ, '9223372036854775808')
+		operation := m.add_instr(op, entry, typ, [value, divisor])
+		ret := m.add_instr(.ret, entry, ssa.TypeID(0), [operation])
+
+		optimize_with_options(mut m, OptimizeOptions{
+			strict_verify: true
+		})
+
+		assert m.blocks[entry].instrs == [operation, ret]
+		instr := m.instrs[m.values[operation].index]
+		assert instr.op == [ssa.OpCode.lshr, .and_][i]
+		assert instr.operands[0] == value
+		constant := m.values[instr.operands[1]]
+		assert constant.kind == .constant
+		assert constant.typ == typ
+		assert constant.name == ['63', '9223372036854775807'][i]
+	}
+}
+
 fn test_constant_fold_preserves_float_precision() {
 	// These differ as f64 values but round to the same f32 value.
 	for width in [32, 64] {
@@ -312,4 +339,220 @@ fn test_algebraic_simplification_parses_full_width_constants() {
 	replacement, needs_zero := try_algebraic_simplify(m, 0, instr, m.values[other], m.values[one])
 	assert replacement == other
 	assert !needs_zero
+}
+
+fn test_constant_fold_canonicalizes_narrow_results() {
+	for i, width in [8, 16, 32] {
+		for unsigned in [false, true] {
+			mut m := ssa.Module.new()
+			typ := if unsigned { m.type_store.get_uint(width) } else { m.type_store.get_int(width) }
+			maximum := if unsigned {
+				['255', '65535', '4294967295'][i]
+			} else {
+				['127', '32767', '2147483647'][i]
+			}
+			expected := if unsigned { '0' } else { ['-128', '-32768', '-2147483648'][i] }
+			function := m.new_function('wrap', typ)
+			entry := m.add_block(function, 'entry')
+			left := m.get_or_add_const(typ, maximum)
+			right := m.get_or_add_const(typ, '1')
+			sum := m.add_instr(.add, entry, typ, [left, right])
+			ret := m.add_instr(.ret, entry, 0, [sum])
+
+			optimize_with_options(mut m, OptimizeOptions{ strict_verify: true })
+
+			value := m.values[m.instrs[m.values[ret].index].operands[0]]
+			assert value.kind == .constant
+			assert value.typ == typ
+			assert value.name == expected
+		}
+	}
+}
+
+fn test_constant_fold_truncates_integer_constants() {
+	for unsigned in [false, true] {
+		mut m := ssa.Module.new()
+		typ := if unsigned { m.type_store.get_uint(8) } else { m.type_store.get_int(8) }
+		wide := m.type_store.get_int(64)
+		function := m.new_function('truncate', typ)
+		entry := m.add_block(function, 'entry')
+		initial := m.get_or_add_const(wide, '511')
+		converted := m.add_instr(.trunc, entry, typ, [initial])
+		ret := m.add_instr(.ret, entry, 0, [converted])
+
+		optimize_with_options(mut m, OptimizeOptions{ strict_verify: true })
+
+		assert m.blocks[entry].instrs == [ret]
+		value := m.values[m.instrs[m.values[ret].index].operands[0]]
+		assert value.kind == .constant
+		assert value.typ == typ
+		assert value.name == if unsigned { '255' } else { '-1' }
+	}
+}
+
+// repeated_check builds `if c { x = 1 } else { x = 2 }; if c { ... }` with
+// the second test of `c` after the join, and `in_then` moves it into the
+// first `then` block instead. Returns the module and the second branch.
+fn repeated_check(in_then bool) (&ssa.Module, ssa.ValueID) {
+	mut m := ssa.Module.new()
+	m.target = ssa.TargetData{
+		arch: 'arm64'
+	}
+	word := m.type_store.get_int(64)
+	f := m.new_function('twice', word)
+	x := m.add_value(.argument, word, 'x', 0)
+	m.func_add_param(f, x)
+	entry := m.add_block(f, 'entry')
+	then_b := m.add_block(f, 'then')
+	join := m.add_block(f, 'join')
+	yes := m.add_block(f, 'yes')
+	no := m.add_block(f, 'no')
+	c := m.add_instr(.lt, entry, m.type_store.get_int(1), [x, m.get_or_add_const(word, '10')])
+	m.add_instr(.br, entry, 0, [c, ssa.ValueID(then_b), ssa.ValueID(join)])
+	second := if in_then {
+		m.add_instr(.br, then_b, 0, [c, ssa.ValueID(yes), ssa.ValueID(no)])
+	} else {
+		m.add_instr(.jmp, then_b, 0, [ssa.ValueID(join)])
+		ssa.ValueID(0)
+	}
+	join_br := m.add_instr(.br, join, 0, [c, ssa.ValueID(yes), ssa.ValueID(no)])
+	m.add_instr(.ret, yes, 0, [m.get_or_add_const(word, '1')])
+	m.add_instr(.ret, no, 0, [m.get_or_add_const(word, '2')])
+	build_cfg(mut m)
+	cfg := cfg_data_from_module(m)
+	compute_dominators(mut m, &cfg)
+	rebuild_use_lists(mut m)
+	return m, if in_then { second } else { join_br }
+}
+
+// A block entered only through the true edge of `br c` knows `c`.
+fn test_arm64_dominated_branch_on_the_same_condition_folds() {
+	mut m, br := repeated_check(true)
+	assert fold_dominated_branches(mut m)
+	cond := m.values[m.instrs[m.values[br].index].operands[0]]
+	assert cond.kind == .constant
+	assert cond.name == '1'
+}
+
+// After the join both outcomes reach the block, so the test stays.
+fn test_arm64_branch_after_a_join_keeps_its_condition() {
+	mut m, br := repeated_check(false)
+	assert !fold_dominated_branches(mut m)
+	assert m.values[m.instrs[m.values[br].index].operands[0]].kind == .instruction
+}
+
+// implied_check builds `if a < b { if <second>(lhs, rhs) {..} }` over integer
+// or float operands and returns the module and the inner branch.
+fn implied_check(float bool, second ssa.OpCode, swap bool) (&ssa.Module, ssa.ValueID) {
+	mut m := ssa.Module.new()
+	m.target = ssa.TargetData{
+		arch: 'arm64'
+	}
+	word := m.type_store.get_int(64)
+	typ := if float { m.type_store.get_float(64) } else { word }
+	bool_t := m.type_store.get_int(1)
+	f := m.new_function('implied', word)
+	a := m.add_value(.argument, typ, 'a', 0)
+	b := m.add_value(.argument, typ, 'b', 1)
+	m.func_add_param(f, a)
+	m.func_add_param(f, b)
+	entry := m.add_block(f, 'entry')
+	inner := m.add_block(f, 'inner')
+	yes := m.add_block(f, 'yes')
+	no := m.add_block(f, 'no')
+	c := m.add_instr(.lt, entry, bool_t, [a, b])
+	m.add_instr(.br, entry, 0, [c, ssa.ValueID(inner), ssa.ValueID(no)])
+	d := m.add_instr(second, inner, bool_t, if swap { [b, a] } else { [a, b] })
+	br := m.add_instr(.br, inner, 0, [d, ssa.ValueID(yes), ssa.ValueID(no)])
+	m.add_instr(.ret, yes, 0, [m.get_or_add_const(word, '1')])
+	m.add_instr(.ret, no, 0, [m.get_or_add_const(word, '2')])
+	build_cfg(mut m)
+	cfg := cfg_data_from_module(m)
+	compute_dominators(mut m, &cfg)
+	rebuild_use_lists(mut m)
+	return m, br
+}
+
+fn implied_condition(float bool, second ssa.OpCode, swap bool) ?string {
+	mut m, br := implied_check(float, second, swap)
+	fold_dominated_branches(mut m)
+	cond := m.values[m.instrs[m.values[br].index].operands[0]]
+	if cond.kind != .constant {
+		return none
+	}
+	return cond.name
+}
+
+// `a < b` decides `a >= b`, `b > a` and `b <= a` on integers.
+fn test_arm64_dominating_compare_decides_its_inverse_and_swap() {
+	assert implied_condition(false, .ge, false)? == '0'
+	assert implied_condition(false, .gt, true)? == '1'
+	assert implied_condition(false, .le, true)? == '0'
+	assert implied_condition(false, .le, false) == none
+}
+
+// With NaN, `!(a < b)` does not imply `a >= b`.
+fn test_arm64_dominating_float_compare_decides_only_itself() {
+	assert implied_condition(true, .ge, false) == none
+}
+
+fn test_arm64_fold_boolean_select_after_sign_test() {
+	for condition in ['negative', 'nonnegative', 'dynamic', 'undef'] {
+		mut m := ssa.Module.new()
+		m.target = ssa.TargetData{
+			arch: 'arm64'
+		}
+		boolean := m.type_store.get_int(1)
+		integer := m.type_store.get_int(32)
+		func_id := m.new_function('select_sign', boolean)
+		entry := m.add_block(func_id, 'entry')
+		value := m.add_value(.argument, boolean, 'comparison', 0)
+		m.func_add_param(func_id, value)
+		zero := m.get_or_add_const(integer, '0')
+		cond := match condition {
+			'dynamic' { value }
+			'undef' { m.get_or_add_const(boolean, 'undef') }
+			else {
+				n := m.get_or_add_const(integer, if condition == 'negative' { '-1' } else { '42' })
+				m.add_instr(.lt, entry, boolean, [n, zero])
+			}
+		}
+		no := m.get_or_add_const(boolean, '0')
+		select_id := m.add_instr(.select, entry, boolean, [cond, no, value])
+		ret := m.add_instr(.ret, entry, ssa.TypeID(0), [select_id])
+
+		constant_fold(mut m)
+		expected := match condition {
+			'negative' { no }
+			'nonnegative' { value }
+			else { select_id }
+		}
+		assert m.instrs[m.values[ret].index].operands == [expected]
+	}
+}
+
+fn test_arm64_integer_select_folds_only_a_known_result() {
+	mut m := ssa.Module.new()
+	m.target = ssa.TargetData{ arch: 'arm64' }
+	bit := m.type_store.get_int(1)
+	byte := m.type_store.get_int(8)
+	word := m.type_store.get_int(64)
+	f := m.new_function('choose', word)
+	block := m.add_block(f, 'entry')
+	flag := m.add_value(.argument, bit, 'flag', 0)
+	m.func_add_param(f, flag)
+	yes := m.get_or_add_const(bit, '1')
+	no := m.get_or_add_const(bit, '0')
+	a := m.get_or_add_const(byte, '1')
+	b := m.get_or_add_const(byte, '0')
+	zero := m.get_or_add_const(word, '0')
+	one := m.get_or_add_const(word, '1')
+	left := m.add_instr(.select, block, byte, [yes, a, b])
+	right := m.add_instr(.select, block, byte, [no, a, b])
+	same := m.add_instr(.select, block, word, [flag, zero, zero])
+	different := m.add_instr(.select, block, word, [flag, zero, one])
+	callee := m.add_value(.func_ref, word, 'consume', m.new_function('consume', word))
+	call := m.add_instr(.call, block, word, [callee, left, right, same, different])
+	constant_fold(mut m)
+	assert m.instrs[m.values[call].index].operands == [callee, a, b, zero, different]
 }

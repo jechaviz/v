@@ -155,3 +155,5 @@ fn main() {
 	assert decoded2 == header
 }
 ```
+
+Binary serialization supports nested dynamic arrays and array-valued maps.

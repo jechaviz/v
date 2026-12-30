@@ -130,7 +130,7 @@ fn assert_runtime_symbol_source_body(m &Module, name string, expected string) {
 fn test_runtime_replacements_preserve_selected_main_declarations() {
 	names := ['wyhash64', 'array_new', 'new_map', 'prealloc_malloc', 'check_fwrite', 'is_dir',
 		'bytestr', 'f32_to_str_l', 'normalize_path_in_builder', 'cpu_relax', 'tos2', 'int_str',
-		'v3_pthread_create', 'join_path', 'name_list']
+		'v_pthread_create_with_stack', 'join_path', 'name_list']
 	path := os.join_path(os.vtmp_dir(), 'ssa_runtime_user_symbols_${os.getpid()}.v')
 	defer { os.rm(path) or {} }
 	mut source := 'module main\n'
@@ -181,7 +181,7 @@ fn source_control() int { return new_map() + array_new() + join_path() + name_li
 			assert f.params.len == 0
 			assert f.typ == TypeID(0)
 			c_helpers++
-		} else if f.name == 'C.v3_pthread_create' {
+		} else if f.name == 'C.v_pthread_create_with_stack' {
 			assert !f.is_c_extern
 			assert f.params.len == 4
 			assert f.blocks.len > 0
@@ -222,9 +222,21 @@ fn source_control() int { return new_map() + array_new() + join_path() + name_li
 	}
 }
 
+fn test_native_float_string_replacements_only_skip_64_bit_builtins() {
+	mut m := Module.new()
+	b := Builder{ m: m }
+	for name in ['f32.strg', 'f64.strg'] {
+		m.target = TargetData{ ptr_size: 8 }
+		assert b.skip_source_fn_in_module(name, 'builtin')
+		assert !b.skip_source_fn_in_module(name, 'other')
+		m.target = TargetData{ ptr_size: 4 }
+		assert !b.skip_source_fn_in_module(name, 'builtin')
+	}
+}
+
 fn test_runtime_replacement_filters_respect_module_ownership() {
 	b := Builder{}
-	for name in ['wyhash64', 'panic', 'new_map', 'prealloc_malloc', 'bytestr', '__v3_array_eq_raw'] {
+	for name in ['wyhash64', 'panic', 'new_map', 'prealloc_malloc', 'bytestr', '__v_array_eq_raw'] {
 		assert b.skip_source_fn_in_module(name, 'builtin'), name
 		for module_name in ['', 'main', 'other', 'example.builtin'] {
 			assert !b.skip_source_fn_in_module(name, module_name), '${module_name}.${name}'
@@ -234,9 +246,13 @@ fn test_runtime_replacement_filters_respect_module_ownership() {
 		assert b.skip_source_fn_in_module(name, 'strings'), name
 		assert !b.skip_source_fn_in_module(name, 'example.strings'), name
 	}
-	for name in ['is_dir', 'check_fwrite', 'join_path_single'] {
+	for name in ['is_dir', 'check_fwrite'] {
 		assert b.skip_source_fn_in_module(name, 'os'), name
 		assert !b.skip_source_fn_in_module(name, 'example.os'), name
+	}
+	// The path functions keep their V implementation, which trims and normalizes.
+	for name in ['join_path_single', 'normalize_path_in_builder'] {
+		assert !b.skip_source_fn_in_module(name, 'os'), name
 	}
 	for name in ['f32_to_str_l', 'f64_to_str_l_with_dot'] {
 		assert b.skip_source_fn_in_module(name, 'strconv'), name
@@ -332,4 +348,99 @@ fn new_map() int { return new_map_data() }
 		}
 	}
 	assert runtime_map
+}
+
+fn test_linux_amd64_uses_linked_runtime_helpers_and_scalar_pthread_handles() {
+	mut p := parser.Parser.new(pref.new_preferences())
+	a := p.parse_text('linked_workers.v', 'module main
+@[typedef]
+struct C.pthread_t {}
+@[c_extern]
+fn C.v_pthread_zero() C.pthread_t
+@[c_extern]
+fn C.v_pthread_is_current(worker C.pthread_t) int
+@[c_extern]
+fn C.v_pthread_create_with_stack(worker &C.pthread_t, stack_size uint, start voidptr, arg voidptr) int
+fn C.v_bench_peak_rss_kb() i64
+fn C.v_modulecache_file_metadata(path &char, flags int, a &u64, b &u64, c &u64, d &u64, e &u64, f &u64, g &u64) int
+fn main() {
+	mut worker := C.v_pthread_zero()
+	C.v_pthread_is_current(worker)
+	C.v_pthread_create_with_stack(&worker, 0, unsafe { nil }, unsafe { nil })
+}
+')
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	mut tc := types.TypeChecker.new(a)
+	tc.collect(a)
+	tc.annotate_types()
+	assert tc.errors.len == 0, tc.errors.str()
+	m := build_with_options(a, map[string]bool{}, &tc, BuildOptions{
+		target:               TargetData{ os: 'linux', arch: 'amd64' }
+		use_native_c_sources: true
+	})
+	mut found := map[string]bool{}
+	for f in m.funcs {
+		name := f.name.trim_string_left('C.')
+		if name !in ['v_pthread_zero', 'v_pthread_is_current', 'v_pthread_create_with_stack',
+			'v_bench_peak_rss_kb', 'v_modulecache_file_metadata'] {
+			continue
+		}
+		assert f.is_c_extern, f.name
+		if name == 'v_pthread_zero' {
+			typ := f.typ
+			assert m.type_store.types[typ].kind == .int_t
+			assert m.type_size(typ) == 8
+		}
+		found[name] = true
+	}
+	assert found.len == 5, found.str()
+	// The real worker helper remains external, but an AMD64 worker request
+	// must take the synchronous fallback until the backend supports atomics.
+	mut sync_call := false
+	for f in m.funcs {
+		if f.name != 'main' {
+			continue
+		}
+		for block in f.blocks {
+			for id in m.blocks[block].instrs {
+				ins := m.instrs[m.values[id].index]
+				if ins.op == .call && m.values[ins.operands[0]].name == '__ssa_sync_worker_create' {
+					sync_call = true
+				}
+			}
+		}
+	}
+	assert sync_call
+	assert m.linked_c_externs['v_pthread_zero']
+	assert m.linked_c_externs['v_pthread_is_current']
+	assert 'v_bench_peak_rss_kb' !in m.linked_c_externs
+}
+
+fn test_native_targets_share_string_joins_and_map_probes() {
+	mut p := parser.Parser.new(pref.new_preferences())
+	a := p.parse_text('native_join.v', r'module main
+fn label(n int, element string) string {
+	return "[${n}]${element}"
+}
+fn main() {
+	println(label(4, "int"))
+}
+')
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	mut tc := types.TypeChecker.new(a)
+	tc.collect(a)
+	tc.annotate_types()
+	assert tc.errors.len == 0, tc.errors.str()
+	for arch in ['amd64', 'arm64'] {
+		m := build_with_options(a, map[string]bool{}, &tc, BuildOptions{ target: TargetData{ arch: arch, os: 'linux' } })
+		assert m.funcs.any(it.name == 'v_map_find_for_insert')
+		assert m.instrs.any(it.op == .inline_string_init)
+		mut joined := false
+		for ins in m.instrs {
+			if ins.op == .call && m.values[ins.operands[0]].name == 'v_string_join_4' {
+				joined = true
+			}
+		}
+		assert joined, arch
+	}
 }

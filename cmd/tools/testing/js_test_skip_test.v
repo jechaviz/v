@@ -30,4 +30,19 @@ fn test_session_skips_js_tests_without_an_explicit_skip_list() {
 		assert session.benchmark.nok == 0
 		assert session.benchmark.nskip == 1
 	}
+	// A session targeting the JS backend compiles JS tests instead of skipping
+	// them. The invalid source reaches the (missing) compiler, so the session
+	// fails with no skips.
+	mut js_session := TestSession{
+		files:        [source]
+		will_compile: true
+		vexe:         os.join_path(root, 'missing-compiler')
+		vroot:        os.dir(@VEXE)
+		vtmp_dir:     os.join_path(root, 'session_js')
+		vargs:        '-b js'
+		exec_mode:    .compile_and_run
+	}
+	js_session.test()
+	assert js_session.has_failures()
+	assert js_session.benchmark.nskip == 0
 }

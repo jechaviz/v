@@ -10,13 +10,15 @@ struct NoAllocFunction {
 
 struct NoAllocScan {
 mut:
-	tc        &TypeChecker = unsafe { nil }
-	functions map[string]NoAllocFunction
-	root      NoAllocFunction
-	strict    bool
-	lowered   bool
-	visited   map[int]bool
-	reported  map[string]bool
+	tc                 &TypeChecker = unsafe { nil }
+	functions          map[string]NoAllocFunction
+	root               NoAllocFunction
+	strict             bool
+	lowered            bool
+	require_allocator  bool
+	allocator_contexts map[string]bool
+	visited            map[int]bool
+	reported           map[string]bool
 }
 
 // has_noalloc_contracts reports whether allocation contracts need validation.
@@ -92,33 +94,7 @@ pub fn (mut tc TypeChecker) check_noalloc_contracts(lowered bool, unsupported_mo
 		tc:      &tc
 		lowered: lowered
 	}
-	mut declarations := []NoAllocFunction{}
-	for index, node in tc.a.nodes {
-		if node.kind !in [.fn_decl, .c_fn_decl] {
-			continue
-		}
-		file := tc.a.source_files[node.pos.id] or { continue }
-		raw_module := tc.a.specialized_fn_modules[index] or {
-			tc.file_modules[file.name] or { 'main' }
-		}
-		module_name := if raw_module == '' { 'main' } else { raw_module }
-		name := if noalloc_foreign(node) {
-			if node.value.starts_with('C.') { node.value } else { 'C.${node.value}' }
-		} else {
-			checker_qualified_fn_name(module_name, node.value)
-		}
-		decl := NoAllocFunction{
-			id:     flat.NodeId(index)
-			module: module_name
-			name:   name
-		}
-		declarations << decl
-		scan.functions[name] = decl
-		scan.functions['${module_name}\x01${node.value}'] = decl
-		if module_name == 'builtin' || noalloc_foreign(node) {
-			scan.functions[node.value] = decl
-		}
-	}
+	declarations := scan.index_functions()
 	for decl in declarations {
 		node := tc.a.node(decl.id)
 		if !roots[noalloc_position_key(*node)] || node.generic_params().len > 0 {
@@ -134,6 +110,37 @@ pub fn (mut tc TypeChecker) check_noalloc_contracts(lowered bool, unsupported_mo
 		}
 		scan.walk_function(decl, [decl.name], flat.empty_node)
 	}
+}
+
+fn (mut s NoAllocScan) index_functions() []NoAllocFunction {
+	mut declarations := []NoAllocFunction{}
+	for index, node in s.tc.a.nodes {
+		if node.kind !in [.fn_decl, .c_fn_decl] {
+			continue
+		}
+		file := s.tc.a.source_files[node.pos.id] or { continue }
+		raw_module := s.tc.a.specialized_fn_modules[index] or {
+			s.tc.file_modules[file.name] or { 'main' }
+		}
+		module_name := if raw_module == '' { 'main' } else { raw_module }
+		name := if noalloc_foreign(node) {
+			if node.value.starts_with('C.') { node.value } else { 'C.${node.value}' }
+		} else {
+			checker_qualified_fn_name(module_name, node.value)
+		}
+		decl := NoAllocFunction{
+			id:     flat.NodeId(index)
+			module: module_name
+			name:   name
+		}
+		declarations << decl
+		s.functions[name] = decl
+		s.functions['${module_name}\x01${node.value}'] = decl
+		if module_name == 'builtin' || noalloc_foreign(node) {
+			s.functions[node.value] = decl
+		}
+	}
+	return declarations
 }
 
 fn noalloc_position_key(node flat.Node) string {
@@ -154,7 +161,11 @@ fn (mut s NoAllocScan) report(id flat.NodeId, chain []string, anchor flat.NodeId
 	}
 	s.reported[key] = true
 	position := s.tc.node_position_string(id)
-	message := '@[noalloc] `${s.root.name}` may allocate: ${chain.join(' -> ')}: ${reason} (${position})'
+	message := if s.require_allocator {
+		'-explicit-alloc: `${s.root.name}` requires an allocator context: ${chain.join(' -> ')}: ${reason} (${position}); add @[allocator] to allocating functions and supply an allocator at the call boundary'
+	} else {
+		'@[noalloc] `${s.root.name}` may allocate: ${chain.join(' -> ')}: ${reason} (${position})'
+	}
 	at := if s.tc.valid_node_id(anchor) { anchor } else { id }
 	s.tc.record_transform_error(at, s.tc.a.node(at).pos, message)
 }
@@ -183,6 +194,11 @@ fn (s &NoAllocScan) function(name string, module_name string) ?NoAllocFunction {
 }
 
 fn (mut s NoAllocScan) walk_function(decl NoAllocFunction, chain []string, anchor flat.NodeId) {
+	if s.require_allocator && s.allocator_contexts[noalloc_position_key(*s.tc.a.node(decl.id))] {
+		// The callee selects its supplied allocator. Its argument expressions are
+		// still checked in the caller, before that selection takes effect.
+		return
+	}
 	if s.visited[int(decl.id)] {
 		return
 	}
@@ -334,17 +350,57 @@ fn (s &NoAllocScan) collect_locals(id flat.NodeId, mut bindings map[string]u32) 
 	}
 }
 
+// noalloc_const_type resolves a module-level constant's declared type, so a
+// `const tbl = [...]!` fixed array can be indexed inside an @[noalloc] function.
+fn (s &NoAllocScan) noalloc_const_type(node flat.Node) ?u32 {
+	if node.kind == .selector {
+		if node.children_count != 1 { return none }
+		base := s.tc.a.child_node(&node, 0)
+		if base.kind != .ident { return none }
+		if typ := s.tc.const_types['${base.value}.${node.value}'] { return typ.source_type_id() }
+		return none
+	}
+	if node.kind != .ident { return none }
+	if typ := s.tc.const_types[node.value] { return typ.source_type_id() }
+	qname := flat.source_type_name(s.tc.qualify_type_name(flat.source_type_id(node.value)))
+	if typ := s.tc.const_types[qname] { return typ.source_type_id() }
+	return none
+}
+
 fn (s &NoAllocScan) type_name(id flat.NodeId, parameters map[string]u32) u32 {
 	if typ := s.tc.expr_type(id) { return typ.source_type_id() }
 	node := s.tc.a.node(id)
-	if node.typ != 0 { return node.typ }
+	if node.typ != 0 && node.typ != flat.source_type_unknown { return node.typ }
 	if node.kind == .ident {
-		typ := parameters[node.value] or { flat.source_type_unknown }
-		return if typ == 0 { flat.source_type_unknown } else { typ }
+		if typ := parameters[node.value] {
+			return if typ == 0 { flat.source_type_unknown } else { typ }
+		}
+		if typ := s.noalloc_const_type(node) { return typ }
+		return flat.source_type_unknown
 	}
 	if node.kind == .selector && node.value in ['len', 'cap'] { return flat.source_type_int }
+	if node.kind == .selector {
+		if typ := s.noalloc_const_type(node) { return typ }
+	}
 	if node.kind in [.struct_init, .cast_expr] && node.source_value_id() != 0 {
 		return node.source_value_id()
+	}
+	// An operator expression the checker recorded no type for: a comparison or
+	// a logical operation is a bool, and any other operator has the type its
+	// two operands share, so `a * b + c` is known by `a * b`. A number literal
+	// takes the type of the other operand (`2 * m` is an `m`). Operands of
+	// two different types stay unknown.
+	if node.kind == .infix && node.children_count >= 2 {
+		if node.op in [.eq, .ne, .lt, .gt, .le, .ge, .logical_and, .logical_or] {
+			return flat.source_type_bool
+		}
+		left_id := s.tc.a.child(node, 0)
+		right_id := s.tc.a.child(node, 1)
+		left := s.type_name(left_id, parameters)
+		right := s.type_name(right_id, parameters)
+		if s.tc.a.node(left_id).kind in [.int_literal, .float_literal] { return right }
+		if s.tc.a.node(right_id).kind in [.int_literal, .float_literal] { return left }
+		return if left == right { left } else { flat.source_type_unknown }
 	}
 	if node.kind in [.paren, .prefix, .postfix] && node.children_count > 0 {
 		child_id := s.tc.a.child(node, 0)
@@ -392,6 +448,44 @@ fn (s &NoAllocScan) terminal(id flat.NodeId, decl NoAllocFunction) bool {
 		}
 	}
 	return false
+}
+
+// Taking a field address through a pointer or indexing a dynamic array
+// borrows existing storage. The address of the array header is still local.
+fn (s &NoAllocScan) address_is_borrowed(id flat.NodeId, parameters map[string]u32, mutable_arrays map[string]bool) bool {
+	node := s.tc.a.node(s.tc.unwrap_paren_expr_id(id))
+	if node.kind == .ident {
+		return mutable_arrays[node.value]
+	}
+	if node.kind !in [.index, .selector] || node.children_count == 0 {
+		return false
+	}
+	base_id := s.tc.a.child(node, 0)
+	base := unalias_type(s.tc.parse_type(s.type_name(base_id, parameters)))
+	if base is Pointer || (node.kind == .index && base is Array) {
+		return true
+	}
+	return s.address_is_borrowed(base_id, parameters, mutable_arrays)
+}
+
+// The atomic compare-exchange primitives read and may update the expected
+// value during the call. They never retain its address. Restrict this to
+// declarations shipped with stdatomic so a matching user symbol cannot opt in.
+fn (s &NoAllocScan) atomic_borrows_expected(target NoAllocFunction) bool {
+	if target.name !in ['C.atomic_compare_exchange_strong_byte', 'C.atomic_compare_exchange_weak_byte',
+		'C.atomic_compare_exchange_strong_u16', 'C.atomic_compare_exchange_weak_u16',
+		'C.atomic_compare_exchange_strong_u32', 'C.atomic_compare_exchange_weak_u32',
+		'C.atomic_compare_exchange_strong_u64', 'C.atomic_compare_exchange_weak_u64',
+		'C.atomic_compare_exchange_strong_ptr', 'C.atomic_compare_exchange_weak_ptr'] {
+		return false
+	}
+	node := s.tc.a.node(target.id)
+	if node.kind != .c_fn_decl || s.tc.compiler_vroot == '' {
+		return false
+	}
+	file := s.tc.a.source_files[node.pos.id] or { return false }
+	return file.name.replace('\\', '/') == s.tc.compiler_vroot.replace('\\', '/').trim_right('/') +
+		'/vlib/sync/stdatomic/1.declarations.c.v'
 }
 
 fn (s &NoAllocScan) array_parameter(id flat.NodeId, mutable_arrays map[string]bool) bool {
@@ -605,6 +699,7 @@ fn (mut s NoAllocScan) walk(id flat.NodeId, decl NoAllocFunction, chain []string
 	node := s.tc.a.node(id)
 	mut reason := ''
 	mut buffer_growth := false
+	mut borrows_expected := false
 	match node.kind {
 		.string_interp { reason = 'string interpolation allocates' }
 		.map_init { reason = 'map initialization allocates' }
@@ -653,8 +748,7 @@ fn (mut s NoAllocScan) walk(id flat.NodeId, decl NoAllocFunction, chain []string
 				reason = 'channel receive cannot be proven nonallocating'
 			}
 			if node.op == .amp && node.children_count > 0 && !borrowed_address {
-				child := s.tc.a.child_node(node, 0)
-				if child.kind != .ident || !mutable_arrays[child.value] {
+				if !s.address_is_borrowed(s.tc.a.child(node, 0), parameters, mutable_arrays) {
 					reason = 'taking a local address may move storage to the heap'
 				}
 			}
@@ -900,11 +994,18 @@ fn (mut s NoAllocScan) walk(id flat.NodeId, decl NoAllocFunction, chain []string
 					}
 				}
 			} else if target := s.function(name, decl.module) {
+				borrows_expected = node.children_count == 4 && s.atomic_borrows_expected(target)
 				s.check_argument_storage(*node, target, chain, anchor, parameters)
 				mut next_chain := chain.clone()
 				next_chain << target.name
 				first_call := if s.tc.valid_node_id(anchor) { anchor } else { id }
 				s.walk_function(target, next_chain, first_call)
+			} else if s.require_allocator && s.lowered && callee.kind == .ident
+				&& callee.value == '__v_closure_current_data' && node.children_count == 1
+				&& node.pos.end == 0 {
+				// A lifted closure reads its existing capture pointer. The allocation
+				// belongs to closure creation, which is checked at its original site.
+				return
 			} else {
 				reason = 'call to `${name}` has no analyzable function body or C contract'
 			}
@@ -922,7 +1023,7 @@ fn (mut s NoAllocScan) walk(id flat.NodeId, decl NoAllocFunction, chain []string
 			// array_push copies its item before returning. Its synthesized address
 			// borrows the item; the original item expression is still traversed.
 			s.walk(s.tc.a.child(node, i), decl, chain, anchor, parameters, mutable_arrays, false,
-				s.lowered && buffer_growth && i > 1)
+				(s.lowered && buffer_growth && i > 1) || (borrows_expected && i == 2))
 		}
 	}
 }

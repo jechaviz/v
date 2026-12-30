@@ -18,14 +18,28 @@ fn golden_path(name string, ext string) string {
 }
 
 fn check_golden(name string) ! {
+	check_golden_as(name, name)!
+}
+
+// check_golden_as decodes name.jpg and compares it against expected's golden
+// files. It lets cases that must decode identically share one golden copy.
+fn check_golden_as(name string, expected string) ! {
 	jpg := os.read_bytes(golden_path(name, 'jpg')) or {
 		return error('missing fixture ${name}.jpg')
 	}
-	want := os.read_bytes(golden_path(name, 'rgba')) or {
-		return error('missing golden ${name}.rgba')
+	defer {
+		// The fixture read owns the compressed input.
+		unsafe { jpg.free() }
 	}
-	txt := os.read_file(golden_path(name, 'txt')) or {
-		return error('missing meta ${name}.txt')
+	want := os.read_bytes(golden_path(expected, 'rgba')) or {
+		return error('missing golden ${expected}.rgba')
+	}
+	defer {
+		// The reference pixels belong to this comparison.
+		unsafe { want.free() }
+	}
+	txt := os.read_file(golden_path(expected, 'txt')) or {
+		return error('missing meta ${expected}.txt')
 	}
 	parts := txt.trim_space().split(' ')
 	w := parts[0].int()
@@ -33,11 +47,18 @@ fn check_golden(name string) ! {
 	got := decode(jpg) or {
 		return error('decode failed for ${name}: ${err}')
 	}
+	defer {
+		// The decoder returns a pixel buffer owned by this comparison.
+		unsafe { got.rgba.free() }
+	}
 	if got.width != w || got.height != h {
 		return error('${name}: size mismatch got ${got.width}x${got.height} want ${w}x${h}')
 	}
 	if got.rgba.len != want.len {
 		return error('${name}: len mismatch got ${got.rgba.len} want ${want.len}')
+	}
+	if got.rgba == want {
+		return
 	}
 	for i in 0 .. want.len {
 		if got.rgba[i] != want[i] {
@@ -75,7 +96,8 @@ fn test_arith_seq() ! {
 }
 
 fn test_arith_prog() ! {
-	check_golden('arith_prog')!
+	// arith_prog decodes to exactly the same pixels as arith_seq.
+	check_golden_as('arith_prog', 'arith_seq')!
 }
 
 fn test_cmyk() ! {
@@ -308,4 +330,170 @@ fn test_malformed_truncated_sof() ! {
 		u8(0x0D),
 		u8(0x08),
 	])!
+}
+
+// find_marker returns the offset of the FF byte of a FF<marker> segment,
+// or -1 when absent. Used to patch header fields of fixture files.
+fn find_marker(data []u8, marker u8) int {
+	mut i := 0
+	for i + 1 < data.len {
+		if data[i] == 0xFF && data[i + 1] == marker {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+fn test_malformed_bad_quant_idx() ! {
+	// SOF0 component entry with Tq=4 (q_tables has 4 entries, 0..3)
+	data := os.read_bytes(golden_path('gray', 'jpg')) or {
+		return error('missing fixture gray.jpg')
+	}
+	sof := find_marker(data, 0xC0)
+	if sof < 0 {
+		return error('SOF0 not found in gray.jpg')
+	}
+	mut patched := data.clone()
+	patched[sof + 12] = 4
+	expect_fail('bad_quant_idx', patched)!
+}
+
+fn test_malformed_bad_huffman_table() ! {
+	// SOS component entry with table byte 0x44 (DC=4, AC=4; only 0..3 exist)
+	data := os.read_bytes(golden_path('gray', 'jpg')) or {
+		return error('missing fixture gray.jpg')
+	}
+	sos := find_marker(data, 0xDA)
+	if sos < 0 {
+		return error('SOS not found in gray.jpg')
+	}
+	mut patched := data.clone()
+	patched[sos + 6] = 0x44
+	expect_fail('bad_huffman_table', patched)!
+}
+
+fn test_malformed_bad_spectral_end() ! {
+	// Progressive refinement scan (Ah != 0) with Se=0xFF (max is 63)
+	data := os.read_bytes(golden_path('prog_gray', 'jpg')) or {
+		return error('missing fixture prog_gray.jpg')
+	}
+	mut patched := data.clone()
+	mut i := 0
+	mut found := false
+	for i + 1 < data.len {
+		if data[i] == 0xFF && data[i + 1] == 0xDA {
+			ns := int(data[i + 4])
+			se_off := i + 5 + 2 * ns + 1
+			ah := (data[se_off + 1] >> 4) & 0x0F
+			if ah != 0 {
+				patched[se_off] = 0xFF
+				found = true
+				break
+			}
+		}
+		i++
+	}
+	if !found {
+		return error('no refinement SOS found in prog_gray.jpg')
+	}
+	expect_fail('bad_spectral_end', patched)!
+}
+
+fn test_malformed_zero_scan_components() ! {
+	// SOS header with Ns=0 (T.81 requires 1..4 components)
+	data := os.read_bytes(golden_path('gray', 'jpg')) or {
+		return error('missing fixture gray.jpg')
+	}
+	sos := find_marker(data, 0xDA)
+	if sos < 0 {
+		return error('SOS not found in gray.jpg')
+	}
+	mut patched := data[..sos].clone()
+	patched << [u8(0xFF), u8(0xDA), u8(0x00), u8(0x06), u8(0x00), u8(0x00), u8(0x3F), u8(0x00),
+		u8(0xFF), u8(0xD9)]
+	expect_fail('zero_scan_components', patched)!
+}
+
+fn check_rgb_plane(name string) ! {
+	data := os.read_bytes(golden_path(name, 'jpg')) or {
+		return error('missing fixture ${name}.jpg')
+	}
+	img := decode(data) or {
+		return error('decode failed for ${name}: ${err}')
+	}
+	assert img.width == 8 && img.height == 8, '${name}: ${img.width}x${img.height}'
+	// Planes carry literal R=200, G=100, B=50 and must not be YCbCr-converted.
+	for i in 0 .. img.width * img.height {
+		assert img.rgba[4 * i..4 * i + 4] == [u8(200), 100, 50, 255]
+	}
+}
+
+fn test_rgb_adobe_transform_zero() ! {
+	check_rgb_plane('rgb_adobe')!
+}
+
+fn test_rgb_component_ids() ! {
+	check_rgb_plane('rgb_ids')!
+}
+
+fn test_rgb_ids_do_not_override_adobe_transform() ! {
+	ids := os.read_bytes(golden_path('rgb_ids', 'jpg'))!
+	mut adobe := os.read_bytes(golden_path('rgb_adobe', 'jpg'))!
+	// Give both files the same explicit YCbCr transform.
+	adobe[17] = 1
+	mut combined := adobe[..18].clone()
+	combined << ids[2..]
+	assert decode(combined)!.rgba == decode(adobe)!.rgba
+}
+
+fn test_narrow_422_does_not_panic() ! {
+	for name in ['narrow_422', 'narrow_422_w2'] {
+		data := os.read_bytes(golden_path(name, 'jpg')) or {
+			return error('missing fixture ${name}.jpg')
+		}
+		img := decode(data) or {
+			return error('decode failed for ${name}: ${err}')
+		}
+		assert img.height == 8
+		assert img.width == if name == 'narrow_422' { 1 } else { 2 }
+		for i in 0 .. img.width * img.height {
+			assert img.rgba[4 * i..4 * i + 4] == [u8(128), 128, 128, 255]
+		}
+	}
+}
+
+fn test_first_component_undersampled() ! {
+	data := os.read_bytes(golden_path('chroma_full', 'jpg')) or {
+		return error('missing fixture chroma_full.jpg')
+	}
+	img := decode(data) or {
+		return error('decode failed for chroma_full: ${err}')
+	}
+	assert img.width == 16 && img.height == 8
+	// Chroma is neutral, so output tracks the Y plane: top half 50,
+	// bottom half 200. Reading the undersampled Y plane at full width
+	// would shift rows and leak the bottom half into the top.
+	assert img.rgba[0..4] == [u8(50), 50, 50, 255], '${img.rgba[0..4]}'
+	assert img.rgba[6 * 16 * 4..6 * 16 * 4 + 4] == [u8(200), 200, 200, 255]
+	// Right edge of row 3: reading the undersampled Y plane at full
+	// width would spill into row 4 (value 200) here.
+	assert img.rgba[(3 * 16 + 15) * 4..(3 * 16 + 15) * 4 + 4] == [u8(50), 50, 50, 255], '${img.rgba[(3 * 16 + 15) * 4..(3 * 16 + 15) * 4 + 4]}'
+}
+
+fn test_fractional_first_component_sampling() ! {
+	data := os.read_bytes(golden_path('narrow_422', 'jpg'))!
+	// This fixture ends with four neutral blocks (3 bytes) and EOI.
+	// Double the blocks to make one 24x8 MCU with factors 2:3:3.
+	mut wide := data[..data.len - 2].clone()
+	wide << data[data.len - 5..]
+	wide[79] = 24
+	wide[82] = 0x21
+	wide[85] = 0x31
+	wide[88] = 0x31
+	img := decode(wide)!
+	assert img.width == 24 && img.height == 8
+	for i in 0 .. img.width * img.height {
+		assert img.rgba[4 * i..4 * i + 4] == [u8(128), 128, 128, 255]
+	}
 }

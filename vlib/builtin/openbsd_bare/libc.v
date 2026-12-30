@@ -102,7 +102,7 @@ fn memcmp(const_a voidptr, const_b voidptr, n uint) int {
 	for i in 0 .. int(n) {
 		if unsafe { a_[i] != b_[i] } {
 			unsafe {
-				return a_[i] - b_[i]
+				return int(a_[i]) - int(b_[i])
 			}
 		}
 	}
@@ -168,9 +168,11 @@ fn __exit(code int) {
 	sys_exit(code)
 }
 
+// __qsort sorts with the heapsort in bare_qsort_d_freestanding.c.v, which every
+// non-Linux bare runtime shares.
 @[export: 'qsort']
 fn __qsort(base voidptr, nmemb uint, size uint, sort_cb C.qsort_callback_func) {
-	panic('qsort() is not yet implemented in `-freestanding`')
+	bare_qsort(base, nmemb, size, sort_cb)
 }
 
 fn sys_read(fd i64, buf &u8, count u64) (i64, VlibcErrno) {

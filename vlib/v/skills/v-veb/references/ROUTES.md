@@ -7,7 +7,7 @@
 
 ```v ignore
 @[get]                                  // GET /
-@['/users']                             // any method, /users
+@['/users']                             // GET /users: no method means GET
 @['/users/:id']                         // one segment
 @['/files/:path...']                    // the rest of the path
 @['/upload'; post]                      // a method and a path
@@ -41,7 +41,9 @@ app.Middleware.route_use('/admin/:path...', handler: check_auth)
 
 ## Method attributes
 
-The full set: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`.
+The usual ones: `get`, `post`, `put`, `patch`, `delete`, `head`, `options`;
+`connect` and `trace` are accepted too. A route can list several, as in
+`@['/items/:id'; get; delete]`.
 
 A method plus a path, for the cases where the default path is wrong:
 
@@ -49,6 +51,45 @@ A method plus a path, for the cases where the default path is wrong:
 @['/upload'; post]
 pub fn (mut app App) upload(mut ctx Context) veb.Result { ... }
 ```
+
+## Exposing a route as an MCP tool
+
+`@[McpTool(...)]` marks a route handler as an MCP tool. The route keeps
+serving HTTP; `veb.register_mcp_tools` additionally exposes it as a tool on
+an `mcp.Server`. The tool name defaults to the handler name, the description
+to the positional value, and the input schema to one required property per
+non-context handler parameter. Only handlers returning `veb.Result` or
+`!veb.Result` are registered; a marked handler with another return type is a
+registration error.
+
+```v ignore
+@['/users/:id'; get; McpTool('Fetch a user by id', name: 'get_user')]
+pub fn (mut app App) user(mut ctx Context, id string) veb.Result {
+	return ctx.json(User{id: id})
+}
+```
+
+Register every marked handler before serving MCP:
+
+```v ignore
+mut server := mcp.new_server(name: 'shop', version: '1.0.0')
+veb.register_mcp_tools[App, Context](mut server, app)!
+```
+
+Supply each required argument by name with the JSON type shown in the schema.
+For example, the `id` above is a string.
+
+```v
+import mcp
+
+fn fetch_user(mut client mcp.Client) !mcp.ToolResult {
+	return client.call_tool('get_user', '{"id":"42"}')
+}
+```
+
+The tool handler is invoked directly with a zero-value context and the
+`tools/call` arguments bound by parameter name, so veb middleware does not
+run. A handler response with status >= 400 is reported as `isError`.
 
 ## The handler signature
 
@@ -63,6 +104,8 @@ pub fn (app &App) name(mut ctx Context) veb.Result      // read-only app
 - `mut ctx Context` is the request. `ctx` is per-request, so anything on it needs
   no lock.
 - Return `veb.Result`, which is what the `ctx` helpers return.
+- It may return `!veb.Result`: a returned error becomes a JSON envelope through
+  `ctx.error_with`, with status 500 unless the handler set one already.
 
 Path parameters go after `ctx`. Getting this wrong is a compile error, not a
 runtime one.
@@ -103,13 +146,14 @@ pub fn (mut app App) show(mut ctx Context, id string) veb.Result {
 }
 ```
 
-Note that the struct needs `pub` fields for `json` to see them. A field that must
-not be serialised is left out of the struct rather than filtered afterwards.
+`ctx.json` encodes every field, `pub` or not. Mark a field that must not be
+serialised with `@[skip]`, or `@[json: '-']`.
 
 ## Templates
 
-`$veb.html()` renders the `templates/` directory; the argument names one file.
-`$tmpl` renders a string, which is how a page is composed into a layout:
+`$veb.html()` renders the template named after the handler, found next to the
+source file or under `templates/`; an argument names the file instead. `$tmpl`
+renders a string, which is how a page is composed into a layout:
 
 ```v ignore
 @['/']
@@ -119,6 +163,9 @@ pub fn (app &App) index(mut ctx Context) veb.Result {
 	return ctx.html(base)
 }
 ```
+
+Inside a template interpolation, a brace in a rune literal belongs to the literal.
+For example, `` ${'abc'.contains_u8(`{`)} `` renders `false`.
 
 Live reload is enabled by compiling with `-d veb_livereload` (for example
 `v watch -d veb_livereload run .`). It applies to every HTML response that ends
@@ -130,7 +177,7 @@ with `</html>`, from `$veb.html()` and `ctx.html()` alike.
 // Query string: /search?q=hello&n=3
 q := ctx.query['q'] or { '' }
 
-// Form body, for a POST
+// Form body, for a POST, PUT or PATCH
 name := ctx.form['name'] or { '' }
 
 // Uploaded files, for a multipart POST
@@ -167,8 +214,7 @@ pub fn (mut app App) show(mut ctx Context, id string) veb.Result {
 
 ## Before_request
 
-For something that must run on every request, a `before_request` method on
-`Context` is the hook:
+Use `before_request` on the context for setup on each routed request.
 
 ```v ignore
 struct Context {
@@ -182,7 +228,7 @@ pub fn (ctx &Context) before_request() {
 }
 ```
 
-Keep it cheap. It runs on every request, and anything slow there is a slow server.
+Keep setup cheap. See [request cleanup](MIDDLEWARE.md#request-cleanup) for the matching hook.
 Middleware is usually the better home for anything non-trivial.
 
 ## Validation
@@ -193,6 +239,8 @@ v fmt -verify path/to/veb_app.v
 v run path/to/main.v
 ```
 
-`-check` catches a malformed handler signature and a path parameter that does not
-match the attribute, which are the two mistakes that are otherwise only visible as
-404s.
+`-check` catches handler signature type errors, such as a context that does not
+embed `veb.Context` or a parameter the string route arguments cannot fill. A route
+attribute on a method that does not return `veb.Result` fails at startup, and a
+path parameter count mismatch only prints `[veb] warning: uneven parameters count`
+when the route is requested.

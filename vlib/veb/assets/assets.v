@@ -87,7 +87,7 @@ pub fn (am AssetManager) get_assets(asset_type AssetType) []Asset {
 	}
 }
 
-// add an asset to the asset manager
+// add registers an asset or replaces the same type and include name in place.
 pub fn (mut am AssetManager) add(asset_type AssetType, file_path string, include_name string) ! {
 	if asset_type == .all {
 		return error('cannot minify asset of type "all"')
@@ -102,17 +102,7 @@ pub fn (mut am AssetManager) add(asset_type AssetType, file_path string, include
 
 	if am.minify {
 		// minify and cache file if it was modified
-		output_path, is_cached := am.minify_and_cache(asset_type, real_path, last_modified_unix,
-			include_name)!
-
-		if is_cached == false && am.exists(asset_type, include_name) {
-			// file was not modified between the last call to `add`
-			// and the file was already in the asset manager, so we don't need to
-			// add it again
-			return
-		}
-
-		real_path = output_path
+		real_path = am.minify_and_cache(asset_type, file_path, last_modified_unix)!
 	}
 
 	asset := Asset{
@@ -123,13 +113,23 @@ pub fn (mut am AssetManager) add(asset_type AssetType, file_path string, include
 	}
 
 	match asset_type {
-		.css { am.css << asset }
-		.js { am.js << asset }
+		.css { add_asset(mut am.css, asset) }
+		.js { add_asset(mut am.js, asset) }
 		else {}
 	}
 }
 
-fn (mut am AssetManager) minify_and_cache(asset_type AssetType, file_path string, last_modified i64, include_name string) !(string, bool) {
+fn add_asset(mut items []Asset, asset Asset) {
+	for i, item in items {
+		if item.include_name == asset.include_name {
+			items[i] = asset
+			return
+		}
+	}
+	items << asset
+}
+
+fn (mut am AssetManager) minify_and_cache(asset_type AssetType, file_path string, last_modified i64) !string {
 	if asset_type == .all {
 		return error('cannot minify asset of type "all"')
 	}
@@ -148,7 +148,7 @@ fn (mut am AssetManager) minify_and_cache(asset_type AssetType, file_path string
 		// the output path already exists, this means that the file has
 		// been minifed and cached before and hasn't changed in the meantime
 		am.cached_file_names << output_file
-		return output_path, false
+		return output_path
 	} else {
 		// check if the file has been minified before, but is modified.
 		// if that's the case we remove the old cached file
@@ -171,7 +171,7 @@ fn (mut am AssetManager) minify_and_cache(asset_type AssetType, file_path string
 	os.write_file(output_path, minified)!
 
 	am.cached_file_names << output_file
-	return output_path, true
+	return output_path
 }
 
 fn (mut am AssetManager) get_cache_key(file_path string, last_modified i64) string {
@@ -299,8 +299,59 @@ pub fn minify_css(css string) string {
 	return sb.str()
 }
 
+// js_before_line_comment returns the code part of one JS line: a `//` comment
+// marker outside a quoted string or a `/* ... */` block comment ends it, so a
+// joined line cannot be swallowed by the comment of the line before it.
+// `in_block_start` and `in_template_start` say whether a block comment or a
+// template literal is open at the start of the line; the second and third
+// return values say whether one is still open at its end. Block comments
+// themselves are kept. Regex literals and `${}` inside template literals are
+// not distinguished.
+fn js_before_line_comment(line string, in_block_start bool, in_template_start bool) (string, bool, bool) {
+	mut in_block := in_block_start
+	mut quote := if in_template_start { u8(`\``) } else { u8(0) }
+	mut i := 0
+	for i < line.len {
+		c := line[i]
+		if in_block {
+			if c == `*` && i + 1 < line.len && line[i + 1] == `/` {
+				in_block = false
+				i += 2
+				continue
+			}
+		} else if quote != 0 {
+			if c == `\\` {
+				// Skip the escaped character, which may be the closing quote.
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+		} else if c == `\\` {
+			// Skip an escaped character outside a string too, e.g. `\/` in a
+			// regex literal, so `/^https?:\/\//` does not start a comment.
+			i += 2
+			continue
+		} else if c == `'` || c == `"` || c == `\`` {
+			quote = c
+		} else if c == `/` && i + 1 < line.len && line[i + 1] == `*` {
+			// A `//` inside a block comment, e.g. a URL in a licence banner,
+			// must not cut the line before the closing `*/`.
+			in_block = true
+			i += 2
+			continue
+		} else if c == `/` && i + 1 < line.len && line[i + 1] == `/` {
+			return line[..i], false, false
+		}
+		i++
+	}
+	return line, in_block, quote == `\``
+}
+
 // TODO: implement proper minification
-// minify_js joins non-empty trimmed lines without trailing whitespace.
+// minify_js removes blank lines and line comments while preserving line breaks
+// for automatic semicolon insertion and whitespace inside template literals.
 @[manualfree]
 pub fn minify_js(js string) string {
 	mut lines := js.split('\n')
@@ -310,14 +361,28 @@ pub fn minify_js(js string) string {
 		unsafe { sb.free() }
 	}
 
+	mut in_block_comment := false
+	mut in_template := false
 	for line in lines {
-		trimmed := line.trim_space()
-		if trimmed != '' {
+		code, still_in_block, still_in_template := js_before_line_comment(line, in_block_comment,
+			in_template)
+		in_block_comment = still_in_block
+		trimmed := if in_template && still_in_template {
+			code
+		} else if in_template {
+			code.trim_space_right()
+		} else if still_in_template {
+			code.trim_space_left()
+		} else {
+			code.trim_space()
+		}
+		if in_template || trimmed != '' {
 			if sb.len > 0 {
-				sb.write_u8(` `)
+				sb.write_u8(`\n`)
 			}
 			sb.write_string(trimmed)
 		}
+		in_template = still_in_template
 	}
 
 	return sb.str()

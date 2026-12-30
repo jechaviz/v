@@ -13,9 +13,16 @@ With `ui_mode: true`, call `context.refresh_ui()` to request a redraw. The C bac
 requests from any thread and preserves requests made while a frame is being drawn. Drawing and
 the trailing frames after a refresh are handled by the frame thread.
 
+On JavaScript canvases, `draw_text` applies both alignments at the supplied coordinates.
+The default CSS family is `sans-serif`, and `mono: true` selects `monospace`.
+
 Text drawing temporarily selects the font shader and restores the previously selected render
 pipeline afterward, including for translucent text. On Android, resizing or rotating the window
 recomputes `Context.scale` to fit the configured design dimensions to the new framebuffer.
+
+Use `ft.add_font_file(path)` to load a font before drawing text with `TextCfg.family` set to
+that path. It returns the font ID or `none` if loading fails. Reusing the same path keeps the
+same ID and any fallback fonts added to `ft.font_sets[id]` for the lifetime of that `gg.FT`.
 
 Drawing coordinates use logical pixels. Configured line lengths, thicknesses, dash spacing,
 and ellipse radii scale with `Context.scale`, including rotated ellipses. A configured line

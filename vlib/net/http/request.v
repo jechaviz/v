@@ -5,6 +5,7 @@ module http
 
 import io
 import net
+import net.http.chunked
 import net.urllib
 import rand
 import strings
@@ -30,12 +31,12 @@ pub type RequestProgressBodyFn = fn (request &Request, chunk []u8, body_read_so_
 
 pub type RequestFinishFn = fn (request &Request, final_size u64) !
 
-// RequestBodyLimitError is returned when a declared Content-Length exceeds the configured limit.
+// RequestBodyLimitError is returned when a request body exceeds the configured limit.
 pub struct RequestBodyLimitError {
 	Error
 }
 
-// msg returns why a declared request body exceeds the configured limit.
+// msg returns why a request body exceeds the configured limit.
 pub fn (_ RequestBodyLimitError) msg() string {
 	return 'request body exceeds the configured limit'
 }
@@ -93,26 +94,25 @@ pub mut:
 	remote_addr string
 	user_ptr    voidptr
 	proxy       &HttpProxy = unsafe { nil }
-	// NOT implemented for ssl connections
-	// time = -1 for no timeout
+	// Read and write timeouts are independent on HTTP and HTTPS connections.
 	read_timeout  i64 = 30 * time.second
 	write_timeout i64 = 30 * time.second
 
 	validate                 bool = true // abort on an invalid certificate; false skips it, except HTTP/3 which always verifies
-	verify                   string
+	verify                   string // the path to a rootca.pem file, containing trusted CA certificate(s); when empty and validate is true, the OS trust store is used (with an opt-in net.mbedtls.fallback as a last resort)
 	cert                     string
 	cert_key                 string
 	in_memory_verification   bool // if true, verify, cert, and cert_key are read from memory, not from a file
 	allow_redirect           bool = true // whether to allow redirect
-	max_retries              int  = 5    // maximum number of retries required when an underlying socket error occurs
+	max_retries              int  = 5    // outer attempt limit, including the initial attempt; 0 makes one attempt without retrying
 	enable_http2             bool // opt in to HTTP/2 for HTTPS: advertise ALPN `h2, http/1.1` and use HTTP/2 if selected. HTTP/1.1 is the default. Ignored for plain http://. Progress callbacks and receive limits work on HTTP/2; on_progress fires per DATA frame payload.
-	enable_http3             bool // when true and the URL is https, use HTTP/3 (QUIC over UDP) for this request instead of the TCP-based HTTP/1.1/2 path. **Requires building with `-d http3`**: the QUIC/TLS/QPACK stack is compiled only on demand so ordinary net.http and veb builds do not pay its compile-time cost -- without the flag, an enable_http3 request fails fast with a "not compiled in" error. Opt-in only (default false) and, unlike enable_http2, never automatically probed: UDP has no fast-fail signal the way a closed TCP port does, so there is no automatic fallback to HTTP/1.1/2 if the h3 attempt fails or times out -- that decision is the caller's. Ignored for plain http://. req.cert/req.cert_key (mutual TLS) are not supported by this v1 HTTP/3 client; setting either alongside enable_http3 fails the request immediately rather than silently ignoring them. req.validate is also not honorable yet: net.quic's client TLS stack has no skip-verification mode at all (v1 limitation, unlike the h1/h2 ssl.SSLConn path), so certificate validation is always enforced regardless of this flag. **req.verify is effectively REQUIRED for HTTP/3 today**: net.quic's TLS 1.3 stack has no OS/default trust-store fallback of any kind (unlike the h1/h2 ssl.SSLConn path, which uses the platform's own trust store when req.verify is empty) -- leaving req.verify unset means every h3 request fails certificate verification against every real server, since there are no trust anchors to validate against at all. on_progress / on_progress_body / stop_copying_limit / stop_receiving_limit are not honored on the HTTP/3 path (see H3ClientRequest's own scope note).
+	enable_http3             bool // when true and the URL is https, use HTTP/3 (QUIC over UDP) for this request instead of the TCP-based HTTP/1.1/2 path. **Requires building with `-d http3`**: the QUIC/TLS/QPACK stack is compiled only on demand so ordinary net.http and veb builds do not pay its compile-time cost -- without the flag, an enable_http3 request fails fast with a "not compiled in" error. Opt-in only (default false) and, unlike enable_http2, never automatically probed: UDP has no fast-fail signal the way a closed TCP port does, so there is no automatic fallback to HTTP/1.1/2 if the h3 attempt fails or times out -- that decision is the caller's. Ignored for plain http://. req.cert/req.cert_key (mutual TLS) are not supported by this v1 HTTP/3 client; setting either alongside enable_http3 fails the request immediately rather than silently ignoring them. req.validate is also not honorable yet: net.quic's client TLS stack has no skip-verification mode at all (v1 limitation, unlike the h1/h2 ssl.SSLConn path), so certificate validation is always enforced regardless of this flag. **req.verify is optional for HTTP/3**: when it is empty, net.quic uses the OS CA trust store; if the OS has no trust store, the request fails unless the application installed the opt-in `net.mbedtls.fallback` bundle. An explicitly configured but empty CA file is rejected. Progress callbacks and receive limits apply per DATA chunk on HTTP/3.
 	disable_connection_reuse bool // opt out of the shared connection pool: open a fresh connection for this request, send `Connection: close`, and close the connection after the response (the pre-pooling behavior)
 	// callbacks to allow custom reporting code to run, while the request is running, and to implement streaming
-	on_redirect      RequestRedirectFn     = unsafe { nil }
-	on_progress      RequestProgressFn     = unsafe { nil }
-	on_progress_body RequestProgressBodyFn = unsafe { nil }
-	on_finish        RequestFinishFn       = unsafe { nil }
+	on_redirect      RequestRedirectFn     = nil
+	on_progress      RequestProgressFn     = nil
+	on_progress_body RequestProgressBodyFn = nil
+	on_finish        RequestFinishFn       = nil
 
 	stop_copying_limit           i64 = -1 // positive limits cap body bytes copied to the response. Progress callbacks continue until the full response is read
 	stop_receiving_limit         i64 = -1 // after this many bytes are received, break out of the loop that reads the response, effectively stopping the request early. No more on_progress callbacks will be fired. The on_finish callback will fire.
@@ -362,7 +362,7 @@ pub fn (req &Request) do() !Response {
 				return error('http.request.do: invalid URL in redirect "${redirect_url}"')
 			}
 		}
-		if req.on_redirect != unsafe { nil } {
+		if req.on_redirect != nil {
 			req.on_redirect(req, nredirects, redirect_url)!
 		}
 		if !same_origin(rurl, qrurl) {
@@ -450,15 +450,15 @@ fn (req &Request) method_and_url_to_response(method Method, url urllib.URL, data
 			nport = 443
 		}
 	}
-	// println('fetch ${method}, ${scheme}, ${host_name}, ${nport}, ${path} ')
-	if req.proxy == unsafe { nil } && !req.disable_connection_reuse
+	attempts := if req.max_retries > 1 { req.max_retries } else { 1 }
+	if req.proxy == nil && !req.disable_connection_reuse
 		&& (scheme == 'http' || scheme == 'https') {
 		// Default path: route through the shared connection-pooling Transport,
 		// which reuses keep-alive connections across requests to the same origin.
 		mut transport := default_transport()
-		for i in 0 .. req.max_retries {
+		for i in 0 .. attempts {
 			res := transport.round_trip(req, method, scheme, host_name, nport, path, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == attempts - 1 || is_no_need_retry(err) {
 					return err
 				}
 				continue
@@ -467,32 +467,35 @@ fn (req &Request) method_and_url_to_response(method Method, url urllib.URL, data
 		}
 		return error('http.request.method_and_url_to_response: exhausted retries')
 	}
-	if scheme == 'https' && req.proxy == unsafe { nil } {
+	// Unlike the pooled transport, these paths do not distinguish pre-send
+	// errors from failures after the request may have reached the server.
+	unpooled_attempts := if transport_is_idempotent(method) { attempts } else { 1 }
+	if scheme == 'https' && req.proxy == nil {
 		// println('ssl_do( ${nport}, ${method}, ${host_name}, ${path} )')
-		for i in 0 .. req.max_retries {
+		for i in 0 .. unpooled_attempts {
 			res := req.ssl_do(nport, method, host_name, path, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == unpooled_attempts - 1 || is_no_need_retry(err) {
 					return err
 				}
 				continue
 			}
 			return res
 		}
-	} else if scheme == 'http' && req.proxy == unsafe { nil } {
+	} else if scheme == 'http' && req.proxy == nil {
 		// println('http_do( ${nport}, ${method}, ${host_name}, ${path} )')
-		for i in 0 .. req.max_retries {
+		for i in 0 .. unpooled_attempts {
 			res := req.http_do('${host_name}:${nport}', method, path, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == unpooled_attempts - 1 || is_no_need_retry(err) {
 					return err
 				}
 				continue
 			}
 			return res
 		}
-	} else if req.proxy != unsafe { nil } {
-		for i in 0 .. req.max_retries {
+	} else if req.proxy != nil {
+		for i in 0 .. unpooled_attempts {
 			res := req.proxy.http_do(url, method, path, req, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == unpooled_attempts - 1 || is_no_need_retry(err) {
 					return err
 				}
 				continue
@@ -619,7 +622,7 @@ fn (req &Request) http_do(host string, method Method, path string, data string, 
 		eprint(response_text)
 		eprintln('')
 	}
-	if req.on_finish != unsafe { nil } {
+	if req.on_finish != nil {
 		req.on_finish(req, u64(response_text.len))!
 	}
 	return parse_received_response(response_text, response_data.info)
@@ -631,7 +634,7 @@ fn (req &Request) http_do(host string, method Method, path string, data string, 
 // can safely carry another request (see ReceivedResponseInfo.reusable).
 fn (req &Request) h1_exchange_tcp(mut client net.TcpConn, raw string) !(Response, bool) {
 	client.write(raw.bytes()) or {
-		return error('http.transport: connection write failed: ${err.msg()}')
+		return error_with_code('http.transport: connection write failed: ${err.msg()}', err.code())
 	}
 	response_data := req.read_all_from_client_connection(client)!
 	response_text := response_data.data.bytestr()
@@ -640,7 +643,7 @@ fn (req &Request) h1_exchange_tcp(mut client net.TcpConn, raw string) !(Response
 		eprint(response_text)
 		eprintln('')
 	}
-	if req.on_finish != unsafe { nil } {
+	if req.on_finish != nil {
 		req.on_finish(req, u64(response_text.len))!
 	}
 	resp := parse_received_response(response_text, response_data.info)!
@@ -871,22 +874,31 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 	mut status_code := -1
 	mut has_truncated_body := false
 	mut framed_complete := false
+	// The bytes read past any interim responses are this loop's first input.
+	pending, pending_eof := req.read_past_interim_responses(con, receive_chunk_cb, bp)!
+	mut pending_pos := 0
 	for {
 		readcounter++
-		len := receive_chunk_cb(con, bp, bufsize) or {
-			if err is io.Eof {
-				body_so_far := if headers_end >= 0 && old_len > body_pos {
-					old_len - body_pos
-				} else {
-					u64(0)
-				}
-				if !response_has_no_body(req.method, status_code) {
-					validate_received_response_completion(has_content_length, expected_size,
-						body_so_far, is_chunked_transfer, chunked_body_tracker.complete)!
-				}
-				break
+		mut len := 0
+		mut at_eof := false
+		if pending_pos < pending.len {
+			len = if pending.len - pending_pos < bufsize {
+				pending.len - pending_pos
+			} else {
+				bufsize
 			}
-			return err
+			unsafe { vmemcpy(bp, &pending[pending_pos], len) }
+			pending_pos += len
+		} else if pending_eof {
+			at_eof = true
+		} else {
+			len = receive_chunk_cb(con, bp, bufsize) or {
+				if err !is io.Eof {
+					return err
+				}
+				at_eof = true
+				0
+			}
 		}
 		$if debug_http ? {
 			eprintln('ssl_do, read ${readcounter:4d} | len: ${len}')
@@ -894,7 +906,7 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 			eprintln(unsafe { tos(bp, len) })
 			eprintln('-'.repeat(20))
 		}
-		if len <= 0 {
+		if at_eof || len <= 0 {
 			body_so_far := if headers_end >= 0 && old_len > body_pos {
 				old_len - body_pos
 			} else {
@@ -914,7 +926,7 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 			http_line := schunk.all_before('\r\n')
 			status_code = http_line.all_after(' ').all_before(' ').int()
 		}
-		if req.on_progress != unsafe { nil } {
+		if req.on_progress != nil {
 			req.on_progress(req, bchunk, u64(new_len)) or { return ProgressCallbackError{ cause: err } }
 		}
 		if headers_end < 0 {
@@ -974,11 +986,11 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 		if is_chunked_transfer {
 			chunked_complete = chunked_body_tracker.advance(bchunk, mut dechunked)
 			progress_body_so_far = chunked_body_tracker.decoded_len
-			if req.on_progress_body != unsafe { nil } && dechunked.len > 0 {
+			if req.on_progress_body != nil && dechunked.len > 0 {
 				req.on_progress_body(req, dechunked, progress_body_so_far, expected_size,
 					status_code) or { return ProgressCallbackError{ cause: err } }
 			}
-		} else if req.on_progress_body != unsafe { nil } {
+		} else if req.on_progress_body != nil {
 			req.on_progress_body(req, bchunk, progress_body_so_far, expected_size, status_code) or { return ProgressCallbackError{ cause: err } }
 		}
 		if headers_end < 0 || req.stop_copying_limit <= 0 {
@@ -1043,8 +1055,64 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 	}
 }
 
+// read_past_interim_responses reads the start of a response and drops the
+// interim (1xx) responses that may precede the final one, such as `100
+// Continue` or `103 Early Hints` (RFC 9110 §15.2). `101 Switching Protocols`
+// is final: it ends HTTP/1.1 on the connection. It returns the bytes read
+// after the last interim response, which begin the final response, and
+// whether the connection ended. Interim responses are not passed to the
+// progress callbacks; more than `stop_receiving_limit` bytes of them is an
+// error.
+fn (req &Request) read_past_interim_responses(con voidptr, receive_chunk_cb FnReceiveChunk, bp &u8) !([]u8, bool) {
+	mut buf := []u8{}
+	mut dropped := i64(0)
+	for {
+		if buf.len >= interim_status_prefix_len {
+			if !starts_with_interim_status(buf) {
+				return buf, false
+			}
+			head_end := buf.bytestr().index_(headers_body_boundary)
+			if head_end >= 0 {
+				head_len := head_end + headers_body_boundary.len
+				dropped += head_len
+				buf = buf[head_len..].clone()
+				continue
+			}
+		}
+		if req.stop_receiving_limit > 0 && dropped + buf.len > req.stop_receiving_limit {
+			return error('http.request: the interim responses exceed stop_receiving_limit')
+		}
+		len := receive_chunk_cb(con, bp, bufsize) or {
+			if err is io.Eof {
+				return buf, true
+			}
+			return err
+		}
+		if len <= 0 {
+			return buf, true
+		}
+		unsafe { buf.push_many(bp, len) }
+	}
+	return buf, false
+}
+
+// interim_status_prefix_len is the length of `HTTP/1.1 1xx`, enough of a
+// status line to tell an interim response.
+const interim_status_prefix_len = 12
+
+// starts_with_interim_status reports whether buf begins with the status line
+// of an interim response: `HTTP/1.x 1xx`, other than 101.
+fn starts_with_interim_status(buf []u8) bool {
+	if buf.len < interim_status_prefix_len || buf[..7].bytestr() != 'HTTP/1.'
+		|| !buf[7].is_digit() || buf[8] != ` ` || buf[9] != `1` || !buf[10].is_digit()
+		|| !buf[11].is_digit() {
+		return false
+	}
+	return !(buf[10] == `0` && buf[11] == `1`)
+}
+
 fn read_from_tcp_connection_cb(con voidptr, buf &u8, bufsize int) !int {
-	mut r := unsafe { &net.TcpConn(con) }
+	mut r := &net.TcpConn(con)
 	return r.read_ptr(buf, bufsize)
 }
 
@@ -1074,7 +1142,8 @@ pub fn parse_request(mut reader io.BufferedReader) !Request {
 	return parse_request_with_body_limit(mut reader, default_max_http1_request_body_size)
 }
 
-// parse_request_with_body_limit parses a request with an explicit Content-Length body limit.
+// parse_request_with_body_limit parses a request with an explicit body limit.
+// The limit applies to Content-Length bodies and to decoded chunked bodies.
 // A limit of 0 allows any body size; a negative limit returns an error.
 pub fn parse_request_with_body_limit(mut reader io.BufferedReader, max_body_size int) !Request {
 	if max_body_size < 0 {
@@ -1098,11 +1167,28 @@ fn parse_request_with_body_limit_and_deadline(mut reader io.BufferedReader, max_
 }
 
 fn parse_request_body_with_limit(mut reader io.BufferedReader, mut request Request, max_body_size int) !Request {
-	if request.header.contains(.transfer_encoding) {
+	transfer_encoding_values := request.header.values(.transfer_encoding)
+	length_values := request.header.values(.content_length)
+	// RFC 9112 6.3: a message with both Transfer-Encoding and Content-Length
+	// has an ambiguous body length, which enables request smuggling.
+	if transfer_encoding_values.len > 0 && length_values.len > 0 {
 		return RequestFramingError{}
 	}
+	if transfer_encoding_values.len > 0 && request.version == .v1_0 {
+		// RFC 9112 6.1: a recipient of an HTTP/1.0 message with Transfer-Encoding
+		// must treat its framing as faulty.
+		return RequestFramingError{}
+	}
+	if transfer_encoding_values.len > 0 {
+		// The decoder handles exactly one coding. Reject duplicates and chains.
+		if transfer_encoding_values.len != 1
+			|| transfer_encoding_values[0].trim(' \t').to_lower() != 'chunked' {
+			return RequestFramingError{}
+		}
+		request.data = read_chunked_request_body(mut reader, max_body_size)!
+		return request
+	}
 
-	length_values := request.header.values(.content_length)
 	mut body_size := -1
 	for value in length_values {
 		length := parse_request_content_length(value)!
@@ -1124,6 +1210,133 @@ fn parse_request_body_with_limit(mut reader io.BufferedReader, mut request Reque
 		request.data = body.bytestr()
 	}
 	return request
+}
+
+// max_chunked_request_line_size bounds one chunk-size or trailer line, so a
+// peer cannot force unbounded allocation while framing a chunked body.
+const max_chunked_request_line_size = 8 * 1024
+
+// max_chunked_request_trailer_size bounds all trailer fields of one chunked
+// request, mirroring the request head limit.
+const max_chunked_request_trailer_size = 64 * 1024
+
+// chunked_request_read_buffer_size is the fixed buffer used to copy chunk data,
+// so a declared chunk size never controls an allocation.
+const chunked_request_read_buffer_size = 4096
+
+// read_chunked_request_line reads one CRLF terminated line, rejecting a bare
+// LF or a line longer than max_len.
+fn read_chunked_request_line(mut reader io.BufferedReader, max_len int) !string {
+	mut line := []u8{}
+	mut ch := []u8{len: 1}
+	for {
+		n := reader.read(mut ch) or { return RequestFramingError{} }
+		if n <= 0 {
+			return RequestFramingError{}
+		}
+		if ch[0] == `\n` {
+			if line.len == 0 || line[line.len - 1] != `\r` {
+				return RequestFramingError{}
+			}
+			line.delete_last()
+			return line.bytestr()
+		}
+		if line.len >= max_len || (line.len > 0 && line.last() == `\r`) {
+			return RequestFramingError{}
+		}
+		line << ch[0]
+	}
+}
+
+// parse_chunked_request_chunk_size parses one hexadecimal chunk size, ignoring
+// chunk extensions, and rejects non-hex digits and integer overflow.
+fn parse_chunked_request_chunk_size(line string) !int {
+	size_text := if line.contains(';') { line.all_before(';').trim_right(' \t') } else { line }
+	if size_text.len == 0 {
+		return RequestFramingError{}
+	}
+	mut size := u64(0)
+	for ch in size_text {
+		if !ch.is_hex_digit() {
+			return RequestFramingError{}
+		}
+		mut digit := u64(ch - `0`)
+		if ch >= `a` {
+			digit = u64(ch - `a` + 10)
+		} else if ch >= `A` {
+			digit = u64(ch - `A` + 10)
+		}
+		if size > (u64(max_int) - digit) / 16 {
+			return RequestFramingError{}
+		}
+		size = size << 4 | digit
+	}
+	return int(size)
+}
+
+// read_chunked_request_bytes reads exactly `length` bytes into `body`.
+fn read_chunked_request_bytes(mut reader io.BufferedReader, length int, mut body strings.Builder) ! {
+	mut remaining := length
+	buffer_len := if length < chunked_request_read_buffer_size {
+		length
+	} else {
+		chunked_request_read_buffer_size
+	}
+	mut buffer := []u8{len: buffer_len}
+	for remaining > 0 {
+		read_length := if remaining < buffer.len { remaining } else { buffer.len }
+		n := reader.read(mut buffer[..read_length]) or { return RequestFramingError{} }
+		if n <= 0 {
+			return RequestFramingError{}
+		}
+		body.write(buffer[..n]) or { return RequestFramingError{} }
+		remaining -= n
+	}
+}
+
+// read_chunked_request_crlf requires the CRLF that terminates a chunk.
+fn read_chunked_request_crlf(mut reader io.BufferedReader) ! {
+	mut crlf := []u8{len: 2}
+	mut got := 0
+	for got < crlf.len {
+		n := reader.read(mut crlf[got..]) or { return RequestFramingError{} }
+		if n <= 0 {
+			return RequestFramingError{}
+		}
+		got += n
+	}
+	if crlf[0] != `\r` || crlf[1] != `\n` {
+		return RequestFramingError{}
+	}
+}
+
+// read_chunked_request_body decodes a chunked request body (RFC 9112 7.1).
+// `max_body_size` caps the decoded body; 0 means unlimited. Chunk data is
+// copied through a fixed buffer, so the declared size never drives allocation.
+fn read_chunked_request_body(mut reader io.BufferedReader, max_body_size int) !string {
+	mut body := strings.new_builder(1024)
+	mut trailer_size := 0
+	for {
+		size_line := read_chunked_request_line(mut reader, max_chunked_request_line_size)!
+		chunk_size := parse_chunked_request_chunk_size(size_line)!
+		if chunk_size == 0 {
+			for {
+				trailer := read_chunked_request_line(mut reader, max_chunked_request_line_size)!
+				if trailer == '' {
+					return body.str()
+				}
+				trailer_size += trailer.len + 2
+				if trailer_size > max_chunked_request_trailer_size {
+					return RequestFramingError{}
+				}
+			}
+		}
+		if chunk_size > max_int - body.len || (max_body_size > 0 && chunk_size > max_body_size - body.len) {
+			return RequestBodyLimitError{}
+		}
+		read_chunked_request_bytes(mut reader, chunk_size, mut body)!
+		read_chunked_request_crlf(mut reader)!
+	}
 }
 
 // RequestReadDeadlineSetter is implemented by stream connections that can
@@ -1325,17 +1538,25 @@ fn parse_request_line_fast(line string) !(Method, string, Version) {
 	if version == .unknown {
 		return error('unsupported version')
 	}
+	$if ownership ? {
+		// `line` is consumed, so the returned view must own an independent copy.
+		return method, line[space1 + 1..space2_rel].clone(), version
+	}
 	return method, line[space1 + 1..space2_rel], version
 }
 
 const headers_body_boundary = '\r\n\r\n'
 
-// parse_request_str parses a raw HTTP request string into a Request object.
+// parse_request_str parses a raw HTTP request and decodes chunked transfer framing.
 pub fn parse_request_str(s string) !Request {
 	mut request := parse_request_head_str(s)!
 	body_pos := s.index_(headers_body_boundary)
 	if body_pos != -1 {
-		request.data = s[body_pos + headers_body_boundary.len..]
+		mut body := s[body_pos + headers_body_boundary.len..]
+		if has_header_token(request.header.get(.transfer_encoding) or { '' }, 'chunked') {
+			body = chunked.decode(body)!
+		}
+		request.data = body
 	}
 	return request
 }
@@ -1474,13 +1695,8 @@ fn multipart_form_body(form map[string]string, files map[string][]FileData) (str
 	return sb.str(), rboundary
 }
 
-struct LineSegmentIndexes {
-mut:
-	start int
-	end   int
-}
-
 // parse_multipart_form parses an http request body, given a boundary string.
+// Quoted field names and filenames may contain semicolons and escaped quotes.
 // For more details about multipart forms, see:
 // - https://datatracker.ietf.org/doc/html/rfc2183
 // - https://datatracker.ietf.org/doc/html/rfc2388
@@ -1498,67 +1714,60 @@ pub fn parse_multipart_form(body string, boundary string) (map[string]string, ma
 		return form, files
 	}
 	field_start += boundary.len
-	mut line_segments := []LineSegmentIndexes{cap: 100}
+	// Only CRLF `--` boundary ends a part; the bare boundary text may occur inside one.
+	delimiter := '\r\n--' + boundary
 	for {
 		if field_start > body.len - boundary.len {
 			break
 		}
-		field_end := body.index_after_(boundary, field_start)
-		if field_end == -1 {
+		delimiter_start := body.index_after_(delimiter, field_start)
+		if delimiter_start == -1 {
 			break
 		}
-		line_segments.clear()
-		mut line_idx, mut line_start := 0, field_start
-		for cidx := field_start; cidx < field_end; cidx++ {
-			if line_idx >= 6 {
-				// no need to scan further
+		part_start := field_start
+		// the data of a part ends before the CRLF of the next delimiter
+		data_end := delimiter_start
+		field_start = delimiter_start + delimiter.len
+		// The headers of a part can come in any order, and all but Content-Disposition are
+		// optional. They start after the boundary line, and end with an empty line.
+		mut disposition_value := ''
+		// a part without a Content-Type is text/plain, see RFC 7578, section 4.4
+		mut content_type := 'text/plain'
+		mut data_start := -1
+		mut line_start := body.index_after_('\n', part_start) + 1
+		for line_start > 0 && line_start <= data_end {
+			line_end := body.index_after_('\n', line_start)
+			if line_end == -1 || line_end > data_end {
 				break
 			}
-			if body[cidx] == `\n` {
-				line_segments << LineSegmentIndexes{line_start, cidx}
-				line_start = cidx + 1
-				line_idx++
+			line := body[line_start..line_end]
+			line_start = line_end + 1
+			// the line that ends the headers should be empty, but accept one with only spaces
+			if line.trim_space() == '' {
+				data_start = line_start
+				break
+			}
+			colon := line.index_u8(`:`)
+			if colon == -1 {
+				continue
+			}
+			match line[..colon].trim_space().to_lower() {
+				'content-disposition' { disposition_value = line[colon + 1..] }
+				'content-type' { content_type = line[colon + 1..].trim_space() }
+				else {}
 			}
 		}
-		line_segments << LineSegmentIndexes{line_start, field_end}
-		field_start = field_end + boundary.len
-		if line_segments.len < 2 {
+		if data_start == -1 {
 			continue
 		}
-		line1 := body#[line_segments[1].start..line_segments[1].end]
-		line2 := if line_segments.len == 2 {
-			''
-		} else {
-			body#[line_segments[2].start..line_segments[2].end]
-		}
-		disposition := parse_disposition(line1.trim_space())
+		// when Content-Disposition is repeated, the last one wins
+		disposition := parse_disposition(disposition_value.trim_space())
 		// Grab everything between the double quotes
 		name := disposition['name'] or { continue }
+		data := body[data_start..data_end]
 		// Parse files
 		// TODO: handle `filename*`, see https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Disposition
 		if filename := disposition['filename'] {
-			// reject early broken content
-			if line_segments.len < 5 {
-				continue
-			}
-			// reject early non Content-Type headers
-			if !line2.to_lower().starts_with('content-type:') {
-				continue
-			}
-			content_type := line2.split_nth(':', 2)[1].trim_space()
-			// line1: Content-Disposition: form-data; name="upfile"; filename="photo123.jpg"
-			// line2: Content-Type: image/jpeg
-			// line3:
-			// line4: DATA
-			// ...
-			// lineX: --
-			data_end := field_end - 4 // each multipart field ends with \r\n--
-			if data_end < line_segments[4].start {
-				continue
-			}
-			data := body[line_segments[4].start..data_end]
-			// dump(data.limit(20).bytes())
-			// dump(data.len)
 			if name !in files {
 				files[name] = []FileData{}
 			}
@@ -1569,14 +1778,7 @@ pub fn parse_multipart_form(body string, boundary string) (map[string]string, ma
 			}
 			continue
 		}
-		if line_segments.len < 4 {
-			continue
-		}
-		data_end := field_end - 4
-		if data_end < line_segments[3].start {
-			continue
-		}
-		form[name] = body[line_segments[3].start..data_end]
+		form[name] = data
 	}
 	// dump(form)
 	return form, files
@@ -1587,14 +1789,29 @@ pub fn parse_multipart_form(body string, boundary string) (map[string]string, ma
 // Example: assert parse_disposition('Content-Disposition: form-data; name="a"; filename="b"') == {'name': 'a', 'filename': 'b'}
 fn parse_disposition(line string) map[string]string {
 	mut data := map[string]string{}
-	for word in line.split(';') {
-		kv := word.split_nth('=', 2)
-		if kv.len != 2 {
-			continue
+	mut start := 0
+	mut quoted := false
+	for i := 0; i <= line.len; i++ {
+		if i < line.len {
+			if quoted && line[i] == `\\` {
+				i++
+				continue
+			}
+			if line[i] == `"` { quoted = !quoted }
+			if quoted || line[i] != `;` { continue }
 		}
-		key, value := kv[0].to_lower().trim_left(' \t'), kv[1]
-		if value.starts_with('"') && value.ends_with('"') {
-			data[key] = value[1..value.len - 1]
+		word := line[start..i]
+		start = i + 1
+		eq := word.index('=') or { continue }
+		key := word[..eq].trim_space().to_lower()
+		value := word[eq + 1..].trim_space()
+		if value.len >= 2 && value[0] == `"` && value[value.len - 1] == `"` {
+			mut decoded := strings.new_builder(value.len - 2)
+			for j := 1; j < value.len - 1; j++ {
+				if value[j] == `\\` && j + 1 < value.len - 1 { j++ }
+				decoded.write_u8(value[j])
+			}
+			data[key] = decoded.str()
 		} else {
 			data[key] = value
 		}
@@ -1602,13 +1819,17 @@ fn parse_disposition(line string) map[string]string {
 	return data
 }
 
+fn is_no_need_retry(err IError) bool {
+	return err is TransportUnsafeRetryError || is_no_need_retry_error(err.code())
+}
+
 fn is_no_need_retry_error(err_code int) bool {
 	return err_code in [
 		net.err_port_out_of_range.code(),
 		net.err_no_udp_remote.code(),
 		net.err_connect_timed_out.code(),
+		net.err_tls_certificate_invalid_code,
 		net.err_timed_out_code,
-		transport_err_unsafe_retry,
 		progress_callback_error_code,
 		response_decompression_limit_error_code,
 		response_content_encoding_layer_limit_error_code,

@@ -436,7 +436,7 @@ fn test_source_type_syntax_cgen_and_reflection_queries_keep_malformed_behavior()
 		u32(0),
 	]
 	assert source_type_syntax(source_type_id('(T,)')).reflection_tuple_parts() == [source_type_id('T')]
-	assert source_type_syntax(source_type_id('__v_ result _T')).cgen_decl_unusable()
+	assert source_type_syntax(source_type_id('__V r _T')).cgen_decl_unusable()
 	assert source_type_syntax(source_type_id('[3]void')).cgen_decl_unusable()
 	assert !source_type_syntax(source_type_id('Result')).cgen_decl_unusable()
 	assert source_type_syntax(source_type_id('SomeResult')).result_suffix()
@@ -478,16 +478,16 @@ fn test_source_type_syntax_c_pointer_count_includes_interior_stars() {
 }
 
 fn test_source_type_syntax_c_abi_prefixes_use_raw_spelling() {
-	for spelling in ['__v_result', '__v_result_T', '__v_resultsuffix'] {
+	for spelling in ['__v_result', '__Vr_T', '__v_resultsuffix'] {
 		assert source_type_syntax(source_type_id(spelling)).c_result_prefix()
 	}
-	for spelling in ['', '__v_resul', ' __v_result_T', 'mod.__v_result_T'] {
+	for spelling in ['', '__v_resul', ' __Vr_T', 'mod.__Vr_T'] {
 		assert !source_type_syntax(source_type_id(spelling)).c_result_prefix()
 	}
-	for spelling in ['__v_option_', '__v_option_T', '__v_option_[T'] {
+	for spelling in ['__Vo_', '__Vo_T', '__Vo_[T'] {
 		assert source_type_syntax(source_type_id(spelling)).c_option_prefix()
 	}
-	for spelling in ['__v_option', ' __v_option_T', 'mod.__v_option_T'] {
+	for spelling in ['__v_option', ' __Vo_T', 'mod.__Vo_T'] {
 		assert !source_type_syntax(source_type_id(spelling)).c_option_prefix()
 	}
 	for spelling in ['multi_return_', 'multi_return_T', 'multi_return_[T'] {
@@ -620,6 +620,15 @@ fn test_source_type_syntax_fixed_array_codec_metadata() {
 	assert source_type_syntax(source_type_id('T[U]junk[V]')).receiver_app_inner() == source_type_id('U]junk[V')
 	assert source_type_syntax(source_type_id('T[U[V]')).first_bracket_source_inner() == source_type_id('U[V')
 	assert source_type_syntax(source_type_id('SystemError')).system_error_suffix()
+}
+
+fn test_source_type_syntax_fixed_array_length_balances_nested_brackets() {
+	syntax := source_type_syntax(source_type_id('[64 - sizeof([4]u64) % 64]u8'))
+	assert syntax.fixed_array_query_length() == source_type_id('64 - sizeof([4]u64) % 64')
+	assert syntax.first_bracket_raw_inner() == source_type_id('64 - sizeof([4]u64) % 64')
+	assert syntax.first_bracket_length() == source_type_id('64 - sizeof([4]u64) % 64')
+	assert syntax.first_bracket_prefix() == source_type_id('[64 - sizeof([4]u64) % 64]')
+	assert syntax.first_bracket_base() == source_type_id('u8')
 }
 
 fn test_source_type_syntax_legacy_mut_character_set_trim() {
@@ -1973,7 +1982,7 @@ fn test_source_type_syntax_sparse_scalars_and_flags_cross_word_boundaries() {
 }
 
 fn test_source_type_syntax_sparse_signed_integer_queries_preserve_bits() {
-	// string.int() currently parses 32 bits even on targets where int is wider.
+	// string.int() parses at the width of int, so the values below depend on the target.
 	// These spellings must retain the cold parser's conversion behavior exactly.
 	for raw in ['-9223372036854775808', '-9223372036854775807', '-4294967296', '-2147483648', '-7',
 		'0', '7', '2147483647', '4294967296', '9223372036854775807', '__expr_-9223372036854775808',

@@ -1,42 +1,52 @@
 import os
 import v.tempname
 
-const vexe = @VEXE
-const tests_dir = os.dir(@FILE)
-const v3_dir = os.dir(tests_dir)
-const v3_src = os.join_path(v3_dir, 'v.v')
-const veb_ctx_fixture_dir = os.join_path(os.vtmp_dir(), 'v3_veb_ctx_fixtures_${tempname.unique_token()}')
-
-fn testsuite_begin() {
-	os.mkdir_all(veb_ctx_fixture_dir) or { panic(err) }
+fn veb_ctx_test_dir(name string) !string {
+	root := os.join_path(os.vtmp_dir(), 'v_veb_ctx_${name}_${tempname.unique_token()}')
+	os.mkdir(root)!
+	return root
 }
+
+const veb_ctx_calls_root = os.join_path(os.vtmp_dir(), 'v_veb_ctx_calls_${tempname.unique_token()}')
 
 fn testsuite_end() {
-	os.rmdir_all(veb_ctx_fixture_dir) or {}
+	os.rmdir_all(veb_ctx_calls_root) or {}
 }
 
-fn build_v3() string {
-	v3_bin := os.join_path(veb_ctx_fixture_dir, 'v3') + $if windows { '.exe' } $else { '' }
-	if os.is_executable(v3_bin) {
-		return v3_bin
+// Build on first use so each call-site test can also run on its own.
+fn veb_ctx_calls_program() !string {
+	root := veb_ctx_calls_root
+	bin := os.join_path(root, 'app' + $if windows { '.exe' } $else { '' })
+	if os.is_file(bin) {
+		return bin
 	}
-	build := os.exec([vexe, '-gc', 'none', '-o', v3_bin, '${v3_src}'])
-	assert build.exit_code == 0, build.output
-	return v3_bin
-}
-
-// A `veb.Result` method that receives the implicit `Context` parameter can be
-// called by another handler without passing ctx explicitly. The call must
-// type-check (not report a missing argument) and forward the enclosing `ctx`,
-// not a zero/default value.
-fn test_veb_implicit_ctx_forwarded_at_direct_and_reflected_call_sites() {
-	v3_bin := build_v3()
-	src := '
+	os.mkdir_all(root)!
+	os.write_file(os.join_path(root, 'forwarded.v'), veb_forwarded_source)!
+	os.write_file(os.join_path(root, 'renamed.v'), veb_renamed_source)!
+	os.write_file(os.join_path(root, 'reflected.v'), veb_reflected_source)!
+	os.write_file(os.join_path(root, 'main.v'), '
 import veb
 
 pub struct Context {
 	veb.Context
 }
+
+fn main() {
+	match arguments()[1] {
+		"forwarded" { check_forwarded() }
+		"renamed" { check_renamed() }
+		"reflected" { check_reflected() }
+		else { panic("unknown context case") }
+	}
+}
+')!
+	compile := os.exec([@VEXE, '-no-memory-limit', '-nocache', '-b', 'c', root, '-o', bin])
+	assert compile.exit_code == 0, compile.output
+	return bin
+}
+
+const veb_forwarded_source = '
+import veb
 
 pub struct App {
 mut:
@@ -61,18 +71,21 @@ pub fn (app &App) show(id int) veb.Result {
 	return veb.no_result()
 }
 
-fn main() {
+fn check_forwarded() {
 	mut app := &App{}
 	_ := app.index()
 }
 '
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_ctx.v')
-	os.write_file(src_file, src) or { panic(err) }
-	c_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_ctx.c')
-	os.rm(c_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', src_file, '-o', '${c_out}'])
-	assert compile.exit_code == 0, compile.output
-	c_code := os.read_file(c_out) or { '' }
+
+// A `veb.Result` method that receives the implicit `Context` parameter can be
+// called by another handler without passing ctx explicitly. The call must
+// type-check (not report a missing argument) and forward the enclosing `ctx`,
+// not a zero/default value.
+fn test_veb_implicit_ctx_forwarded_at_direct_and_reflected_call_sites() {
+	bin := veb_ctx_calls_program()!
+	run := os.exec([bin, 'forwarded'])
+	assert run.exit_code == 0, run.output
+	c_code := os.read_file(bin + '.c')!
 	// No-arg reflected delegation forwards the enclosing ctx in the ctx slot.
 	assert c_code.contains('App__helper(app, ctx)'), c_code
 	// Delegation that also passes a real argument keeps ctx at its slot,
@@ -80,55 +93,65 @@ fn main() {
 	assert c_code.contains('App__show(app, ctx, 5)'), c_code
 }
 
+const veb_renamed_source = '
+import veb
+
+pub struct RenamedHandler {}
+
+pub fn (app &RenamedHandler) index(mut array Context) veb.Result {
+	return app.helper()
+}
+
+pub fn (app &RenamedHandler) helper() veb.Result {
+	return veb.no_result()
+}
+
+fn check_renamed() {
+	app := &RenamedHandler{}
+	mut ctx := Context{}
+	_ := app.index(mut ctx)
+}
+'
+
 // An explicitly named handler context is still the context forwarded to a handler
 // whose context is implicit. Its call-site spelling must match its parameter
 // declaration even when the source name shadows a runtime C type.
 fn test_veb_explicit_ctx_named_like_runtime_type_is_forwarded() {
-	v3_bin := build_v3()
-	root := os.join_path(veb_ctx_fixture_dir, 'v3_veb_renamed_ctx_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	src_file := os.join_path(root, 'main.v')
-	os.write_file(src_file, 'module main
-
-import veb
-
-pub struct Context {
-	veb.Context
+	bin := veb_ctx_calls_program()!
+	run := os.exec([bin, 'renamed'])
+	assert run.exit_code == 0, run.output
 }
 
-pub struct App {}
-
-pub fn (app &App) index(mut array Context) veb.Result {
-	return app.helper()
-}
-
-pub fn (app &App) helper() veb.Result {
-	return veb.no_result()
-}
-
-fn main() {
-	app := &App{}
-	mut ctx := Context{}
-	_ := app.index(mut ctx)
-}
-') or {
+// Handlers with unnamed parameters still receive an implicit ctx. An
+// imported Context that aliases string is also an ordinary route parameter.
+fn test_veb_implicit_ctx_with_unnamed_and_alias_route_params() {
+	root := veb_ctx_test_dir('route_params')!
+	defer { os.rmdir_all(root) or {} }
+	os.mkdir(os.join_path(root, 'other'))!
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'vebimportedctx' }\n") or {
 		panic(err)
 	}
-	bin_out := os.join_path(root, 'app')
-	compile := os.exec([v3_bin, '-no-memory-limit', '-nocache', src_file, '-o', bin_out])
-	assert compile.exit_code == 0, compile.output
+	os.write_file(os.join_path(root, 'other', 'other.v'), 'module other\n\npub type Context = string\n') or { panic(err) }
+	// Keep the alias import scoped to the file that uses it.
+	os.write_file(os.join_path(root, 'alias_route.v'), "module main
+
+import veb
+import other
+
+pub struct AliasApp {}
+
+pub fn (mut app AliasApp) index(mut ctx Context) veb.Result {
+	return ctx.text('ok')
 }
 
-// Route handlers that omit their context parameter can still use the implicit
-// mutable `ctx` binding in their body, including when all declared route
-// parameters are unnamed.
-fn test_veb_implicit_ctx_binding_with_unnamed_route_params() {
-	v3_bin := build_v3()
-	src := '
+pub fn (mut app AliasApp) show(slug other.Context) veb.Result {
+	return ctx.text('slug=\${slug}')
+}
+") or { panic(err) }
+
+	main_src := '
+module main
+
 import veb
 
 pub struct Context {
@@ -158,54 +181,9 @@ fn main() {
 	veb.run_at[App, Context](mut app, port: 0) or { panic(err) }
 }
 '
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_implicit_ctx_unnamed_route.v')
-	os.write_file(src_file, src) or { panic(err) }
-	bin_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_implicit_ctx_unnamed_route')
-	os.rm(bin_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', src_file, '-o', bin_out])
-	assert compile.exit_code == 0, compile.output
-}
-
-// A route parameter whose imported type leaf is `Context` but which is not a veb
-// context (here `other.Context` aliases `string`) must not be mistaken for the
-// request context. The handler still receives the hidden `Context`, so its
-// implicit `ctx` use resolves.
-fn test_veb_imported_context_alias_param_still_gets_hidden_ctx() {
-	v3_bin := build_v3()
-	root := os.join_path(veb_ctx_fixture_dir, 'v3_veb_imported_ctx_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(os.join_path(root, 'other')) or { panic(err) }
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'vebimportedctx' }\n") or {
-		panic(err)
-	}
-	os.write_file(os.join_path(root, 'other', 'other.v'), 'module other\n\npub type Context = string\n') or { panic(err) }
-	main_src := "module main
-
-import veb
-import other
-
-pub struct Context {
-	veb.Context
-}
-
-pub struct App {}
-
-pub fn (mut app App) index(mut ctx Context) veb.Result {
-	return ctx.text('ok')
-}
-
-pub fn (mut app App) show(slug other.Context) veb.Result {
-	return ctx.text('slug=\${slug}')
-}
-
-fn main() {}
-"
 	os.write_file(os.join_path(root, 'main.v'), main_src) or { panic(err) }
-	out := os.join_path(root, 'out')
-	compile := os.exec([v3_bin, '-no-memory-limit', os.join_path(root, 'main.v'), '-o', '${out}'])
+	bin_out := os.join_path(root, 'app')
+	compile := os.exec([@VEXE, '-no-memory-limit', root, '-o', bin_out])
 	assert compile.exit_code == 0, compile.output
 }
 
@@ -214,7 +192,8 @@ fn main() {}
 // route its receiver to the embedded framework field just because both types
 // share the short name `Context`.
 fn test_veb_program_context_hook_keeps_complete_receiver() {
-	v3_bin := build_v3()
+	root := veb_ctx_test_dir('complete_receiver')!
+	defer { os.rmdir_all(root) or {} }
 	src := '
 import veb
 
@@ -242,50 +221,39 @@ fn main() {
 	veb.run_at[App, Context](mut app, port: 0) or { panic(err) }
 }
 '
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_complete_context_receiver.v')
+	src_file := os.join_path(root, 'v_veb_complete_context_receiver.v')
 	os.write_file(src_file, src) or { panic(err) }
-	c_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_complete_context_receiver.c')
-	os.rm(c_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', src_file, '-o', '${c_out}'])
+	bin_out := os.join_path(root, 'v_veb_complete_context_receiver')
+	compile := os.exec([@VEXE, '-no-memory-limit', '-b', 'c', src_file, '-o', bin_out])
 	assert compile.exit_code == 0, compile.output
-	c_code := os.read_file(c_out) or { '' }
+	c_code := os.read_file(bin_out + '.c') or { panic(err) }
 	assert c_code.contains('Context__before_request(user_context)'), c_code
 	assert !c_code.contains('Context__before_request(&user_context->veb__Context)'), c_code
-	assert c_code.contains('AnonStruct_v3_inferred_'), c_code
+	assert c_code.contains('AnonStruct_inferred_'), c_code
 	assert !c_code.contains('v_struct'), c_code
-	bin_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_complete_context_receiver')
-	os.rm(bin_out) or {}
-	native_compile := os.exec([v3_bin, '-no-memory-limit', src_file, '-o', bin_out])
-	assert native_compile.exit_code == 0, native_compile.output
 }
 
-// Reflected calls pass the hidden veb context explicitly. Their source method
-// metadata still omits that hidden parameter, so argument spreading must use
-// the checker's ABI signature and must not insert the context a second time.
-// The same program also ensures a framework method binds to `veb.Context`
-// rather than a same-named program receiver.
-fn test_veb_reflected_implicit_ctx_call_uses_abi_params() {
-	v3_bin := build_v3()
-	src := '
+const veb_reflected_source = '
 import veb
 
-pub struct Context {
-	veb.Context
-}
-
-pub struct App {}
+pub struct SpreadApp {}
 
 fn (mut ctx Context) not_found() veb.Result {
 	return ctx.text("program")
 }
 
-fn (app App) bookmark(kind string, id string) veb.Result {
+fn (app SpreadApp) bookmark(kind string, id string) veb.Result {
 	_ = app
 	println(kind + ":" + id)
 	return veb.no_result()
 }
 
-fn dispatch[A, X](app A, mut ctx X, args []string) {
+// Reflected calls pass the hidden veb context explicitly. Their source method
+// metadata still omits that hidden parameter, so argument spreading must use
+// the checked ABI signature, which already includes the hidden context.
+// The same program also ensures a framework method binds to `veb.Context`
+// rather than a same-named program receiver.
+fn dispatch_spread[A, X](app A, mut ctx X, args []string) {
 	$for method in A.methods {
 		$if method.return_type is veb.Result {
 			app.$method(mut ctx, ...args)
@@ -293,22 +261,23 @@ fn dispatch[A, X](app A, mut ctx X, args []string) {
 	}
 }
 
-fn main() {
+fn check_spread() {
 	mut framework_ctx := veb.Context{}
 	_ := framework_ctx.file(@FILE)
 	mut ctx := Context{}
-	dispatch(App{}, mut ctx, ["first", "second"])
+	dispatch_spread(SpreadApp{}, mut ctx, ["first", "second"])
 }
-'
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_reflected_implicit_ctx.v')
-	os.write_file(src_file, src) or { panic(err) }
-	bin_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_reflected_implicit_ctx')
-	os.rm(bin_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', '-b', 'c', src_file, '-o', bin_out])
-	assert compile.exit_code == 0, compile.output
-	run := os.exec([bin_out])
-	assert run.exit_code == 0, run.output
-	assert run.output.trim_space() == 'first:second', run.output
+
+pub struct ContextOnlyApp {}
+
+pub fn (mut app ContextOnlyApp) index() veb.Result {
+	println("index called")
+	return veb.no_result()
+}
+
+pub fn (mut app ContextOnlyApp) explicit(mut ctx Context) veb.Result {
+	println("explicit called")
+	return veb.no_result()
 }
 
 // A reflected `app.$method(mut ctx)` call passes the hidden veb context as its
@@ -316,28 +285,7 @@ fn main() {
 // it, so the specialization must be kept: dropping it as an arity mismatch made
 // veb answer `HTTP/ 0` for every route whose handler omitted `ctx`. (A handler
 // that needs more arguments is a reflected-call arity error, so none is here.)
-fn test_veb_reflected_implicit_ctx_call_without_spread_args() {
-	v3_bin := build_v3()
-	src := '
-import veb
-
-pub struct Context {
-	veb.Context
-}
-
-pub struct App {}
-
-pub fn (mut app App) index() veb.Result {
-	println("index called")
-	return veb.no_result()
-}
-
-pub fn (mut app App) explicit(mut ctx Context) veb.Result {
-	println("explicit called")
-	return veb.no_result()
-}
-
-fn dispatch[A, X](mut app A, mut ctx X) {
+fn dispatch_context_only[A, X](mut app A, mut ctx X) {
 	$for method in A.methods {
 		$if method.return_type is veb.Result {
 			app.$method(mut ctx)
@@ -345,21 +293,20 @@ fn dispatch[A, X](mut app A, mut ctx X) {
 	}
 }
 
-fn main() {
-	mut app := App{}
+fn check_context_only() {
+	mut app := ContextOnlyApp{}
 	mut ctx := Context{}
-	dispatch(mut app, mut ctx)
+	dispatch_context_only(mut app, mut ctx)
 }
-'
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_implicit_ctx_no_spread.v')
-	os.write_file(src_file, src) or { panic(err) }
-	bin_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_implicit_ctx_no_spread')
-	os.rm(bin_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', '-b', 'c', src_file, '-o', bin_out])
-	assert compile.exit_code == 0, compile.output
-	run := os.exec([bin_out])
-	assert run.exit_code == 0, run.output
-	assert run.output.trim_space().split_into_lines() == ['index called', 'explicit called'], run.output
+
+pub interface RouteArg {}
+
+pub struct InterfaceApp {}
+
+pub fn (mut app InterfaceApp) accepts(value RouteArg) veb.Result {
+	_ = value
+	println("interface called")
+	return veb.no_result()
 }
 
 // Arity decides whether a reflected argument occupies the hidden context slot.
@@ -368,26 +315,7 @@ fn main() {
 // copy of the hidden parameter merely because its concrete type is Context.
 // (A `string` route parameter would leave the argument in the hidden slot and
 // the route short of an argument, which is a reflected-call arity error.)
-fn test_veb_reflected_context_value_binds_to_declared_interface_param() {
-	v3_bin := build_v3()
-	src := '
-import veb
-
-pub interface RouteArg {}
-
-pub struct Context {
-	veb.Context
-}
-
-pub struct App {}
-
-pub fn (mut app App) accepts(value RouteArg) veb.Result {
-	_ = value
-	println("interface called")
-	return veb.no_result()
-}
-
-fn dispatch[A](mut app A, ctx &Context) {
+fn dispatch_interface_arg[A](mut app A, ctx &Context) {
 	$for method in A.methods {
 		$if method.return_type is veb.Result {
 			app.$method(ctx)
@@ -395,28 +323,36 @@ fn dispatch[A](mut app A, ctx &Context) {
 	}
 }
 
-fn main() {
-	mut app := App{}
+fn check_interface_arg() {
+	mut app := InterfaceApp{}
 	ctx := &Context{}
-	dispatch(mut app, ctx)
-}
-'
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_ctx_interface_arg.v')
-	os.write_file(src_file, src) or { panic(err) }
-	bin_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_ctx_interface_arg')
-	os.rm(bin_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', '-b', 'c', src_file, '-o', bin_out])
-	assert compile.exit_code == 0, compile.output
-	run := os.exec([bin_out])
-	assert run.exit_code == 0, run.output
-	assert run.output.trim_space() == 'interface called', run.output
+	dispatch_interface_arg(mut app, ctx)
 }
 
-// A reflected veb route can accept the framework Context while the dispatcher
-// carries a custom Context that embeds it. Pass the embedded field to the route,
-// rather than the incompatible address of the complete custom Context.
-fn test_veb_reflected_base_context_uses_embedded_field() {
-	v3_bin := build_v3()
+fn check_reflected() {
+	check_spread()
+	check_context_only()
+	check_interface_arg()
+}
+'
+
+fn test_veb_reflected_context_arguments() {
+	bin := veb_ctx_calls_program()!
+	run := os.exec([bin, 'reflected'])
+	assert run.exit_code == 0, run.output
+	assert run.output.trim_space().split_into_lines() == [
+		'first:second',
+		'index called',
+		'explicit called',
+		'interface called',
+	], run.output
+}
+
+// Reflected routes receive the context type they declare. The promoted
+// generic json method on the custom route receives the embedded veb.Context.
+fn test_veb_reflected_calls_use_the_declared_context_receiver() {
+	root := veb_ctx_test_dir('context_receivers')!
+	defer { os.rmdir_all(root) or {} }
 	src := '
 import veb
 
@@ -425,9 +361,9 @@ pub struct Context {
 	marker int
 }
 
-pub struct App {}
+pub struct FrameworkApp {}
 
-pub fn (mut app App) index(mut ctx veb.Context) veb.Result {
+pub fn (mut app FrameworkApp) index(mut ctx veb.Context) veb.Result {
 	return ctx.text("hello")
 }
 
@@ -439,36 +375,13 @@ fn dispatch[A, X](mut app A, mut ctx X) {
 	}
 }
 
-fn main() {
-	mut app := App{}
+fn check_framework_context() {
+	mut app := FrameworkApp{}
 	mut ctx := Context{}
 	dispatch(mut app, mut ctx)
 }
-'
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_embedded_base_ctx.v')
-	os.write_file(src_file, src) or { panic(err) }
-	c_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_embedded_base_ctx.c')
-	os.rm(c_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', '-nocache', src_file, '-o', '${c_out}'])
-	assert compile.exit_code == 0, compile.output
-	c_code := os.read_file(c_out) or { '' }
-	assert c_code.contains('App__index(app, &ctx->veb__Context)'), c_code
-	assert !c_code.contains('App__index(app, ctx)'), c_code
-}
 
-// A route whose custom context embeds veb.Context must keep the complete custom
-// context at the reflected route call, while a promoted generic veb.Context
-// method called by that route must receive the embedded framework context.
-fn test_veb_custom_context_route_with_promoted_generic_method() {
-	v3_bin := build_v3()
-	src := '
-import veb
-
-pub struct Context {
-	veb.Context
-}
-
-pub struct App {}
+pub struct CustomApp {}
 
 pub struct SomeData {
 	id string
@@ -480,23 +393,25 @@ fn (mut ctx Context) handle_ok[T](payload T) veb.Result {
 }
 
 @["/some_data"; get]
-pub fn (mut app App) some_data(mut ctx Context) veb.Result {
+pub fn (mut app CustomApp) some_data(mut ctx Context) veb.Result {
 	return ctx.handle_ok(SomeData{ id: "v3" })
 }
 
 fn main() {
-	mut app := App{}
-	veb.run[App, Context](mut app, 8080)
+	check_framework_context()
+	mut app := CustomApp{}
+	veb.run[CustomApp, Context](mut app, 8080)
 }
 '
-	src_file := os.join_path(veb_ctx_fixture_dir, 'v3_veb_custom_context_generic_method.v')
+	src_file := os.join_path(root, 'v_veb_context_receivers.v')
 	os.write_file(src_file, src) or { panic(err) }
-	c_out := os.join_path(veb_ctx_fixture_dir, 'v3_veb_custom_context_generic_method.c')
-	os.rm(c_out) or {}
-	compile := os.exec([v3_bin, '-no-memory-limit', '-nocache', src_file, '-o', '${c_out}'])
+	c_out := os.join_path(root, 'v_veb_context_receivers.c')
+	compile := os.exec([@VEXE, '-no-memory-limit', '-nocache', src_file, '-o', '${c_out}'])
 	assert compile.exit_code == 0, compile.output
 	c_code := os.read_file(c_out) or { '' }
+	assert c_code.contains('FrameworkApp__index(app, &ctx->veb__Context)'), c_code
+	assert !c_code.contains('FrameworkApp__index(app, ctx)'), c_code
 	assert c_code.contains('veb__Context_SomeData__json(&ctx->veb__Context, payload)'), c_code
-	assert c_code.contains('App__some_data(app, user_context)'), c_code
-	assert !c_code.contains('App__some_data(app, &user_context->veb__Context)'), c_code
+	assert c_code.contains('CustomApp__some_data(app, user_context)'), c_code
+	assert !c_code.contains('CustomApp__some_data(app, &user_context->veb__Context)'), c_code
 }

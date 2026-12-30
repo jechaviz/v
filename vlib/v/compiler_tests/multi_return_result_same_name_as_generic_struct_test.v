@@ -5,13 +5,13 @@
 // instance of `rpc.Response[T]` (C prefix `Response_`). v-analyzer, which has a
 // generic `jsonrpc.Response[T]`, then failed to build `net.http`:
 //
-//	error: unknown type name '__v_result_multi_return_http__Response_bool'
+//	error: unknown type name '__Vr_multi_return_http__Response_bool'
 import os
 
 const vexe = @VEXE
 
 fn test_multi_return_result_is_defined_next_to_a_same_named_generic_struct() {
-	dir := os.join_path(os.vtmp_dir(), 'v3_multi_return_generic_name_${os.getpid()}')
+	dir := os.join_path(os.vtmp_dir(), 'v_multi_return_generic_name_${os.getpid()}')
 	os.rmdir_all(dir) or {}
 	os.mkdir_all(os.join_path(dir, 'web')) or { panic(err) }
 	os.mkdir_all(os.join_path(dir, 'rpc')) or { panic(err) }
@@ -62,8 +62,7 @@ fn main() {
 		panic(err)
 	}
 	out := os.join_path(dir, 'main.exe')
-	// `-new-compiler` keeps a C error from being answered by the V 0.5.2 fallback.
-	res := os.exec([vexe, '-new-compiler', '-o', out, src])
+	res := os.exec([vexe, '-o', out, src])
 	assert res.exit_code == 0, res.output
 	run := os.exec([out])
 	assert run.exit_code == 0, run.output

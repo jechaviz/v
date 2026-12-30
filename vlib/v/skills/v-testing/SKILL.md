@@ -1,6 +1,6 @@
 ---
 name: v-testing
-description: Writing and running V tests - _test.v layout, test_ function naming, the assert builtin, fixtures and cleanup with os.vtmp_dir and defer, and the VTEST_ONLY and VTEST_ONLY_FN filters for a subset. Use when adding or changing a V test, when a test does not compile or does not run, when choosing what to assert, or when the suite is slow and only part of it is needed. Does not cover the rest of the build loop (see v-workflow), the option and result semantics a test has to assert (see v-lang), reading a project through the MCP server (see v-mcp), scripting in V (see v-scripts), or the wider command surface (see v-tools).
+description: Write, run, filter, and troubleshoot V tests, assertions, and fixtures.
 license: MIT
 ---
 
@@ -18,6 +18,7 @@ builtin.
   run, or does not fail the way it should.
 - `references/COVERAGE.md` - Read when measuring which lines and functions a run
   reached, or generating the tests that are missing.
+- [TESTS.md](../../../../TESTS.md) - See module batching and batch size settings.
 
 ## Quick Reference
 
@@ -26,16 +27,22 @@ builtin.
 | A test | `fn test_the_thing() { ... }` in `foo_test.v` |
 | Compare | `assert got == want, 'message'` |
 | Test an option | `assert f() == none` |
-| Test a result | `assert f() == none` — it fails with the error text |
+| Test a result | `assert f() == none` passes only when `f()` errored |
 | A temporary file | `os.join_path(os.vtmp_dir(), 'name_${stamp}')` |
 | Cleanup | `defer { os.rm(path) or {} }` |
+| Random inputs for a property | `quick.check` with a generator |
+| Shrink and replay a failure | `quick.check_report`, `Failure.token()`, `quick.replay` |
 | Only some files | `VTEST_ONLY='http' v test dir/` |
 | Only some functions | `VTEST_ONLY_FN='test_login' v test dir/` |
+| Only affected tests | `v test --changed[=base] dir/` |
+| Reuse passed tests | `v test --cache[=dir] dir/` |
 | Hide passing tests | `v -silent test dir/` |
 | Timings | `v -stats test dir/` |
 | Line coverage | `v -no-skip-unused -coverage vcov/ test dir/` then `v cover vcov/` |
 | Untested functions | `v cover vcov/ --uncovered` |
 | Missing test bodies | `v cover vcov/ --write-tests --filter myapp/` |
+
+To assert on the error itself, unwrap the result: `f() or { assert err.msg() == '...' }`.
 
 ## Layout
 
@@ -43,11 +50,11 @@ builtin.
 functions, imports, and helpers.
 
 ```v ignore
-// foo_test.v
+// foo_test.v, beside foo.v, which declares `module foo`
 import foo
 
 fn test_it_adds() {
-	assert add(2, 3) == 5
+	assert foo.add(2, 3) == 5
 }
 
 fn test_it_does_not_mutate_its_argument() {
@@ -60,22 +67,25 @@ fn test_it_does_not_mutate_its_argument() {
 **A test function takes no parameters.** Not `*testing.T`, not a context. If you
 are porting a Go or Rust test, this is the first thing to change.
 
-A test file in a library directory does **not** declare `module main`. It imports
-what it needs, like any other file. Only a test file that is the `main` module of
-its project says `module main`.
+A test file beside a library can take either side. Without a `module` line, or
+with `module main`, it is an outside user: it imports the library and calls
+`foo.add`, and sees only what is `pub`. With `module foo`, it is part of the
+module: it calls `add` directly, private functions included, and imports nothing
+for it.
 
 ## Assertions say what they compared
 
-A bare `assert` failure prints `assertion failed` and a line number. That is not
-enough to act on.
+A failed comparison prints the expression with its left and right values, so a
+bare `assert got == want` already shows both sides. What it cannot show is the
+input that produced them. Add a message when the context matters:
 
 ```v ignore
-// Weak: `assertion failed` and nothing else.
+// The runner prints `got` and `expected`, but not which `id` failed.
 assert lookup(users, id) == expected
 
-// Strong: the message is the difference.
+// The message names the input too.
 got := lookup(users, id)
-assert got == expected, 'lookup(${id}) = ${got}, want ${expected}'
+assert got == expected, 'lookup(${id})'
 ```
 
 Put **got before want**. It reads in the order the mind works, and it makes a
@@ -92,6 +102,60 @@ if cfg := read_config(x) {
     assert false, 'expected no config, got ${cfg}'
 }
 ```
+
+`-prod` removes an `assert` together with its condition, so the condition must not
+do the work. Asserts in `_test.v` files are kept: `v -prod test` still checks them.
+The compiler prints a notice for a channel receive, an assignment, an
+increment or a `wait()` inside an assert in every build, and under `-prod` also for
+a call that modifies its receiver or takes a `mut` argument:
+
+```v ignore
+// Dropped by -prod: the receive never happens there.
+assert <-ch == 1
+
+// Correct: the receive is a statement of its own.
+got := <-ch
+assert got == 1
+```
+
+An operand read only for its type (`typeof(x)`, `sizeof(x)`) is never evaluated and
+gets no notice; do not bind it first, since that would run it.
+
+## Property tests with `quick`
+
+An example test names its inputs. `quick` generates them instead, from a seeded
+generator, and reports the first value that breaks the property:
+
+```v
+import quick
+
+fn abs(n int) int {
+	return if n < 0 { -n } else { n }
+}
+
+fn main() {
+	mut gen := quick.IntGenerator{
+		lo: -1000
+		hi: 1000
+	}
+	quick.check(mut gen, fn (n int) bool {
+		return abs(n) >= 0
+	}, max_count: 100) or {
+		assert false, err.msg()
+		return
+	}
+}
+```
+
+`check` returns how many cases passed and fails with the counterexample. A
+failing case is shrunk: the draws it consumed are minimized while the property
+keeps failing, so the reported value is the smallest one the shrinker found,
+together with a replay token. `check_report` returns the same information as
+`Failure`/`Report` data (`value`, `cases`, `token()`), and `quick.replay`
+reproduces a token. Generators exist for `bool`, `int`, `f64` and `string`;
+`new_rng(seed)` makes a run reproducible, and
+`Config{ seed: ..., max_count: ..., shrink: ..., max_shrinks: ... }` pins them.
+Shrinking is a bounded greedy search, not a proof of global minimality.
 
 ## Running a subset
 
@@ -114,7 +178,28 @@ selection as a failure, including when no filter is set:
 v run scripts/run-tests.vsh dir/ --file http --fn 'test_login*'
 ```
 
+To run only the tests a change can reach, use `--changed`:
+
+```bash
+v test --changed                     # changed since HEAD
+v test --changed=origin/master dir/   # changed since the merge base with a ref
+```
+
+The changed set comes from Git: the committed range, the index, the working tree
+and untracked files. A test file is kept when it changed itself or when the
+compiler parses a changed file for it (`v -print-v-files`), so the filter follows
+real imports. A test whose dependency cone cannot be computed is kept rather
+than skipped, and with nothing changed, nothing runs.
+
+It runs the compiler named by `VEXE` when that is set, and `v` from `PATH` otherwise.
+
 See `references/TROUBLESHOOTING.md` for other causes of tests not running.
+
+## Nested builds
+
+`v test` clears `VFLAGS` before running a test. To reuse the session's compiler flags
+in a nested build, add `os.split_args(os.getenv('VTEST_VFLAGS'))!` to the arguments
+after `@VEXE` and before the source path.
 
 ## Measuring coverage
 

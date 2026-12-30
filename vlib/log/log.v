@@ -26,7 +26,18 @@ pub enum TimeFormat {
 	tf_custom_format // 'MMMM Do YY N kk:mm:ss A' output like: January 1st 22 AD 13:45:33 PM
 }
 
-const stderr = os.stderr()
+// stderr and stdout are shared by all loggers. A Log stores the pointer itself in its
+// `output_stream`, so it owns no per-instance copy that `free()` would have to release,
+// and copies of a Log, or threads logging through it, can not see a freed stream.
+const stderr = new_std_stream(os.stderr())
+const stdout = new_std_stream(os.stdout())
+
+// new_std_stream returns a heap copy of `f`, that lives until the program exits.
+fn new_std_stream(f os.File) &os.File {
+	return &os.File{
+		...f
+	}
+}
 
 // Log represents a logging object
 pub struct Log {
@@ -69,12 +80,12 @@ pub fn (mut l Log) set_output_label(label string) {
 	l.output_label = label
 }
 
-// set_output_path sets the file to which output is logged to.
+// set_output_path changes the log file, retaining console output if enabled.
 pub fn (mut l Log) set_output_path(output_file_path string) {
 	if l.ofile.is_opened {
 		l.ofile.close()
 	}
-	l.output_target = .file
+	if l.output_target != .both { l.output_target = .file }
 	l.output_file_name = os.join_path(os.real_path(output_file_path), l.output_label)
 	ofile := os.open_append(l.output_file_name) or {
 		panic('error while opening log file ' + l.output_file_name + ' for appending')
@@ -83,13 +94,18 @@ pub fn (mut l Log) set_output_path(output_file_path string) {
 }
 
 // set_output_stream sets the output stream to write log e.g. stderr, stdout, etc.
+// The Log never frees `stream`. A pointer argument, like `&writer`, stays owned by the caller,
+// and must outlive its use by the Log. A value argument, like `os.stderr()`, is copied
+// into a new heap box, that is not freed either; prefer passing a pointer when the stream
+// is replaced often, and `-gc none` is used.
 pub fn (mut l Log) set_output_stream(stream io.Writer) {
 	l.output_stream = stream
 }
 
 // log_to_console_too turns on logging to the console too, in addition to logging to a file.
-// You have to call it *after* calling .set_output_path(output_file_path).
+// Call it after set_output_path. Repeated calls leave console logging enabled.
 pub fn (mut l Log) log_to_console_too() {
+	if l.output_target == .both { return }
 	if l.output_target != .file {
 		panic('log_to_console_too should be called *after* .set_output_path')
 	}
@@ -329,6 +345,6 @@ pub fn (l Log) get_local_time() bool {
 // It will also silence the deprecation note in the transition period.
 pub fn use_stdout() {
 	mut l := new_thread_safe_log()
-	l.set_output_stream(os.stdout())
+	l.set_output_stream(stdout)
 	set_logger(l)
 }

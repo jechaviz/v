@@ -318,6 +318,24 @@ fn test_complex_cpow() {
 	assert math.tolerance(result.im, c2.im, 1e-12)
 }
 
+fn test_complex_cpow_real_exponent() {
+	zero := cmplx.complex(0, 0)
+	squared := zero.cpow(cmplx.complex(2, 0))
+	assert squared.re == 0.0
+	assert squared.im == 0.0
+
+	zeroth_power := zero.cpow(zero)
+	assert zeroth_power.re == 1.0
+	assert zeroth_power.im == 0.0
+
+	for component in [1e-200, 1e200] {
+		base := cmplx.complex(component, 0)
+		result := base.cpow(cmplx.complex(1, 0))
+		assert result.re / component == 1.0
+		assert result.im == 0.0
+	}
+}
+
 fn test_complex_cpow_conjugate_small_components() {
 	c := cmplx.complex(-1, 2)
 	p := cmplx.complex(8, 9)
@@ -787,4 +805,34 @@ fn test_complex_re_im() {
 	c := cmplx.complex(2.1, 9.05)
 	assert c.re == 2.1
 	assert c.im == 9.05
+}
+
+fn test_complex_division_extreme_magnitudes() {
+	for x in [1e200, 1e-200, math.max_f64, math.f64_from_bits(1)] {
+		z := cmplx.complex(x, x)
+		q := z / z
+		assert q.re == 1 && q.im == 0
+		rotated := cmplx.complex(-x, x).divide(z)
+		assert rotated.re == 0 && rotated.im == 1
+	}
+	// The numerator alone can overflow even when the denominator is small.
+	q := cmplx.complex(math.max_f64, math.max_f64) / cmplx.complex(2, 2)
+	assert q.re == math.max_f64 / 2 && q.im == 0
+	for x in [1e200, 1e-200, math.max_f64] {
+		inv := cmplx.complex(x, x).mulinv()
+		assert math.abs(inv.re * x - 0.5) < 1e-14
+		assert math.abs(inv.im * x + 0.5) < 1e-14
+	}
+}
+
+fn test_complex_str_preserves_signed_imaginary_zero() {
+	assert cmplx.complex(1, -0.0).str() == '1.000000-0.000000i'
+	assert cmplx.complex(1, 0.0).str() == '1.000000+0.000000i'
+}
+
+fn test_scaled_division_preserves_negative_imaginary_zero() {
+	neg_zero := math.copysign(0.0, -1.0)
+	q := cmplx.complex(-math.max_f64, neg_zero) / cmplx.complex(2, neg_zero)
+	assert q.re == -math.max_f64 / 2
+	assert q.im == 0 && math.signbit(q.im)
 }

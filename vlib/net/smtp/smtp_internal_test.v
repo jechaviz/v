@@ -4,6 +4,23 @@ import encoding.base64
 import os
 import rand
 import time
+import io
+import net
+
+const test_attachment_bytes = [u8(`a`), `t`, `t`, `a`, `c`, `h`, `m`, `e`, `n`, `t`]
+const test_data_bytes = [u8(`d`), `a`, `t`, `a`]
+
+fn test_single_part_message_declares_mime_version() {
+	for kind in [BodyType.text, .html] {
+		mail := Mail{
+			body_type: kind
+			body:      'hello'
+		}
+		headers := mail.message_data().all_before('\r\n\r\n').split('\r\n')
+		assert headers.filter(it == 'MIME-Version: 1.0').len == 1
+		assert 'Content-Transfer-Encoding: base64' in headers
+	}
+}
 
 fn test_mail_message_data_with_attachment_has_valid_multipart_boundaries() {
 	mail := Mail{
@@ -15,7 +32,7 @@ fn test_mail_message_data_with_attachment_has_valid_multipart_boundaries() {
 		attachments: [
 			Attachment{
 				filename: 'note.txt'
-				bytes:    'attachment'.bytes()
+				bytes:    test_attachment_bytes
 			},
 		]
 	}
@@ -67,7 +84,7 @@ fn test_mail_message_data_with_text_html_and_attachment_uses_nested_multipart() 
 			attachments: [
 				Attachment{
 					filename: 'note.txt'
-					bytes:    'attachment'.bytes()
+					bytes:    test_attachment_bytes
 				},
 			]
 		}
@@ -393,6 +410,21 @@ fn test_send_auth_rejects_plaintext_credentials() {
 	assert false, 'send_auth must enforce the TLS requirement itself'
 }
 
+fn test_send_auth_rejects_a_nul_in_the_credentials_before_sending_them() {
+	mut client := Client{
+		Config:    Config{
+			username: 'user'
+			password: 'pass\x00word'
+		}
+		encrypted: true
+	}
+	client.send_auth() or {
+		assert err.msg().contains('NUL')
+		return
+	}
+	assert false, 'send_auth must refuse a NUL byte in the password'
+}
+
 fn test_tls_validation_rejects_untrusted_and_mismatched_certificates_before_auth() ! {
 	helper := os.join_path(@VMODROOT, 'vlib', 'net', 'smtp', 'testdata', 'smtp_tls_test_server.v')
 	assert os.exists(helper)
@@ -450,21 +482,26 @@ fn smtp_tls_test_case(executable string, starttls bool, hostname string, verify 
 		os.rm(result_path) or {}
 	}
 
-	mut ready := false
-	for _ in 0 .. 250 {
+	// The server renames the complete ready file into place. Windows can still
+	// refuse to open a file that another process has just written (a virus
+	// scanner can hold it briefly), so a failed read is retried as well.
+	mut port := 0
+	ready_watch := time.new_stopwatch()
+	for ready_watch.elapsed() < 5 * time.second {
 		if os.exists(ready_path) {
-			ready = true
-			break
+			if text := os.read_file(ready_path) {
+				port = text.trim_space().int()
+				break
+			}
 		}
 		if !server.is_alive() {
 			return error('SMTP TLS test server exited before listening')
 		}
-		time.sleep(20 * time.millisecond)
+		time.sleep(time.millisecond)
 	}
-	if !ready {
+	if port == 0 {
 		return error('SMTP TLS test server did not become ready')
 	}
-	port := os.read_file(ready_path)!.trim_space().int()
 	mut client_state := 'CONNECTED'
 	mut client := new_client(Config{
 		server:   hostname
@@ -486,8 +523,20 @@ fn smtp_tls_test_case(executable string, starttls bool, hostname string, verify 
 	if server.code != 0 {
 		return error('SMTP TLS test server failed with exit code ${server.code}')
 	}
-	server_result := os.read_file(result_path)!.trim_space()
+	server_result := read_smtp_tls_server_file(result_path)!.trim_space()
 	return '${client_state}:${server_result}'
+}
+
+// read_smtp_tls_server_file reads a file that the exited test server wrote last,
+// retrying briefly for the same reason as the ready file.
+fn read_smtp_tls_server_file(path string) !string {
+	for _ in 0 .. 100 {
+		if text := os.read_file(path) {
+			return text
+		}
+		time.sleep(20 * time.millisecond)
+	}
+	return os.read_file(path)
 }
 
 fn test_attachment_filename_crlf_cannot_inject_headers() {
@@ -503,7 +552,7 @@ fn test_attachment_filename_crlf_cannot_inject_headers() {
 		attachments: [
 			Attachment{
 				filename: 'x"\r\nBcc: victim@example.com\r\nX'
-				bytes:    'data'.bytes()
+				bytes:    test_data_bytes
 			},
 		]
 	}
@@ -516,7 +565,7 @@ fn test_attachment_cid_and_filename_strip_single_newline_bytes() {
 	attachment := Attachment{
 		cid:      'image\r\nX-Test: injected\r\n\r\nend'
 		filename: 'a\\b"; name="other\r\n.txt'
-		bytes:    'data'.bytes()
+		bytes:    test_data_bytes
 	}
 	data := attachment.to_string()
 	assert data.contains('Content-ID: <imageX-Test: injectedend>\r\n')
@@ -543,4 +592,253 @@ fn test_attachment_clean_values_preserve_headers_and_payload() {
 	assert data.contains('Content-ID: <report@example.com>\r\n')
 	assert data.contains('Content-Disposition: attachment; filename="report.txt"\r\n')
 	assert data.ends_with('AAH/')
+}
+
+// smtp_recv_send serves a full send() round: EHLO, MAIL FROM, one or more
+// RCPT TO, DATA + message body, then the final 250. All received `RCPT TO:`
+// lines are forwarded back via the result channel, joined by '\n'.
+fn smtp_recv_send(mut listener net.TcpListener, result chan string) {
+	defer {
+		listener.close() or {}
+	}
+	mut conn := listener.accept() or { return }
+	defer {
+		conn.close() or {}
+	}
+	conn.write_string('220 localhost ESMTP ready\r\n') or { return }
+	_ := conn.read_line() // drain EHLO
+	conn.write_string('250 OK\r\n') or { return }
+
+	mut got := []string{}
+	mut in_data := false
+	mut reader := io.new_buffered_reader(reader: conn)
+	for {
+		line := reader.read_line() or { break }
+		if line == 'DATA' {
+			conn.write_string('354 End data with <CR><LF>.<CR><LF>\r\n') or { break }
+			in_data = true
+			continue
+		}
+		if in_data {
+			if line == '.' {
+				conn.write_string('250 OK\r\n') or { break }
+				break
+			}
+			// message body
+			continue
+		}
+		if line.starts_with('RCPT TO:') {
+			got << line
+			if line == 'RCPT TO:<b@ex.com>' {
+				conn.write_string('251 User not local; will forward to <new@ex.com>\r\n') or { break }
+				continue
+			}
+		}
+		conn.write_string('250 OK\r\n') or { break }
+	}
+	result <- got.join('\n')
+}
+
+// send() must turn every recipient class (To, Cc, Bcc) into an envelope RCPT
+// TO, skipping empty ';'-separated entries (no `RCPT TO:<>`) and stripping
+// display names down to the bare mailbox. A forwarded recipient (251) is accepted.
+fn test_send_includes_to_cc_and_bcc_in_envelope() ! {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	port := listener.addr()!.port()!
+	result := chan string{}
+
+	spawn smtp_recv_send(mut listener, result)
+	mut client := new_client(Config{ server: '127.0.0.1', port: int(port) })!
+	// To: with empty entries and a display name; Cc and Bcc as extra classes.
+	client.send(Mail{
+		from:    'sender@example.com'
+		to:      ' ;;User <a@ex.com> ;   ; b@ex.com; '
+		cc:      ' ;; "Doe; John" <john@ex.com>; cc@ex.com ; ; '
+		bcc:     ' ;; Bcc Two <bcc@ex.com> ; ; '
+		subject: 'test'
+	})!
+	client.conn.close() or {}
+
+	expected := [
+		'RCPT TO:<a@ex.com>',
+		'RCPT TO:<b@ex.com>',
+		'RCPT TO:<john@ex.com>',
+		'RCPT TO:<cc@ex.com>',
+		'RCPT TO:<bcc@ex.com>',
+	]
+	received := <-result
+	assert received == expected.join('\n')
+}
+
+fn smtp_timeout_test_server(mut listener net.TcpListener, done chan bool) {
+	defer {
+		listener.close() or {}
+		done <- true
+	}
+	mut conn := listener.accept() or { panic(err) }
+	defer {
+		conn.close() or {}
+	}
+	conn.write_string('220 localhost ESMTP ready\r\n') or { panic(err) }
+	ehlo := conn.read_line().trim_space()
+	assert ehlo == 'EHLO [127.0.0.1]'
+	conn.write_string('250-localhost\r\n250 OK\r\n') or { panic(err) }
+	quit := conn.read_line().trim_space()
+	assert quit == 'QUIT'
+	conn.write_string('221 Bye\r\n') or { panic(err) }
+}
+
+fn test_client_timeout_configures_tcp_conn() ! {
+	timeout := 7 * time.second
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	port := listener.addr()!.port()!
+	done := chan bool{}
+	spawn smtp_timeout_test_server(mut listener, done)
+	mut client := new_client(Config{
+		server:  '127.0.0.1'
+		port:    int(port)
+		timeout: timeout
+	})!
+	assert client.is_open
+	assert client.conn.read_timeout() == timeout
+	assert client.conn.write_timeout() == timeout
+	client.quit()!
+	assert !client.is_open
+	_ := <-done
+}
+
+fn smtp_drop_connection(mut listener net.TcpListener, reply string) ! {
+	mut conn := listener.accept()!
+	defer {
+		conn.close() or {}
+	}
+	conn.set_read_timeout(5 * time.second)
+	conn.write_string('220 localhost ready\r\n')!
+	assert conn.read_line().starts_with('EHLO ')
+	conn.write_string('250 OK\r\n')!
+	assert conn.read_line().trim_space() in ['MAIL FROM:<sender@example.com>', 'QUIT']
+	if reply != '' {
+		conn.write_string(reply)!
+	}
+}
+
+fn test_reconnect_after_connection_loss() ! {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	port := listener.addr()!.port()!
+	first := spawn smtp_drop_connection(mut listener, '')
+	mut client := new_client(Config{
+		server:  '127.0.0.1'
+		port:    int(port)
+		timeout: 5 * time.second
+	})!
+	if _ := client.send(Mail{ from: 'sender@example.com', to: 'receiver@example.com' }) {
+		assert false, 'expected a missing MAIL FROM reply'
+	}
+	first.wait()!
+	assert !client.is_open
+	client.quit()!
+	for reply in ['421 Closing connection\r\n', '421\r\n'] {
+		closing := spawn smtp_drop_connection(mut listener, reply)
+		client.reconnect()!
+		if _ := client.send(Mail{ from: 'sender@example.com', to: 'receiver@example.com' }) {
+			assert false, 'expected a 421 error'
+		}
+		closing.wait()!
+		assert !client.is_open
+	}
+	second := spawn smtp_drop_connection(mut listener, '')
+	client.reconnect()!
+	if _ := client.quit() {
+		assert false, 'expected a missing QUIT reply'
+	}
+	second.wait()!
+	assert !client.is_open
+	done := chan bool{}
+	spawn smtp_timeout_test_server(mut listener, done)
+	client.reconnect()!
+	client.quit()!
+	_ := <-done
+}
+
+fn smtp_drop_setup(mut listener net.TcpListener, greet bool) ! {
+	mut conn := listener.accept()!
+	defer {
+		conn.close() or {}
+	}
+	if greet {
+		conn.set_read_timeout(5 * time.second)
+		conn.write_string('220 localhost ready\r\n')!
+		assert conn.read_line().starts_with('EHLO ')
+	}
+}
+
+fn test_reconnect_after_failed_setup() ! {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	mut client := Client{
+		Config: Config{
+			server:  '127.0.0.1'
+			port:    int(listener.addr()!.port()!)
+			timeout: 5 * time.second
+		}
+	}
+	for greet in [false, true] {
+		server := spawn smtp_drop_setup(mut listener, greet)
+		if _ := client.reconnect() {
+			assert false, 'expected a failed SMTP handshake'
+		}
+		server.wait()!
+		assert !client.is_open
+		assert !client.encrypted
+		assert client.reader == none
+	}
+	done := chan bool{}
+	spawn smtp_timeout_test_server(mut listener, done)
+	client.reconnect()!
+	client.quit()!
+	_ := <-done
+}
+
+fn test_rejected_recipient_resets_transaction() ! {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	defer { listener.close() or {} }
+	port := listener.addr()!.port()!
+	server := spawn fn (mut listener net.TcpListener) ! {
+		mut conn := listener.accept()!
+		defer { conn.close() or {} }
+		conn.set_read_timeout(5 * time.second)
+		conn.write_string('220 ready\r\n')!
+		assert conn.read_line().starts_with('EHLO ')
+		conn.write_string('250 OK\r\n')!
+		for i in 0 .. 2 {
+			assert conn.read_line().starts_with('MAIL FROM:')
+			conn.write_string('250 OK\r\n')!
+			assert conn.read_line().starts_with('RCPT TO:')
+			conn.write_string('550 denied\r\n')!
+			assert conn.read_line().trim_space() == 'RSET'
+			conn.write_string(if i == 0 { '250 reset\r\n' } else { '500 failed\r\n' })!
+		}
+	}(mut listener)
+	mut client := new_client(server: '127.0.0.1', port: int(port), timeout: 5 * time.second)!
+	for i in 0 .. 2 {
+		if _ := client.send(Mail{ from: 'a@example.com', to: 'b@example.com' }) {
+			assert false
+		} else {
+			assert err.msg().contains('550')
+		}
+		assert client.is_open == (i == 0)
+	}
+	server.wait()!
+}
+
+fn test_top_level_attachments_with_alternative_bodies() {
+	for html in ['', '<p>body</p>'] {
+		mail := Mail{
+			text:        Message{ body: 'body', attachments: [Attachment{ filename: 'text.txt', bytes: test_data_bytes }] }
+			html:        Message{ body: html }
+			attachments: [Attachment{ filename: 'outer.txt', bytes: test_attachment_bytes }]
+		}
+		message := mail.message_data()
+		assert message.count('filename="outer.txt"') == 1
+		assert message.count('filename="text.txt"') == 1
+	}
 }

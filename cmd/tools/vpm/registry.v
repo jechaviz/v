@@ -13,6 +13,7 @@ import time
 const registry_key_env = 'VPM_REGISTRY_KEY'
 const registry_key_file_name = 'signing.key'
 const registry_signature_file_name = 'signature.sig'
+const registry_advisories_file_name = 'advisories.json'
 
 // RegistryConfig is the configuration document served at the registry root.
 // It tells clients where to find artifacts and whether authentication is required.
@@ -201,6 +202,10 @@ pub fn (r &Registry) search(query string) []RegistryEntry {
 	for _, entry in r.modules {
 		if entry.name.contains(query) {
 			results << entry
+			continue
+		}
+		if entry.versions.any(it.description.contains(query)) {
+			results << entry
 		}
 	}
 	return results
@@ -248,6 +253,13 @@ fn registry_artifact_component(value string) bool {
 // registry_index_path returns the path to the registry index file.
 fn registry_index_path() string {
 	return os.join_path(registry_dir(), 'index.json')
+}
+
+// registry_advisories_path returns the advisory feed file of this registry. It
+// sits beside the index and is served as-is, so an operator can update it
+// without republishing the registry.
+fn registry_advisories_path() string {
+	return os.join_path(registry_dir(), registry_advisories_file_name)
 }
 
 // registry_key_path returns the path to the registry's signing key, kept
@@ -303,10 +315,30 @@ pub fn (r &Registry) save() ! {
 	}
 }
 
-// load_registry loads the registry from disk, or returns an empty registry.
-pub fn load_registry() Registry {
-	data := os.read_file(registry_index_path()) or { return new_registry() }
-	return import_json(data) or { new_registry() }
+// Check the directory entry itself so a dangling link is not mistaken for a missing file.
+fn registry_path_missing(path string) bool {
+	os.lstat(path) or { return os.is_not_exist(err) }
+	return false
+}
+
+// load_registry loads the registry from disk. A missing index is an empty
+// registry, which is what a fresh installation has; an index that exists but
+// cannot be read or parsed is an error, because serving it as empty would hide
+// a damaged registry from its operator.
+pub fn load_registry() !Registry {
+	index_path := registry_index_path()
+	data := os.read_file(index_path) or {
+		if os.is_not_exist(err) {
+			dir := os.dir(index_path)
+			if registry_path_missing(dir) || (os.is_dir(dir) && registry_path_missing(index_path)) {
+				return new_registry()
+			}
+		}
+		return error('failed to read registry index `${index_path}`: ${err.msg()}')
+	}
+	return import_json(data) or {
+		return error('failed to parse registry index `${index_path}`: ${err.msg()}')
+	}
 }
 
 // RegistryResponse is one registry answer as it goes over the wire: a status,
@@ -444,11 +476,20 @@ fn read_registry_artifact(registry Registry, name string, version string, archiv
 // of its own, and adding one means giving `route` the case to map it.
 const not_found_body = '{"error": "not found"}'
 
+// registry_error_body is what a route answers when the registry's own data is
+// unusable. `route` maps it to 500, so a broken document is never handed to a
+// client as a successful answer.
+const registry_error_body = '{"error": "internal server error"}'
+
 // route answers one request through the router and gives it a status. The
 // router itself returns text; this is where that text becomes an HTTP response.
 pub fn route(registry Registry, method string, path string, query map[string]string, opts RequestOptions) RegistryResponse {
 	body := handle_request(registry, method, path, query, opts)
-	status_code := if body == not_found_body { 404 } else { 200 }
+	status_code := match body {
+		not_found_body { 404 }
+		registry_error_body { 500 }
+		else { 200 }
+	}
 	return RegistryResponse{
 		status_code: status_code
 		body:        body
@@ -524,6 +565,12 @@ pub fn handle_request(registry Registry, method string, path string, query map[s
 	if path == '/api/changes' && method == 'GET' {
 		since := (query['since'] or { '0' }).i64()
 		return json2.encode(registry.changes_since(since))
+	}
+
+	// GET /advisories.json serves the security advisories this registry
+	// publishes for the modules it hosts.
+	if path == '/advisories.json' && method == 'GET' {
+		return registry.advisories_json()
 	}
 
 	// GET /<module>/@v/<version>.zip streams the published archive. The bytes
@@ -625,6 +672,23 @@ fn (r &Registry) canonical_json() string {
 	return json2.encode(SignedIndex{
 		modules: modules
 	})
+}
+
+// advisories_json returns the advisory feed this registry serves. A registry
+// that publishes none serves an empty array; a feed that cannot be parsed is
+// reported as a server error rather than as an empty feed, since an empty feed
+// would claim there is nothing to fix.
+pub fn (r &Registry) advisories_json() string {
+	path := registry_advisories_path()
+	if !os.exists(path) && !os.is_link(path) {
+		return '[]'
+	}
+	if !os.is_file(path) {
+		return registry_error_body
+	}
+	data := os.read_file(path) or { return registry_error_body }
+	advisories := parse_advisories(data) or { return registry_error_body }
+	return json2.encode(advisories)
 }
 
 // signature signs the canonical form of the index and returns a hex-encoded

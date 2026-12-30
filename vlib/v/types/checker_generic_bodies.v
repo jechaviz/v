@@ -27,13 +27,16 @@ fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params
 	if params.len == 0 {
 		return
 	}
+	// Direct checker clients can bypass check_semantics_opt. Warm the parent
+	// before making body forks, whose private scan results do not flow back.
+	tc.comptime_methods_loop_exists()
 	constraints := tc.generic_constraints_of(node)
 	for name, _ in params {
 		if name !in constraints {
 			// As the check of its instances, for the program's own functions: a
 			// library function that the program reaches costs it no check here.
 			if tc.diagnostic_files.len == 0 || tc.cur_file in tc.diagnostic_files {
-				tc.check_generic_fn_body_visibility(node, fn_idx)
+				tc.check_generic_fn_body_visibility(node, fn_idx, params)
 			}
 			return
 		}
@@ -161,13 +164,102 @@ fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params
 // for `s lib.S` is as wrong in `fn f[T](mut s lib.S, x T)` as in a function
 // without type parameters. A member reached through a type parameter has no
 // type in that check, and is left to the instances with the rest of the body.
-fn (mut tc TypeChecker) check_generic_fn_body_visibility(node flat.Node, fn_idx int) {
+// An undeclared name is wrong in every instance too, so the check also reports
+// an unknown identifier of a statement that does not depend on the type
+// parameters: `arr` in `new_len := arr.len * n` is undefined whether `T` is
+// `int` or `string`.
+// Return arity is fixed by the declaration too. Concrete return types can be
+// checked here when the returned expression does not depend on a type parameter.
+// As in check_concrete_instance_members, calls and locals with unresolved
+// initializers can have provisional types. Defer them so the original method
+// or initializer diagnostic is preserved.
+fn (mut tc TypeChecker) check_generic_fn_body_visibility(node flat.Node, fn_idx int, params map[u32]bool) {
 	open := tc.check_generic_fn_body_as(node, fn_idx, map[u32]u32{})
+	dependent := tc.type_param_dependent_names(node, params)
+	mut statements := map[int]bool{}
 	for err in open.errors {
-		if is_visibility_error(err.msg) {
+		if err.kind == .return_mismatch && tc.generic_return_in_comptime_scope(err.node, fn_idx) {
+			continue
+		}
+		if is_visibility_error(err.msg)
+			|| is_generic_return_arity_error(err)
+			|| (err.kind == .unknown_type && tc.valid_node_id(err.node)
+				&& tc.a.node(err.node).kind == .comptime_if
+				&& comptime_cond_has_type_test(tc.a.node(err.node).value))
+			|| (is_concrete_return_error(err) && !type_id_names_any(node.typ, params)
+				&& tc.operand_is_plain(err.node)
+				&& !tc.value_is_type_tested(err.node, fn_idx)
+				&& tc.locals_have_plain_initializers(err.node, fn_idx, 0)
+				&& !tc.diagnostic_depends_on_type_params(err.node, fn_idx, dependent, params, mut
+					statements))
+			|| (err.kind == .unknown_ident
+				&& (tc.is_comptime_selector_operand(err.node)
+					|| tc.is_generic_return_operand(err.node, fn_idx, dependent)
+					|| !tc.diagnostic_depends_on_type_params(err.node, fn_idx, dependent, params, mut
+						statements))) {
 			tc.errors << err
 		}
 	}
+}
+
+// In return a + missing, the type of a cannot supply a declaration for missing.
+// Follow only arithmetic and parentheses so implicit callback scopes stay deferred.
+fn (tc &TypeChecker) is_generic_return_operand(id flat.NodeId, fn_idx int, dependent map[string]bool) bool {
+	node := tc.checked_node(id) or { return false }
+	if node.kind != .ident || node.value in dependent {
+		return false
+	}
+	mut parent_id := tc.direct_parent_id(id)
+	for tc.valid_node_id(parent_id) {
+		parent := tc.a.node(parent_id)
+		if parent.kind == .return_stmt {
+			return !tc.generic_return_in_comptime_scope(parent_id, fn_idx)
+		}
+		if parent.kind != .paren && !(parent.kind == .infix && parent.op in [.plus, .minus, .mul,
+			.div, .mod]) {
+			return false
+		}
+		parent_id = tc.direct_parent_id(parent_id)
+	}
+	return false
+}
+
+// The receiver may depend on T, but a bare name in obj.$(name) must resolve independently.
+fn (tc &TypeChecker) is_comptime_selector_operand(id flat.NodeId) bool {
+	node := tc.checked_node(id) or { return false }
+	if node.kind != .ident {
+		return false
+	}
+	parent := tc.checked_node(tc.direct_parent_id(id)) or { return false }
+	return parent.kind == .selector && parent.value == '\$' && parent.children_count == 2
+		&& tc.a.child(parent, 1) == id
+}
+
+// A return inside a reflected loop or conditional may never be selected.
+// Leave those statements to the specialized body.
+fn (tc &TypeChecker) generic_return_in_comptime_scope(id flat.NodeId, fn_idx int) bool {
+	mut current := id
+	for _ in 0 .. 4096 {
+		if int(current) == fn_idx {
+			return false
+		}
+		node := tc.checked_node(current) or { return true }
+		if node.kind in [.comptime_for, .comptime_if] {
+			return true
+		}
+		current = tc.direct_parent_id(current)
+	}
+	return true
+}
+
+fn is_generic_return_arity_error(err TypeError) bool {
+	if err.kind != .return_mismatch {
+		return false
+	}
+	return err.msg == 'unexpected argument, current function does not return anything'
+		|| (err.msg.starts_with('expected ')
+			&& (err.msg.ends_with(' argument') || err.msg.ends_with(' arguments')
+				|| err.msg.contains(' argument, but got ') || err.msg.contains(' arguments, but got ')))
 }
 
 // is_visibility_error reports whether `msg` says that a module uses what is
@@ -211,8 +303,19 @@ struct GenericBodyDiagnostics {
 // check_generic_fn_body_as checks the body of the generic function `node` in a
 // fork of the checker, with each type parameter that `texts` names as the type
 // written there, or with its type parameters open when it names none.
-fn (tc &TypeChecker) check_generic_fn_body_as(node flat.Node, fn_idx int, texts map[u32]u32) GenericBodyDiagnostics {
+fn (mut tc TypeChecker) check_generic_fn_body_as(node flat.Node, fn_idx int, texts map[u32]u32) GenericBodyDiagnostics {
 	w := tc.checked_generic_fn_body(node, fn_idx, texts, false)
+	$if ownership ? {
+		// Transform lowers clones of the template from the source nodes. The
+		// fork's per-node decisions do not flow back with its diagnostics, so
+		// keep them with the checker that owns the template. Only the open
+		// check is merged: with the type parameters unresolved, a decision it
+		// records that does not depend on them is exact, while a witness
+		// check's decision may hold for that type alone.
+		if texts.len == 0 {
+			tc.ownership_merge_generated_index_moves(w)
+		}
+	}
 	return GenericBodyDiagnostics{
 		errors:  w.errors
 		notices: w.notices
@@ -224,7 +327,10 @@ fn (tc &TypeChecker) check_generic_fn_body_as(node flat.Node, fn_idx int, texts 
 // `keep_placeholders`, it keeps the types that are a type parameter itself too
 // (see placeholder_types).
 fn (tc &TypeChecker) checked_generic_fn_body(node flat.Node, fn_idx int, texts map[u32]u32, keep_placeholders bool) &TypeChecker {
-	mut w := tc.fork_for_parallel_check()
+	// This checker waits for the fork, which reports only diagnostics and
+	// types: it reads the ownership summaries in place, copying one only
+	// before it records a fact there.
+	mut w := tc.fork_for_parallel_check_sharing_summaries()
 	w.keep_placeholder_types = keep_placeholders
 	w.fn_context.node_id = fn_idx
 	w.fn_context.concrete_generic_receiver_specialization =
@@ -252,8 +358,7 @@ fn (tc &TypeChecker) checked_generic_fn_body(node flat.Node, fn_idx int, texts m
 		w.ownership_begin_fn(node)
 	}
 	w.push_scope()
-	for i in 0 .. node.children_count {
-		param_id := tc.a.child(&node, i)
+	for param_id in tc.a.children_of(&node) {
 		w.insert_fn_param_binding(param_id, tc.a.node(param_id))
 	}
 	w.insert_implicit_veb_ctx(node)
@@ -321,7 +426,7 @@ fn (tc &TypeChecker) instance_type_text(text_id u32) u32 {
 			return tc.type_param_texts[param] or { text_id }
 		}
 	}
-	if typ := tc.cur_scope.lookup(text) {
+	if typ := tc.cur_scope.lookup_id(flat.source_type_id(text)) {
 		if typ !is Unknown { return typ.source_type_id() }
 	}
 	return text_id
@@ -482,16 +587,10 @@ fn (tc &TypeChecker) comptime_conditions_on(node flat.Node, param u32, names []u
 	// The locals whose values come from the type parameters, `y := x`.
 	dependent := tc.type_param_dependent_names(node, name_set)
 	mut conditions := []string{}
-	mut stack := []flat.NodeId{}
-	for i in 0 .. node.children_count {
-		stack << tc.a.child(&node, i)
-	}
+	mut stack := tc.a.children_of(&node).clone()
 	for stack.len > 0 {
 		id := stack.pop()
-		if !tc.valid_node_id(id) {
-			continue
-		}
-		current := tc.a.node(id)
+		current := tc.checked_node(id) or { continue }
 		if current.kind == .comptime_if {
 			mut tested := tc.comptime_tested_params(current.value, node, names, false)
 			for tested_name in comptime_condition_tested_names(current.value) {
@@ -502,9 +601,7 @@ fn (tc &TypeChecker) comptime_conditions_on(node flat.Node, param u32, names []u
 			}
 			conditions << comptime_condition_on_type_params(current.value, tested)
 		}
-		for i in 0 .. current.children_count {
-			stack << tc.a.child(current, i)
-		}
+		stack << tc.a.children_of(current)
 	}
 	return conditions
 }
@@ -562,10 +659,7 @@ fn (tc &TypeChecker) type_param_branch_classes(node flat.Node, texts map[u32][]u
 			classes[name] = [options.clone()]
 			continue
 		}
-		mut option_names := []u32{cap: options.len}
-		for option in options {
-			option_names << tc.parse_type(option).source_type_id()
-		}
+		option_names := options.map(tc.parse_type(it).source_type_id())
 		// The terms that each type meets, a mark for each term.
 		mut marks := []string{len: options.len}
 		// The conditions are source text that spells the type parameter.
@@ -635,8 +729,7 @@ fn (tc &TypeChecker) generic_body_combinations(node flat.Node, texts map[u32][]u
 	names := texts.keys()
 	mut seen := map[u64][]int{}
 	for i, combination in combinations {
-		key := type_param_combination_key(names, combination)
-		seen[key] << i
+		seen[type_param_combination_key(names, combination)] << i
 	}
 	classes := tc.type_param_branch_classes(node, texts, constraints)
 	for combination in type_param_way_combinations(names, classes, generic_body_instance_budget,
@@ -697,10 +790,7 @@ fn type_param_way_combinations(names []u32, classes map[u32][][]u32, budget int,
 	if ways > budget {
 		mut firsts := map[u32][]u32{}
 		for name in names {
-			mut first := []u32{cap: classes[name].len}
-			for group in classes[name] {
-				first << group[0]
-			}
+			first := classes[name].map(it[0])
 			firsts[name] = first
 		}
 		return type_param_combinations(firsts, budget)
@@ -725,10 +815,7 @@ fn type_param_way_combinations(names []u32, classes map[u32][][]u32, budget int,
 	}
 	combinations = []map[u32]u32{}
 	for texts in way_texts {
-		mut way_sizes := []int{cap: names.len}
-		for name in names {
-			way_sizes << texts[name].len
-		}
+		way_sizes := names.map(texts[it].len)
 		combinations << index_rows_combinations(names, texts, one_at_a_time_index_rows(way_sizes))
 	}
 	return combinations
@@ -1039,9 +1126,8 @@ fn (tc &TypeChecker) statements_with_errors(fn_idx int) map[int]bool {
 		if int(err.node) < first || int(err.node) > fn_idx {
 			continue
 		}
-		if statement := tc.enclosing_body_statement(err.node, fn_idx) {
-			statements[int(statement)] = true
-		}
+		statement := tc.enclosing_body_statement(err.node, fn_idx) or { continue }
+		statements[int(statement)] = true
 	}
 	return statements
 }
@@ -1059,10 +1145,7 @@ fn (tc &TypeChecker) first_node_below(id flat.NodeId) int {
 		if int(current) < first {
 			first = int(current)
 		}
-		node := tc.a.node(current)
-		for i in 0 .. node.children_count {
-			stack << tc.a.child(node, i)
-		}
+		stack << tc.a.children_of(tc.a.node(current))
 	}
 	return first
 }
@@ -1080,8 +1163,7 @@ fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[u3
 		names[flat.source_type_name(param)] = true
 	}
 	mut roots := []flat.NodeId{}
-	for i in 0 .. fn_node.children_count {
-		child_id := tc.a.child(&fn_node, i)
+	for child_id in tc.a.children_of(&fn_node) {
 		child := tc.a.node(child_id)
 		if child.kind == .param {
 			if child.value.len > 0 && type_id_names_any(child.typ, params) {
@@ -1098,10 +1180,7 @@ fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[u3
 		mut stack := roots.clone()
 		for stack.len > 0 {
 			id := stack.pop()
-			if !tc.valid_node_id(id) {
-				continue
-			}
-			node := tc.a.node(id)
+			node := tc.checked_node(id) or { continue }
 			match node.kind {
 				.decl_assign {
 					if tc.any_child_depends(node, 0, names, params) {
@@ -1127,9 +1206,7 @@ fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[u3
 				}
 				else {}
 			}
-			for i in 0 .. node.children_count {
-				stack << tc.a.child(node, i)
-			}
+			stack << tc.a.children_of(node)
 		}
 		if !changed {
 			break
@@ -1138,12 +1215,14 @@ fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[u3
 	return names
 }
 
-// any_child_depends reports whether a child of `node` from `first` on, but a
-// block, depends on `names` or `params` (see subtree_depends_on_type_params).
+// any_child_depends reports whether a child of `node` from `first` on, but the
+// body of a loop, depends on `names` or `params` (see
+// subtree_depends_on_type_params). An `unsafe` block is a value, not a body.
 fn (tc &TypeChecker) any_child_depends(node &flat.Node, first int, names map[string]bool, params map[u32]bool) bool {
 	for i in first .. node.children_count {
 		child_id := tc.a.child(node, i)
-		if tc.valid_node_id(child_id) && tc.a.node(child_id).kind != .block
+		child := tc.checked_node(child_id) or { continue }
+		if (child.kind != .block || child.value == 'unsafe')
 			&& tc.subtree_depends_on_type_params(child_id, names, params) {
 			return true
 		}
@@ -1180,6 +1259,63 @@ fn (tc &TypeChecker) diagnostic_depends_on_type_params(id flat.NodeId, fn_idx in
 	return depends
 }
 
+// defer_open_collection_errors postpones only checks that require the concrete
+// collection type. Other errors in the same statement still belong to the template.
+fn (mut tc TypeChecker) defer_open_collection_errors(fn_node flat.Node, first int) {
+	if tc.fn_context.generic_params.len == 0 {
+		return
+	}
+	mut params := map[u32]bool{}
+	for param in tc.fn_context.generic_params {
+		params[param] = true
+	}
+	dependent := tc.type_param_dependent_names(fn_node, params)
+	mut kept := first
+	for i in first .. tc.errors.len {
+		err := tc.errors[i]
+		if !tc.open_collection_error(err, dependent, params) {
+			tc.errors[kept] = err
+			kept++
+		}
+	}
+	tc.errors.trim(kept)
+}
+
+fn (tc &TypeChecker) open_collection_error(err TypeError, names map[string]bool, params map[u32]bool) bool {
+	if !tc.valid_node_id(err.node) {
+		return false
+	}
+	if err.kind == .cannot_index && err.msg.starts_with('non-integer index `')
+		&& err.msg.ends_with('(array type `unknown`)') {
+		index := tc.checked_node(tc.direct_parent_id(err.node)) or { return false }
+		return index.kind == .index && index.children_count == 2
+			&& tc.subtree_depends_on_type_params(tc.a.child(index, 0), names, params)
+	}
+	name := tc.a.node(err.node).value
+	if err.kind != .unknown_ident || name !in ['it', 'a', 'b'] {
+		return false
+	}
+	// The implicit iterator or comparator names exist only inside the argument
+	// of an array method whose receiver depends on a type parameter.
+	mut current := err.node
+	for _ in 0 .. 128 {
+		parent := tc.direct_parent_id(current)
+		node := tc.checked_node(parent) or { return false }
+		if node.kind in [.fn_decl, .fn_literal, .lambda_expr] {
+			break
+		}
+		if node.kind == .call && node.children_count > 1 && current != tc.a.child(node, 0) {
+			dsl := tc.unresolved_array_dsl_call_name(*node)
+			if dsl != '' && (name != 'it') == is_array_sort_dsl_call_name(dsl) {
+				callee := tc.a.child_node(node, 0)
+				return tc.subtree_depends_on_type_params(tc.a.child(callee, 0), names, params)
+			}
+		}
+		current = parent
+	}
+	return false
+}
+
 // enclosing_body_statement returns the statement of the body of the function
 // `fn_idx`, or of a block in it, that holds `id`.
 fn (tc &TypeChecker) enclosing_body_statement(id flat.NodeId, fn_idx int) ?flat.NodeId {
@@ -1214,23 +1350,15 @@ fn (tc &TypeChecker) subtree_depends_on_type_params(id flat.NodeId, names map[st
 	mut stack := [id]
 	for stack.len > 0 {
 		current := stack.pop()
-		if !tc.valid_node_id(current) {
-			continue
-		}
-		node := tc.a.node(current)
-		if node.kind == .ident && node.value in names {
-			return true
-		}
-		if type_id_names_any(node.typ, params) {
+		node := tc.checked_node(current) or { continue }
+		if (node.kind == .ident && node.value in names) || type_id_names_any(node.typ, params) {
 			return true
 		}
 		if node.kind !in [.string_literal, .char_literal, .int_literal, .float_literal]
 			&& node_value_names_any(node, params) {
 			return true
 		}
-		for i in 0 .. node.children_count {
-			stack << tc.a.child(node, i)
-		}
+		stack << tc.a.children_of(node)
 	}
 	return false
 }
@@ -1270,10 +1398,5 @@ fn node_value_names_any(node &flat.Node, names map[u32]bool) bool {
 	if value_id != 0 || node.kind != .call {
 		return type_id_names_any(value_id, names)
 	}
-	for arg in node.call_type_args() {
-		if type_id_names_any(arg, names) {
-			return true
-		}
-	}
-	return false
+	return node.call_type_args().any(type_id_names_any(it, names))
 }

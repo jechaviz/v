@@ -1,53 +1,26 @@
 import os
 import v.tempname
 
-const gct_vexe = @VEXE
-const gct_tests_dir = os.dir(@FILE)
-const gct_v3_dir = os.dir(gct_tests_dir)
-const gct_vlib_dir = os.dir(gct_v3_dir)
-const gct_v3_src = os.join_path(gct_v3_dir, 'v.v')
-const gct_fixture_dir = os.join_path(os.vtmp_dir(), 'v3_gct_fixtures_${tempname.unique_token()}')
-
-fn testsuite_begin() {
-	os.mkdir_all(gct_fixture_dir) or { panic(err) }
-}
+const gct_root = os.join_path(os.vtmp_dir(), 'v_generic_chan_thread_${tempname.unique_token()}')
 
 fn testsuite_end() {
-	os.rmdir_all(gct_fixture_dir) or {}
+	os.rmdir_all(gct_root) or {}
 }
 
-fn gct_build_v3() string {
-	v3_bin := os.join_path(gct_fixture_dir, 'v3') + $if windows { '.exe' } $else { '' }
-	if os.is_executable(v3_bin) {
-		return v3_bin
+// Build on first use so each case can also run independently.
+fn gct_run_project(name string) !string {
+	bin := os.join_path(gct_root, 'app' + $if windows { '.exe' } $else { '' })
+	if !os.is_file(bin) {
+		os.mkdir_all(os.join_path(gct_root, 'mid'))!
+		os.write_file(os.join_path(gct_root, 'v.mod'), "Module { name: 'generic_chan_thread' }\n")!
+		os.write_file(os.join_path(gct_root, 'mid', 'mid.v'), gct_mid)!
+		main_file := os.join_path(gct_root, 'main.v')
+		os.write_file(main_file, gct_main)!
+		compile := os.exec([@VEXE, main_file, '-b', 'c', '-o', bin])
+		assert compile.exit_code == 0, compile.output
+		assert !compile.output.contains('C compilation failed'), compile.output
 	}
-	build :=
-		os.exec([gct_vexe, '-gc', 'none', '-path', '${gct_vlib_dir}' + '|@vlib|@vmodules', '-o',
-			v3_bin, '${gct_v3_src}'])
-	assert build.exit_code == 0, build.output
-	return v3_bin
-}
-
-fn gct_write_file(root string, rel string, source string) {
-	path := os.join_path(root, rel)
-	os.mkdir_all(os.dir(path)) or { panic(err) }
-	os.write_file(path, source) or { panic(err) }
-}
-
-fn gct_run_project(v3_bin string, name string, files map[string]string) string {
-	pid := os.getpid()
-	root := os.join_path(gct_fixture_dir, 'v3_${name}_${pid}_project')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root) or { panic(err) }
-	os.write_file(os.join_path(root, 'v.mod'), "Module { name: '${name}' }\n") or { panic(err) }
-	for rel, source in files {
-		gct_write_file(root, rel, source)
-	}
-	bin := os.join_path(gct_fixture_dir, 'v3_${name}_${pid}')
-	compile := os.exec([v3_bin, os.join_path(root, 'main.v'), '-b', 'c', '-o', bin])
-	assert compile.exit_code == 0, compile.output
-	assert !compile.output.contains('C compilation failed'), compile.output
-	run := os.exec([bin])
+	run := os.exec([bin, name])
 	assert run.exit_code == 0, run.output
 	return run.output.trim_space()
 }
@@ -62,22 +35,14 @@ fn gct_run_project(v3_bin string, name string, files map[string]string) string {
 // value carries `.name`, a field only the program `Context` has, so the run proves the program
 // type survived end-to-end.
 fn test_chan_generic_param_locks_nested_main_type() {
-	v3_bin := gct_build_v3()
-	out := gct_run_project(v3_bin, 'generic_chan_param_main_type', {
-		'mid/mid.v': 'module mid\n\npub struct Context {\npub:\n\tid int\n}\n\npub fn send_one[T](ch chan T, v T) {\n\tch <- v\n}\n'
-		'main.v':    "module main\n\nimport mid\n\nstruct Context {\npub:\n\tname string\n}\n\nfn main() {\n\tch := chan Context{cap: 1}\n\tmid.send_one[Context](ch, Context{\n\t\tname: 'hello'\n\t})\n\tgot := <-ch\n\tprintln('got: ' + got.name)\n}\n"
-	})
+	out := gct_run_project('chan_context')!
 	assert out == 'got: hello'
 }
 
 // The same `chan T` generic used with a non-colliding program type must also work: the payload
 // is substituted so the channel element is the concrete type rather than a defaulted `int`.
 fn test_chan_generic_param_non_colliding() {
-	v3_bin := gct_build_v3()
-	out := gct_run_project(v3_bin, 'generic_chan_param_non_colliding', {
-		'mid/mid.v': 'module mid\n\npub struct Context {\npub:\n\tid int\n}\n\npub fn send_one[T](ch chan T, v T) {\n\tch <- v\n}\n'
-		'main.v':    "module main\n\nimport mid\n\nstruct Payload {\npub:\n\tname string\n}\n\nfn main() {\n\tch := chan Payload{cap: 1}\n\tmid.send_one[Payload](ch, Payload{\n\t\tname: 'hello'\n\t})\n\tgot := <-ch\n\tprintln('got: ' + got.name)\n}\n"
-	})
+	out := gct_run_project('chan_payload')!
 	assert out == 'got: hello'
 }
 
@@ -86,11 +51,7 @@ fn test_chan_generic_param_non_colliding() {
 // rather than leaving the placeholder `thread T` (which resolves the unsubstituted `T` to a bogus
 // `int` thread element). Exercised with a non-colliding program type.
 fn test_thread_generic_param_substitutes_payload() {
-	v3_bin := gct_build_v3()
-	out := gct_run_project(v3_bin, 'generic_thread_param_main_type', {
-		'mid/mid.v': 'module mid\n\npub struct Context {\npub:\n\tid int\n}\n\npub fn joiner[T](t thread T) T {\n\treturn t.wait()\n}\n'
-		'main.v':    "module main\n\nimport mid\n\nstruct Payload {\npub:\n\tname string\n}\n\nfn make_it() Payload {\n\treturn Payload{\n\t\tname: 'threaded'\n\t}\n}\n\nfn main() {\n\tt := spawn make_it()\n\tc := mid.joiner[Payload](t)\n\tprintln('got: ' + c.name)\n}\n"
-	})
+	out := gct_run_project('thread_payload')!
 	assert out == 'got: threaded'
 }
 
@@ -101,10 +62,91 @@ fn test_thread_generic_param_substitutes_payload() {
 // the callee module and the channel is built with that module's homonym `Context` (wrong element
 // size/ABI), so pushing the program `Context` value into it fails to compile.
 fn test_chan_literal_inside_body_locks_nested_main_type() {
-	v3_bin := gct_build_v3()
-	out := gct_run_project(v3_bin, 'generic_chan_literal_main_type', {
-		'mid/mid.v': 'module mid\n\npub struct Context {\npub:\n\tid int\n}\n\npub fn make_and_send[T](v T) chan T {\n\tch := chan T{cap: 1}\n\tch <- v\n\treturn ch\n}\n'
-		'main.v':    "module main\n\nimport mid\n\nstruct Context {\npub:\n\tname string\n}\n\nfn main() {\n\tch := mid.make_and_send[Context](Context{\n\t\tname: 'inside'\n\t})\n\tgot := <-ch\n\tprintln('got: ' + got.name)\n}\n"
-	})
+	out := gct_run_project('chan_literal')!
 	assert out == 'got: inside'
 }
+
+const gct_mid = 'module mid
+
+pub struct Context {
+pub:
+	id int
+}
+
+pub fn send_one[T](ch chan T, v T) {
+	ch <- v
+}
+
+pub fn joiner[T](t thread T) T {
+	return t.wait()
+}
+
+pub fn make_and_send[T](v T) chan T {
+	ch := chan T{cap: 1}
+	ch <- v
+	return ch
+}
+'
+
+const gct_main = "module main
+
+import mid
+
+struct Context {
+pub:
+	name string
+}
+
+struct Payload {
+pub:
+	name string
+}
+
+fn chan_context() {
+	ch := chan Context{cap: 1}
+	mid.send_one[Context](ch, Context{
+		name: 'hello'
+	})
+	got := <-ch
+	println('got: ' + got.name)
+}
+
+fn chan_payload() {
+	ch := chan Payload{cap: 1}
+	mid.send_one[Payload](ch, Payload{
+		name: 'hello'
+	})
+	got := <-ch
+	println('got: ' + got.name)
+}
+
+fn make_it() Payload {
+	return Payload{
+		name: 'threaded'
+	}
+}
+
+fn thread_payload() {
+	t := spawn make_it()
+	c := mid.joiner[Payload](t)
+	println('got: ' + c.name)
+}
+
+fn chan_literal() {
+	ch := mid.make_and_send[Context](Context{
+		name: 'inside'
+	})
+	got := <-ch
+	println('got: ' + got.name)
+}
+
+fn main() {
+	match arguments()[1] {
+		'chan_context' { chan_context() }
+		'chan_payload' { chan_payload() }
+		'thread_payload' { thread_payload() }
+		'chan_literal' { chan_literal() }
+		else { panic('unknown generic channel or thread case') }
+	}
+}
+"

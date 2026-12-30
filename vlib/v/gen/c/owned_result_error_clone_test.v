@@ -5,6 +5,7 @@ import v.types
 
 fn owned_result_error_clone_code(clone_kind string, pointer_receiver bool, needs_drop bool, tail_kind string) string {
 	mut a := flat.FlatAst.new()
+	defer { a.free_parents() }
 	default_value := a.add_node(flat.Node{ kind: .int_literal, value: '7', typ: flat.source_type_int })
 	field_start := a.children.len
 	a.children << default_value
@@ -127,7 +128,7 @@ fn test_owned_result_errors_use_compatible_value_and_pointer_clones() {
 				assert code.contains('memdup(&_clone_ierror_value0, sizeof(Fault))'), code
 			} else {
 				assert code.contains('_clone_ierror_result0._object = Fault__clone('), code
-				assert !code.contains('memdup('), code
+				assert !code.contains('memdup'), code
 			}
 		}
 	}
@@ -139,7 +140,7 @@ fn test_owned_result_errors_reject_missing_or_incompatible_destructible_clones()
 		assert code.contains('v_panic('), code
 		assert code.contains('requires ownership destruction but has no compatible `clone()` method'), code
 		assert !code.contains('Fault__clone('), code
-		assert !code.contains('memdup('), code
+		assert !code.contains('memdup'), code
 		assert !code.contains('_clone_ierror_result0._object_is_boxed = true;'), code
 	}
 }
@@ -166,7 +167,7 @@ fn test_owned_result_error_clone_supplies_supported_omitted_arguments() {
 			assert !code.contains('v_panic('), code
 			match tail_kind {
 				'optional' {
-					assert code.contains(', (__v_option_i64){.ok = false})'), code
+					assert code.contains(', (__Vo_i64){.ok = false})'), code
 				}
 				'variadic' {
 					assert code.contains(', new_array_from_c_array(0, 0, sizeof(bool), (bool[]){0}))'), code

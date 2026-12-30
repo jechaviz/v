@@ -1,6 +1,6 @@
 ---
 name: v-tools
-description: The parts of the V command surface that are easy to miss - inspecting code (`v ast`, `v where`, `v mod why`), shrinking a compiler error (`v reduce`), project hygiene (`v missdoc`, `v check-md`, `v bump`, `v git-fmt-hook`), embedding binaries (`v bin2v`), shell integration (`v complete`), timing and repeating commands (`v time`, `v repeat`, `v retry`), and compiler upkeep (`v up`, `v clean`, `v env`, `v tracev`). Use when a task is about the toolchain rather than the program, when reaching for `v` by habit and a better command exists, or when asked what V can do. Does not cover writing `.vsh` scripts (see v-scripts), the language rules (see v-lang), the build and test loop (see v-workflow), or reading a project through the MCP server (see v-mcp).
+description: Use V tools to inspect code, maintain projects, and diagnose compiler problems.
 license: MIT
 ---
 
@@ -13,14 +13,24 @@ commands that answer a question, shrink a failure, or keep a project honest.
 ## Look at code before changing it
 
 ```sh
+v ast -w a.v b.v        # watch both files and refresh their JSON on changes
 v ast -p file.v         # print the AST as JSON; without -p it writes file.json
 v where fn NAME         # where a symbol is declared; also struct, method, enum, const
 v mod why MODULE        # which import chain pulls a module into the build
 ```
 
-`v where` finds declarations only, and searches vlib as well as the project;
+Use `v where regexp 'x[0-9]+'` to match lines starting with `x` followed by digits.
+By default, `v where` searches vlib as well as the project.
 `-mod main` keeps it to the project. Where a symbol is used is answered by the
 `v_references` tool of the MCP server.
+Search for complete names, omitting type parameters for generic functions and methods.
+The `-vis` and `-mut` filters preserve source line numbers.
+Use `v where const limit -vis pub` for public constants or `-vis pri` for private ones.
+Grouped constants inherit the visibility of the group.
+
+Use `-mod net.http` for a nested module. `-dir` searches recursively on its own.
+With both `-dir` and `-mod`, only files directly in the selected folders are searched.
+The default search skips missing installed module directories.
 
 `v mod why` is the one that answers a question people otherwise guess at: nothing
 in `v.mod` records what a build actually reaches, so a dependency can outlive the
@@ -28,6 +38,21 @@ code that needed it.
 
 Through the MCP server the same ground is covered with less shell work; see
 v-mcp.
+
+## Audit the unsafe surface
+
+```sh
+v unsafe-report vlib/v       # per-file counts, worst files first
+v unsafe-report -j vlib/v    # the same report as JSON
+v unsafe-report -f vlib/v    # exit 1 when anything is reported
+v unsafe-report -d ffi,asm vlib/v  # exit 1 when a chosen category is non-zero
+v unsafe-report -m 100 vlib/v     # exit 1 above a total budget
+```
+
+It counts tokens, not types: `unsafe`, `C.` calls, `asm`,
+`@[direct_array_access]`, and `#include`/`#flag`/`#pkgconfig`. That means it
+also runs on code that does not compile, and the counts point at the files to
+review; they are not a safety proof.
 
 ## Shrink a compiler error
 
@@ -40,6 +65,22 @@ such as `unknown function: nope` needs its text passed in. The reduction lands i
 `rpdc_<file>.v` (`rpdc_bad.v` for `bad.v`) in the current directory. Pair it with
 `v bug`, which opens a prefilled issue, and the report carries a minimal
 reproducer instead of the file you happened to be editing.
+The report uses longer Markdown fences around source or output containing triple backticks.
+
+## Prove it, don't only test it
+
+```sh
+v verify file.v                               # contracts, assertions, arithmetic
+v verify --allow-skips path/to/module          # accept partial coverage
+v verify --solver-kind cvc5 --solver cvc5 file.v
+v verify --jobs 4 file.v                      # four solver processes at once
+```
+
+`v verify` proves `requires`/`ensures` contracts, assertions and scalar
+arithmetic safety with an SMT solver; it needs Z3 or cvc5 installed. It answers a
+different question from `v test`: the tests check the inputs they name, and the
+verifier checks every input the preconditions allow. Exit 3 means partial
+coverage, so read the skip list. See [v-verify](../v-verify/SKILL.md).
 
 ## Measure test coverage
 
@@ -51,6 +92,7 @@ v cover vcov/ --lcov out.info               # the format CI tools read
 v cover vcov/ --uncovered                   # `path:line function` per untested function
 v cover vcov/ --functions                   # every function, covered or not
 v cover vcov/ --json report.json            # machine-readable, both levels
+v cover vcov/ --fail-under 80              # exit non-zero below 80% total coverage
 v cover vcov/ --write-tests --filter dir/   # the test bodies it is missing
 ```
 
@@ -75,10 +117,17 @@ v bump --patch          # or --minor / --major; bumps the version in v.mod
 v git-fmt-hook install  # format on commit
 ```
 
+`v bump` preserves LF and CRLF line endings and does not add a missing final newline.
+It clears prerelease and build metadata when incrementing a version. For example,
+`v bump --minor` changes `1.2.3-beta+build` to `1.3.0`.
+
 `v check-md` is worth knowing about specifically: it compiles the V examples in a
 markdown file, which catches a snippet that stopped compiling long after anyone
-looked at the prose. `v missdoc` takes `-p` to include private functions and `-t`
-to include function tags.
+looked at the prose. It also runs an example that contains an `assert`, so write
+the result an example shows as an `assert`, and the check keeps it true; mark an
+example that cannot run there with `v norun`. `v missdoc` takes `-p` to include
+private functions and `-t` to include function tags. The private check skips `main`
+but includes names such as `main_loop`.
 
 ## Embed binary files
 
@@ -92,26 +141,66 @@ reading them from disk at runtime. Without `-w` the source goes to stdout. The
 constants are private, so generate them into the module that uses them. For a
 single file, `$embed_file('assets/logo.png')` does the same at compile time.
 
+For example, `1 logo@2.bin` becomes `asset_1_logo_2_bin`. Choose distinct resource names,
+including the generated `_len` constants, or the tool reports a collision.
+
+```v
+import os
+
+fn main() {
+	dir := os.join_path(os.vtmp_dir(), 'bin2v_example_${os.getpid()}')
+	os.mkdir_all(dir)!
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	input := os.join_path(dir, '1 logo@2.bin')
+	os.write_file(input, 'ab')!
+	cmd := [@VEXE, '-no-prod-options', 'bin2v', input]
+	result := os.exec(cmd)
+	assert result.exit_code == 0
+	assert result.output.contains('const asset_1_logo_2_bin = ')
+	os.write_file(input + '_len', 'cd')!
+	assert os.exec([...cmd, input + '_len']).exit_code != 0
+}
+```
+
+For an empty `empty.bin`, `v bin2v` generates these two constants.
+
+```v
+const empty_bin_len = 0
+const empty_bin = []u8{}
+
+fn main() {
+	assert empty_bin.len == empty_bin_len
+}
+```
+
 ## Shell integration
 
 ```sh
 v complete setup bash   # print the completion setup script; bash, fish, zsh, powershell
 ```
 
-Load it from the shell's startup file; for bash, add
+Completion suggests tool names such as `time`, `timeout`, `diff` and `skills`.
+The generated scripts quote the V executable path so it can contain spaces.
+To load it from Bash's startup file, add
 `source /dev/stdin <<<"$(v complete setup bash)"` to `~/.bashrc`.
 
 ## Time, repeat, retry
 
+`v repeat -O` shows the current run's output. In a template, `-p arg=a=1,b=2`
+expands `{arg}` to `a=1` and `b=2` and leaves unrelated braces intact.
+
 ```sh
 v time CMD              # how long CMD took, and what it exited with
 v repeat CMD...         # repeat commands and collect statistics
-v retry CMD             # rerun until it succeeds, for up to 10 retries or 10 minutes
+v retry CMD             # rerun until it succeeds, for up to 10 retries or 15 minutes
 ```
 
 `v retry` is the one to reach for when a flaky network call or a busy port is the
-thing in the way; `-r` and `-t` change its limits. `v time` is the one when the
-question is which of two approaches is actually cheaper.
+thing in the way. The attempt limit (`-r` or `--retries`) must be at least 1.
+Use `-t` to set the timeout. With redirected input, a timeout also stops the
+running command. Use `v time` to compare the cost of two approaches.
 
 ## Compiler upkeep
 
@@ -119,15 +208,42 @@ question is which of two approaches is actually cheaper.
 v up                    # update V itself
 v clean                 # remove what a default build leaves behind
 v env                   # the environment variables that steer the compiler
-v tracev                # a tracing build of the compiler
 ```
+
+On Windows, `v up`, `v wipe-cache`, `v clean`, `v ls` and `v build-tools` can ask before
+stopping a running tool or program that blocks replacement. Use `--no-mcp` to skip the check.
+Use `--kill-mcp` only when you intend to stop matching processes without a prompt.
 
 `v env` is the first thing to read when the compiler or one of its tools behaves
 differently on another machine, because most of that behaviour is an environment
 variable. `v help build-c` documents the C-backend flags — `-cc`, `-glibc`,
 `-musl` — when the C toolchain itself is the thing in question.
 
+To inspect a program rather than the compiler stages, run
+`v -profile run.txt run file.v`, then `v profile --filter main__ run.txt`.
+Compare matched runs with `v profile --base before.txt after.txt`.
+
+For compiler stage profiling, pass an option directly to the existing compiler:
+
+```sh
+v -v file.v
+v -show-timings file.v
+v -show-instructions file.v
+```
+
+`-v` includes a verbose parsed-source inventory. `-show-timings` prints the stage summary;
+`-show-instructions` also reports retired CPU instructions on macOS, and timings elsewhere.
+`-show-regalloc-stats` reports register allocation totals for native backends.
+With `-b arm64`, add `-v` to see per-function statistics.
+With `-b amd64`, use `-prod` to enable register allocation. AMD64 reports totals only.
+The old `v tracev` command is retired and exits with an error directing you to these options.
+They report aggregate stages, not the old detailed parser, checker, or generated-C traces.
+
 ## Other commands worth knowing
+
+`v watch` rebuilds on source deletions and rapid saves within one second.
+After a change it also watches newly imported modules.
+For veb projects, `-o` and `--only-watch` override the default file filter.
 
 ```sh
 v ls                    # install and run the V language server
@@ -139,6 +255,10 @@ v share file.v          # send a .v file to the V Playground
 v download URL          # fetch a file over http or https
 v symlink               # put v on PATH
 ```
+
+`v download` infers the filename from the URL path, ignoring the query and fragment.
+Use `-r 0` for a single attempt or `-r 1` to retry once. A relative `-t out` selects
+the `out` folder for download, execution and removal. Requested hashes print before execution.
 
 `v download -RD URL` also runs the downloaded file with `v run` and deletes it
 afterwards. That executes remote code, so read the file first.

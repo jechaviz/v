@@ -1,9 +1,13 @@
 module semver
 
+import strconv
+
 // * Private structs and functions.
 struct RawVersion {
-	prerelease string
-	metadata   string
+	prerelease     string
+	metadata       string
+	has_prerelease bool
+	has_metadata   bool
 mut:
 	raw_ints []string
 }
@@ -31,19 +35,36 @@ fn parse(input string) RawVersion {
 	}
 	raw_ints := raw_version.split('.')
 	return RawVersion{
-		prerelease: prerelease
-		metadata:   metadata
-		raw_ints:   raw_ints
+		prerelease:     prerelease
+		metadata:       metadata
+		has_prerelease: hyphen_idx > 0
+		has_metadata:   plus_idx > 0
+		raw_ints:       raw_ints
 	}
 }
 
+// Only the numeric core is stored as ints. Coercion accepts trailing text,
+// so check the value of the parsed prefix even when parsing stops early.
+fn (ver RawVersion) components_fit() bool {
+	for index in versions {
+		value, status := strconv.common_parse_uint2(ver.raw_ints[index], 10, 0)
+		if status < 0 || value > u64(max_int) {
+			return false
+		}
+	}
+	return true
+}
+
 fn (ver RawVersion) is_valid() bool {
-	if ver.raw_ints.len != 3 {
+	if ver.raw_ints.len != 3 || !ver.components_fit() {
 		return false
 	}
 	return is_valid_number(ver.raw_ints[ver_major]) && is_valid_number(ver.raw_ints[ver_minor])
 		&& is_valid_number(ver.raw_ints[ver_patch]) && is_valid_string(ver.prerelease)
-		&& is_valid_string(ver.metadata)
+		&& is_valid_string(ver.metadata) && has_no_empty_identifier(ver.prerelease, ver.has_prerelease)
+		&& has_no_empty_identifier(ver.metadata, ver.has_metadata)
+		&& !ver.raw_ints.any(has_leading_zero(it))
+		&& !ver.prerelease.split('.').any(has_leading_zero(it))
 }
 
 fn (ver RawVersion) is_missing(typ int) bool {
@@ -55,6 +76,9 @@ fn (raw_ver RawVersion) coerce() !Version {
 	if !is_valid_number(ver.raw_ints[ver_major]) {
 		return error('Invalid major version: ${ver.raw_ints}[ver_major]')
 	}
+	if !ver.components_fit() {
+		return error('Version component exceeds int range')
+	}
 	return ver.to_version()
 }
 
@@ -64,9 +88,11 @@ fn (raw_ver RawVersion) complete() RawVersion {
 		raw_ints << '0'
 	}
 	return RawVersion{
-		prerelease: raw_ver.prerelease
-		metadata:   raw_ver.metadata
-		raw_ints:   raw_ints
+		prerelease:     raw_ver.prerelease
+		metadata:       raw_ver.metadata
+		has_prerelease: raw_ver.has_prerelease
+		has_metadata:   raw_ver.has_metadata
+		raw_ints:       raw_ints
 	}
 }
 

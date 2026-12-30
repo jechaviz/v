@@ -94,6 +94,12 @@ pub:
 	body      []u8
 }
 
+struct H3Progress {
+	on_data              H2DataFn = nil
+	stop_copying_limit   i64      = -1
+	stop_receiving_limit i64      = -1
+}
+
 // H3ClientResponse is one HTTP/3 response at the wire level. `headers`
 // excludes the `:status` pseudo-header, which is parsed out into `status`
 // (mirrors H2ClientResponse's identical split).
@@ -104,15 +110,16 @@ pub mut:
 	body    []u8
 }
 
+struct H3ReceivedResponse {
+	H3ClientResponse
+mut:
+	body_truncated bool
+}
+
 // H3MuxStream is one request's response-side state, filled in by the
 // driver thread (via dispatch_h3_event) and drained by that request's own
-// waiting thread (wait_response) -- the H3 counterpart of H2MuxStream,
-// stripped of everything H2 needed that QUIC's own per-stream/connection
-// flow control already makes unnecessary here: dispatch_request_stream_
-// frames (h3_conn.v) reads via qc.read_stream, which already advances
-// QUIC's receive windows internally, so this layer never needs to credit
-// anything back the way H2MuxStream's own recv_window/WINDOW_UPDATE
-// bookkeeping does.
+// waiting thread (wait_response). The driver pauses reads before
+// another poll can replenish a slow consumer's QUIC stream window.
 @[heap]
 struct H3MuxStream {
 mut:
@@ -125,9 +132,12 @@ mut:
 	resp_trailers []quic.QpackFieldLine
 	headers_done  bool
 	chunks        [][]u8
+	progress      H3Progress
+	received      u64
+	queued_bytes  u64
 	ended         bool
 	err           string
-	err_code      u64 // set only on a request_error/reset failure; 0 otherwise
+	err_code      u64 // set only on a request_error/reset failure or a classified connection close; 0 otherwise
 	retryable     bool
 	// sent_headers is set once start_request's send_request_headers call
 	// succeeds -- the H3 mirror of H2MuxStream.sent_headers, used by
@@ -148,10 +158,21 @@ fn new_h3_mux_stream() &H3MuxStream {
 // stream already reached a terminal state (ended) -- the first outcome
 // wins, mirroring H2MuxStream.fail.
 fn (mut s H3MuxStream) fail(msg string, retryable bool) {
+	s.fail_with_code(msg, retryable, 0)
+}
+
+// fail_with_code is fail carrying `local_code`, a net-level error code (not
+// a wire value) that wait_response surfaces to the caller instead of a
+// retryable error -- used to preserve the certificate classification of a
+// connection close. A local_code of 0 behaves exactly like fail.
+fn (mut s H3MuxStream) fail_with_code(msg string, retryable bool, local_code int) {
 	s.mu.lock()
 	if !s.ended {
 		s.err = msg
 		s.retryable = retryable
+		if local_code != 0 {
+			s.err_code = u64(local_code)
+		}
 		s.ended = true
 		s.cv.signal()
 	}
@@ -168,6 +189,8 @@ fn (mut s H3MuxStream) fail(msg string, retryable bool) {
 // h3.open_request_stream()/send_request_headers().
 struct PendingH3Request {
 	req H3ClientRequest
+	// A cancellation targets an already opened stream and needs no new request.
+	cancel_id ?u64
 mut:
 	stream &H3MuxStream
 }
@@ -191,7 +214,12 @@ mut:
 	goaway_received bool
 	shutting_down   bool
 	conn_err        string
-	idle_since      time.Time
+	// conn_err_code is the net-level error code classifying conn_err, if
+	// any (e.g. net.err_tls_certificate_invalid_code for a certificate
+	// failure): do() reports it instead of the retryable sentinel, so a
+	// hopeless failure is never retried.
+	conn_err_code int
+	idle_since    time.Time
 	// refs mirrors H2MuxConn.refs's shape (the pool's own +1, plus one per
 	// caller between do() and release()) for structural parity and future
 	// policy use, but currently drives no teardown side effect of its own,
@@ -217,7 +245,7 @@ mut:
 	// the ONLY way to interrupt its reader's blocking transport.read(),
 	// while driver_loop's UDP read is always bounded by h3_driver_poll_
 	// interval regardless of whether this is set.
-	on_retired fn () = unsafe { nil }
+	on_retired fn () = nil
 }
 
 // new_h3_mux_conn wraps an already-dialed `transport`/`h3` pair
@@ -225,7 +253,7 @@ mut:
 // from this point on. The caller must not use `transport`/`h3` directly
 // afterwards. `on_retired` is called once by fail_conn if this connection
 // ever tears itself down on its own initiative -- see the field's own doc
-// comment; pass `unsafe { nil }` to opt out (safe for e.g. tests that only
+// comment; pass `nil` to opt out (safe for e.g. tests that only
 // exercise driver_loop directly, never through Transport's pool).
 pub fn new_h3_mux_conn(transport H3UdpTransport, h3 &quic.H3Conn, on_retired fn ()) &H3MuxConn {
 	mut c := &H3MuxConn{
@@ -286,10 +314,19 @@ pub fn (mut c H3MuxConn) release() {
 // requests, and returns its response. Errors carrying h3_err_retryable_code
 // are safe to retry on a fresh connection.
 pub fn (mut c H3MuxConn) do(req H3ClientRequest) !H3ClientResponse {
+	resp := c.do_with_progress(req, H3Progress{})!
+	return resp.H3ClientResponse
+}
+
+fn (mut c H3MuxConn) do_with_progress(req H3ClientRequest, progress H3Progress) !H3ReceivedResponse {
 	c.qmu.lock()
 	if c.closed {
 		reason := if c.conn_err != '' { c.conn_err } else { 'connection is closed' }
+		code := c.conn_err_code
 		c.qmu.unlock()
+		if code != 0 {
+			return error_with_code('h3: ${reason}', code)
+		}
 		return h3_retryable_error(reason)
 	}
 	if c.goaway_received || c.shutting_down {
@@ -297,6 +334,7 @@ pub fn (mut c H3MuxConn) do(req H3ClientRequest) !H3ClientResponse {
 		return h3_retryable_error('connection is shutting down')
 	}
 	mut s := new_h3_mux_stream()
+	s.progress = progress
 	c.refs++
 	c.active_streams++
 	c.pending << PendingH3Request{
@@ -306,6 +344,8 @@ pub fn (mut c H3MuxConn) do(req H3ClientRequest) !H3ClientResponse {
 	c.qmu.unlock()
 
 	resp := c.wait_response(mut s, req) or {
+		s.mu.lock()
+		c.cancel_response(mut s)
 		c.finish_stream(mut s)
 		return err
 	}
@@ -372,15 +412,28 @@ fn h3_field_value_has_invalid_char(value string) bool {
 	return false
 }
 
-// wait_response blocks until `s` has a complete response or a terminal
-// failure, assembling one H3ClientResponse from the headers/data/trailers
-// dispatch_h3_event delivers. Deliberately minimal versus H2MuxConn's own
-// wait_response: H3ClientRequest carries no on_data/stop_*_limit knobs at
-// this layer (those belong to net.http's own Request, layered on top in
-// 12d's do_h3) and, per this file's module doc comment, needs no
-// flow-control credit-back of its own.
-fn (mut c H3MuxConn) wait_response(mut s H3MuxStream, req H3ClientRequest) !H3ClientResponse {
-	mut resp := H3ClientResponse{}
+// cancel_response is called with s.mu held. Only the driver can touch h3.
+fn (mut c H3MuxConn) cancel_response(mut s H3MuxStream) {
+	id := s.quic_stream_id
+	ended := s.ended
+	s.ended = true
+	s.mu.unlock()
+	if stream_id := id {
+		if !ended {
+			c.qmu.lock()
+			c.pending << PendingH3Request{
+				cancel_id: stream_id
+				stream:    s
+			}
+			c.qmu.unlock()
+		}
+	}
+}
+
+// wait_response drains DATA on the requester thread, outside the driver loop.
+fn (mut c H3MuxConn) wait_response(mut s H3MuxStream, req H3ClientRequest) !H3ReceivedResponse {
+	mut resp := H3ReceivedResponse{}
+	progress := s.progress
 	mut body_expected := u64(0)
 	mut has_content_length := false
 	mut got_headers := false
@@ -463,8 +516,32 @@ fn (mut c H3MuxConn) wait_response(mut s H3MuxStream, req H3ClientRequest) !H3Cl
 		for s.chunks.len > 0 {
 			chunk := s.chunks[0]
 			s.chunks.delete(0)
+			s.queued_bytes -= u64(chunk.len)
 			body_so_far += u64(chunk.len)
-			resp.body << chunk
+			mut take := chunk.len
+			if progress.stop_copying_limit >= 0 {
+				remaining := progress.stop_copying_limit - resp.body.len
+				if remaining < take {
+					take = int(remaining)
+					resp.body_truncated = true
+				}
+			}
+			resp.body << chunk[..take]
+			if progress.on_data != nil {
+				s.mu.unlock()
+				progress.on_data(chunk, body_so_far, body_expected, resp.status) or {
+					s.mu.lock()
+					c.cancel_response(mut s)
+					return err
+				}
+				s.mu.lock()
+			}
+			if progress.stop_receiving_limit >= 0 && body_so_far >= u64(progress.stop_receiving_limit) {
+				resp.body_truncated = true
+				c.cancel_response(mut s)
+				if !got_headers { return error('h3: stream cancelled before a response arrived') }
+				return resp
+			}
 		}
 		ended := s.ended
 		serr := s.err
@@ -545,6 +622,11 @@ fn (mut c H3MuxConn) wait_response(mut s H3MuxStream, req H3ClientRequest) !H3Cl
 	return resp
 }
 
+// Bound both payload and small-frame overhead, plus at most one poll's events.
+fn (s &H3MuxStream) should_pause_reads() bool {
+	return s.queued_bytes >= 64 * 1024 || s.chunks.len >= 128
+}
+
 // --- driver thread -------------------------------------------------------
 
 // driver_loop is the SOLE thread that ever touches c.h3/c.transport for
@@ -562,32 +644,31 @@ fn (mut c H3MuxConn) driver_loop() {
 	for {
 		c.qmu.lock()
 		should_exit := c.shutting_down && c.active_streams == 0
-		mut to_open := c.pending.clone()
+		mut pending := c.pending.clone()
 		c.pending.clear()
+		for id, mut stream in c.streams {
+			stream.mu.lock()
+			c.h3.set_request_read_paused(id, stream.should_pause_reads())
+			stream.mu.unlock()
+		}
 		c.qmu.unlock()
 		if should_exit {
 			c.fail_conn('connection retired while idle')
 			return
 		}
-		for mut p in to_open {
-			c.start_request(mut p)
+		// Retire cancellations before opening new streams.
+		for p in pending {
+			if id := p.cancel_id {
+				c.h3.cancel_request(id) or { continue }
+			}
+		}
+		for mut p in pending {
+			if p.cancel_id == none {
+				c.start_request(mut p)
+			}
 		}
 
-		mut wait := h3_driver_poll_interval
-		if nt := next_timeout {
-			now_ms := h3_now_ms()
-			mut remaining := i64(0)
-			if nt > now_ms {
-				remaining = i64(nt - now_ms)
-			}
-			candidate := remaining * time.millisecond
-			if candidate < wait {
-				wait = candidate
-			}
-		}
-		if wait <= 0 {
-			wait = 1 * time.millisecond
-		}
+		wait := h3_driver_next_wait(next_timeout, h3_now_ns(), h3_driver_poll_interval)
 		c.transport.set_read_timeout(wait)
 
 		n := c.transport.read(mut buf) or {
@@ -597,14 +678,14 @@ fn (mut c H3MuxConn) driver_loop() {
 			}
 			0
 		}
-		now_ms := h3_now_ms()
+		now_ns := h3_now_ns()
 		result := if n > 0 {
-			c.h3.poll(buf[..n].clone(), now_ms) or {
+			c.h3.poll(buf[..n].clone(), now_ns) or {
 				c.fail_conn('h3: ${err.msg()}')
 				return
 			}
 		} else {
-			c.h3.process_timeouts(now_ms) or {
+			c.h3.process_timeouts(now_ns) or {
 				c.fail_conn('h3: ${err.msg()}')
 				return
 			}
@@ -739,6 +820,33 @@ fn (mut c H3MuxConn) start_request(mut p PendingH3Request) {
 	}
 }
 
+// h3_connection_close_local_code preserves the certificate/trust-store
+// classification of a QUIC CONNECTION_CLOSE for the LOCAL HTTP/3 caller.
+// The close's wire code is untouched -- RFC 9001 §4.8 already sent
+// 0x100 + the TLS alert description to the peer -- but RFC 8446 §6.2's
+// certificate alerts describe a deterministic failure a retry cannot fix,
+// so they are surfaced as net.err_tls_certificate_invalid_code, which
+// request.v's is_no_need_retry_error already stops on. Returns 0 when the
+// close carries no such classification.
+fn h3_connection_close_local_code(quic_error_code u64) int {
+	// CRYPTO_ERROR is the range 0x0100-0x01ff (RFC 9001 §4.8).
+	if quic_error_code < 0x100 || quic_error_code > 0x1ff {
+		return 0
+	}
+	alert := int(quic_error_code - 0x100)
+	match alert {
+		// bad_certificate(42), unsupported_certificate(43),
+		// certificate_revoked(44), certificate_expired(45),
+		// certificate_unknown(46), unknown_ca(48), access_denied(49).
+		42, 43, 44, 45, 46, 48, 49 {
+			return net.err_tls_certificate_invalid_code
+		}
+		else {
+			return 0
+		}
+	}
+}
+
 // dispatch_h3_event routes one H3Event to the H3MuxStream it belongs to
 // (for the per-request-stream kinds) or applies it to connection-wide
 // state (settings_received/goaway/connection_error). The four per-stream
@@ -784,12 +892,13 @@ fn (mut c H3MuxConn) dispatch_h3_event(ev quic.H3Event) {
 		}
 		.connection_error {
 			reason := if ev.reason != '' { ev.reason } else { 'h3 connection closed' }
-			c.fail_conn(reason)
+			wire_code := ev.error_code or { u64(0) }
+			c.fail_conn_with_code(reason, h3_connection_close_local_code(wire_code))
 		}
 		.response_headers {
 			stream_id := ev.stream_id or { return }
-			mut s := c.lookup_stream(stream_id)
-			if s == unsafe { nil } {
+			mut s := unsafe { c.lookup_stream(stream_id) }
+			if s == nil {
 				return
 			}
 			s.mu.lock()
@@ -802,8 +911,8 @@ fn (mut c H3MuxConn) dispatch_h3_event(ev quic.H3Event) {
 		}
 		.response_trailers {
 			stream_id := ev.stream_id or { return }
-			mut s := c.lookup_stream(stream_id)
-			if s == unsafe { nil } {
+			mut s := unsafe { c.lookup_stream(stream_id) }
+			if s == nil {
 				return
 			}
 			s.mu.lock()
@@ -815,21 +924,28 @@ fn (mut c H3MuxConn) dispatch_h3_event(ev quic.H3Event) {
 		}
 		.response_data {
 			stream_id := ev.stream_id or { return }
-			mut s := c.lookup_stream(stream_id)
-			if s == unsafe { nil } {
+			mut s := unsafe { c.lookup_stream(stream_id) }
+			if s == nil {
 				return
 			}
 			s.mu.lock()
 			if !s.ended {
 				s.chunks << ev.data
+				s.queued_bytes += u64(ev.data.len)
+				s.received += u64(ev.data.len)
 				s.cv.signal()
+				limit := s.progress.stop_receiving_limit
+				if limit >= 0 && s.received >= u64(limit) {
+					c.cancel_response(mut s)
+					return
+				}
 			}
 			s.mu.unlock()
 		}
 		.response_ended {
 			stream_id := ev.stream_id or { return }
-			mut s := c.lookup_stream(stream_id)
-			if s == unsafe { nil } {
+			mut s := unsafe { c.lookup_stream(stream_id) }
+			if s == nil {
 				return
 			}
 			s.mu.lock()
@@ -841,8 +957,8 @@ fn (mut c H3MuxConn) dispatch_h3_event(ev quic.H3Event) {
 		}
 		.request_error {
 			stream_id := ev.stream_id or { return }
-			mut s := c.lookup_stream(stream_id)
-			if s == unsafe { nil } {
+			mut s := unsafe { c.lookup_stream(stream_id) }
+			if s == nil {
 				return
 			}
 			code := ev.error_code or { u64(0) }
@@ -864,12 +980,17 @@ fn (mut c H3MuxConn) dispatch_h3_event(ev quic.H3Event) {
 			}
 			s.mu.unlock()
 		}
+		.request_headers, .request_data, .request_trailers, .request_ended {
+			// SERVER-role-only H3Event kinds: this H3MuxConn always wraps a
+			// CLIENT-role H3Conn, so these never occur here.
+		}
 	}
 }
 
 // lookup_stream returns the H3MuxStream registered for `stream_id`, or a
 // nil pointer if none is (e.g. an event for a stream this connection never
 // admitted, or one that already finished and was deregistered).
+@[unsafe]
 fn (mut c H3MuxConn) lookup_stream(stream_id u64) &H3MuxStream {
 	c.qmu.lock()
 	defer {
@@ -894,6 +1015,15 @@ fn (mut c H3MuxConn) lookup_stream(stream_id u64) &H3MuxStream {
 // approved Phase 12 plan's own top-ranked risk callout for this
 // sub-phase).
 fn (mut c H3MuxConn) fail_conn(msg string) {
+	c.fail_conn_with_code(msg, 0)
+}
+
+// fail_conn_with_code is fail_conn carrying a net-level error code that
+// classifies the failure for LOCAL callers (see h3_connection_close_local_
+// code): every stream fails with that code instead of the retryable
+// sentinel, and do() reports it for later requests too. The QUIC wire code
+// the peer received is not affected -- this is purely local bookkeeping.
+fn (mut c H3MuxConn) fail_conn_with_code(msg string, local_code int) {
 	c.qmu.lock()
 	if c.closed {
 		c.qmu.unlock()
@@ -901,27 +1031,30 @@ fn (mut c H3MuxConn) fail_conn(msg string) {
 	}
 	c.closed = true
 	c.conn_err = msg
+	c.conn_err_code = local_code
 	mut open := []&H3MuxStream{}
 	for _, s in c.streams {
 		open << s
 	}
 	c.streams.clear()
 	for p in c.pending {
-		open << p.stream
+		if p.cancel_id == none {
+			open << p.stream
+		}
 	}
 	c.pending.clear()
 	c.qmu.unlock()
-	if c.on_retired != unsafe { nil } {
+	if c.on_retired != nil {
 		c.on_retired()
 	}
-	if c.h3 != unsafe { nil } {
+	if c.h3 != nil {
 		c.h3.free()
 	}
 	for mut s in open {
 		s.mu.lock()
-		retryable := !s.sent_headers
+		retryable := local_code == 0 && !s.sent_headers
 		s.mu.unlock()
-		s.fail(msg, retryable)
+		s.fail_with_code(msg, retryable, local_code)
 	}
 	c.transport.close() or {}
 }

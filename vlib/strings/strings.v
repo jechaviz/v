@@ -89,11 +89,15 @@ pub fn find_between_pair_rune(input string, start rune, end rune) string {
 // between the *outermost* mark pair is returned. It is expected that `start` and `end`
 // marks are *balanced*, meaning that the amount of `start` marks equal the
 // amount of `end` marks in the `input`. An empty string is returned otherwise.
+// An empty `start` or `end` marker also returns an empty string.
 // Using two identical marks as `start` and `end` results in undefined output behavior.
 // find_between_pair_string is the slowest in the find_between_pair_* function family.
 // Example: assert strings.find_between_pair_string('/*V*/ /*NOT V*/','/*','*/') == 'V'
 // Example: assert strings.find_between_pair_string('s {{X{{Y}}}} s','{{','}}') == 'X{{Y}}'
 pub fn find_between_pair_string(input string, start string, end string) string {
+	if start.len == 0 || end.len == 0 {
+		return ''
+	}
 	mut start_index := -1
 	mut marks := 0
 	start_runes := start.runes()
@@ -153,8 +157,18 @@ pub fn repeat(c u8, n int) string {
 	if n <= 0 {
 		return ''
 	}
-	arr := [c].repeat(n)
-	return arr.bytestr()
+	$if js || wasm32 {
+		arr := [c].repeat(n)
+		return arr.bytestr()
+	} $else {
+		// The direct allocation avoids the intermediate byte array.
+		mut bytes := unsafe { malloc_noscan(n + 1) }
+		unsafe {
+			vmemset(bytes, c, n)
+			bytes[n] = 0
+		}
+		return unsafe { bytes.vstring_with_len(n) }
+	}
 }
 
 // strings.repeat_string returns a string with `n` repetitions of the substring `s`.
@@ -168,12 +182,29 @@ pub fn repeat_string(s string, n int) string {
 	}
 	slen := s.len
 	blen := slen * n
-	mut buf := []u8{len: blen}
-	for bi in 0 .. n {
-		bislen := bi * slen
-		for si in 0 .. slen {
-			buf[bislen + si] = s[si]
+	$if js || wasm32 {
+		mut buf := []u8{len: blen}
+		for bi in 0 .. n {
+			bislen := bi * slen
+			for si in 0 .. slen {
+				buf[bislen + si] = s[si]
+			}
 		}
+		return buf.bytestr()
+	} $else {
+		// The direct allocation avoids the intermediate byte array.
+		mut bytes := unsafe { malloc_noscan(blen + 1) }
+		for bi in 0 .. n {
+			bislen := bi * slen
+			for si in 0 .. slen {
+				unsafe {
+					bytes[bislen + si] = s[si]
+				}
+			}
+		}
+		unsafe {
+			bytes[blen] = 0
+		}
+		return unsafe { bytes.vstring_with_len(blen) }
 	}
-	return buf.bytestr()
 }

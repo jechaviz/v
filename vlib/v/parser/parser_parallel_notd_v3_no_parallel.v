@@ -4,6 +4,7 @@ import os
 import runtime
 import time
 import v.flat
+import v.pref
 import v.scanner
 import v.token
 import v.workers
@@ -230,6 +231,7 @@ fn (p &Parser) timing_profile(message string) {
 // Returns each file's first node id in p.a and whether threads were used.
 @[direct_array_access]
 pub fn (mut p Parser) parse_files_dispatch(paths []string, allow_parallel bool) ([]int, bool) {
+	first_file := p.a.file_node_ids.len
 	previous_paths := p.parse_batch_paths
 	p.parse_batch_paths = paths.clone()
 	p.reset_translated_sizeof_declarations()
@@ -239,6 +241,7 @@ pub fn (mut p Parser) parse_files_dispatch(paths []string, allow_parallel bool) 
 	if !isnil(p.speculated_batch) {
 		if starts := p.merge_speculated_batch(paths) {
 			p.drop_batch_preloads()
+			p.lower_modules(first_file)
 			return starts, true
 		}
 	}
@@ -567,6 +570,7 @@ pub fn (mut p Parser) parse_files_dispatch(paths []string, allow_parallel bool) 
 	// worker without a scope, whose buffers moved to the master AST.
 	p.batch_sources = unsafe { nil }
 	for ci in 0 .. n_own_chunks {
+		p.retain_kept_batch_sources(mut batch, bounds[ci], bounds[ci + 1])
 		if args[ci].scope != unsafe { nil } {
 			batch.release(bounds[ci], bounds[ci + 1])
 		} else {
@@ -606,6 +610,7 @@ pub fn (mut p Parser) parse_files_dispatch(paths []string, allow_parallel bool) 
 	p.batch_scan_flags = if isnil(p.file_scan_hook) { []u8{} } else { scan_flags }
 	ahead := if next_paths.len > 0 { ', ahead: ${next_paths.len}' } else { '' }
 	p.timing_profile('  [ttime]   pp dispatch      ${f64(pdsw.elapsed().microseconds()) / 1000.0:7.2f} ms (files: ${paths.len}${ahead})')
+	p.lower_modules(first_file)
 	return starts, any_started
 }
 
@@ -819,6 +824,8 @@ fn (mut p Parser) merge_speculated_batch(paths []string) ?[]int {
 		}
 	}
 	for ci in 0 .. thread_count {
+		p.retain_kept_batch_sources(mut spec.batch, spec.batch_start + spec.bounds[ci],
+			spec.batch_start + spec.bounds[ci + 1])
 		if spec.args[ci].scope != unsafe { nil } {
 			spec.batch.release(spec.batch_start + spec.bounds[ci], spec.batch_start +
 				spec.bounds[ci + 1])
@@ -1102,7 +1109,11 @@ fn (mut p Parser) precollect_parallel_comptime_if(mut s scanner.Scanner, src str
 	for {
 		mut is_enabled := true
 		mut condition_known := true
-		if has_condition {
+		if has_condition && any_taken {
+			// A later branch of a chain with a taken one is skipped whatever its
+			// condition says. Evaluating a `$pkgconfig` condition would ask pkg-config.
+			skip_parallel_comptime_condition(mut s)
+		} else if has_condition {
 			if enabled := p.parallel_comptime_branch_enabled(mut s, src, path, current_module, values) {
 				is_enabled = enabled
 			} else {
@@ -1152,6 +1163,17 @@ fn (mut p Parser) precollect_parallel_comptime_if(mut s scanner.Scanner, src str
 		has_condition = false
 	}
 	return current_module
+}
+
+// skip_parallel_comptime_condition moves past the condition of a branch, to the
+// `{` of its block, as parallel_comptime_branch_enabled does.
+fn skip_parallel_comptime_condition(mut s scanner.Scanner) {
+	for {
+		tok := s.scan()
+		if tok == .eof || tok == .lcbr {
+			return
+		}
+	}
 }
 
 fn (mut p Parser) parallel_comptime_branch_enabled(mut s scanner.Scanner, src string, path string, module_name string, values map[string]string) ?bool {
@@ -1543,7 +1565,7 @@ fn (mut p Parser) precollect_parallel_const_decl(mut s scanner.Scanner, module_n
 				lit: s.lit
 			}
 		}
-		value := parallel_comptime_const_value(value_tokens)
+		value := p.parallel_comptime_const_value(value_tokens)
 		decls << ComptimeConstPrepassDecl{
 			key:       comptime_const_value_key(module_name, name)
 			value:     value or { '' }
@@ -1556,12 +1578,47 @@ fn (mut p Parser) precollect_parallel_const_decl(mut s scanner.Scanner, module_n
 	}
 }
 
-fn parallel_comptime_const_value(tokens []ComptimeConstPrepassToken) ?string {
+// parallel_number_arm_end recognizes a braced number, optionally negated.
+// A negative number in the skipped arm need not prevent folding the other arm.
+fn parallel_number_arm_end(tokens []ComptimeConstPrepassToken, start int) ?int {
+	if start + 2 >= tokens.len || tokens[start].tok != .lcbr {
+		return none
+	}
+	number := if tokens[start + 1].tok == .minus { start + 2 } else { start + 1 }
+	if number + 1 >= tokens.len || tokens[number].tok != .number || tokens[number + 1].tok != .rcbr {
+		return none
+	}
+	return number + 2
+}
+
+fn (p &Parser) parallel_comptime_const_value(tokens []ComptimeConstPrepassToken) ?string {
 	mut start := 0
 	mut end := tokens.len
 	for end - start >= 2 && tokens[start].tok == .lpar && tokens[end - 1].tok == .rpar {
 		start++
 		end--
+	}
+	// The full parser selects target-dependent $if expressions before recording
+	// const values. Missing even one of them invalidates the entire batch ahead.
+	if end - start >= 11 && tokens[start].tok == .dollar && tokens[start + 1].tok == .key_if
+		&& tokens[start + 2].tok == .name && !p.prefs.preserve_comptime_conditionals && !p.prefs.is_fmt {
+		flag := tokens[start + 2].lit
+		if !pref.comptime_flag_is_target_dependent(flag) || !p.comptime_cond_name_is_flag(flag, flag, flag.len) {
+			return none
+		}
+		then_end := parallel_number_arm_end(tokens, start + 3)?
+		if then_end + 2 >= end || tokens[then_end].tok != .dollar || tokens[then_end + 1].tok != .key_else
+			|| parallel_number_arm_end(tokens, then_end + 2)? != end {
+			return none
+		}
+		// The full parser records a number literal but not a unary minus.
+		if pref.comptime_flag_value(p.prefs, flag) {
+			start += 4
+			end = then_end - 1
+		} else {
+			start = then_end + 3
+			end--
+		}
 	}
 	if end - start != 1 {
 		return none
@@ -1618,10 +1675,12 @@ fn apply_parallel_comptime_const_decls(mut values map[string]string, decls []Com
 // time. Negative child slots (flat.empty_node sentinels) are left untouched.
 struct PendingSourceFile {
 	file_id int
-	file    &token.File
+	file    &token.File // the worker's, which the master clones
 	// The text of the file, when its worker kept it (Parser.keep_source_texts).
 	text     string
 	has_text bool
+	// The text is in the worker's arena, not a buffer that the batch keeps.
+	clone_text bool
 }
 
 struct ParseMergeCopyArgs {
@@ -1724,25 +1783,13 @@ fn parse_merge_copy_thread(arg voidptr) voidptr {
 		// canonical table's insertion order matches the serial merge.
 		mut all_hit := true
 		node.value, all_hit = p.a.probe_text_ptr_cached(node.value, mut value_cache.ptrs, mut value_cache.values)
-		params := node.generic_params()
-		if params.len > 0 {
-			mut canonical_params := []string{cap: params.len}
-			mut params_hit := true
-			for item in params {
-				canonical, item_hit := p.a.probe_text_ptr_cached(item, mut value_cache.ptrs, mut value_cache.values)
-				canonical_params << canonical
-				params_hit = params_hit && item_hit
-			}
-			constraints := node.generic_constraint_ids()
-			if params_hit {
-				// The rebuilt array persists: pool-thread arenas outlive the merge.
-				node.set_generic_params_and_constraint_ids(canonical_params, constraints)
-			} else {
-				all_hit = false
-			}
-		} else if node.enum_backing_type_id() != 0 || node.debugger_value_type_ids().len > 0 || node.has_lowered_type_metadata() {
-			// The payload itself may belong to the retiring parser scope even
-			// when it has no attribute names. The ordered tail copies it too.
+		// A payload belongs to the retiring parser scope, and the ordered tail rebuilds
+		// it on the master. One rebuilt here would be in this pool thread's arena,
+		// which the thread releases when the pool stops after C generation, while the
+		// tree still names the payload.
+		if node.generic_params().len > 0 || node.enum_backing_type_id() != 0
+			|| node.debugger_value_type_ids().len > 0 || node.has_lowered_type_metadata() || node.has_lifetime_syntax()
+			|| (node.kind == .type_decl && node.integer_range() != '') {
 			all_hit = false
 		}
 		if !all_hit {
@@ -1756,29 +1803,31 @@ fn parse_merge_copy_thread(arg voidptr) voidptr {
 		w.a.nodes.len = 0
 	}
 	if ma.has_scope {
-		// Clone diagnostic line tables while the scoped worker still owns them.
+		// List the diagnostic line tables that leave the scoped worker. The master
+		// clones them while the worker still owns them: a clone made here would be in
+		// this pool thread's arena, which does not last as long as the tree.
 		// A source file does not necessarily have a matching source buffer:
 		// template parsing stores the generated V source separately from the
 		// real template file registered for diagnostic remapping.
 		mut batch := unsafe { &BatchSources(ma.batch) }
 		for file_id, file in w.a.source_files {
-			// The text goes with the line table: both leave the worker's arena here.
+			// The text goes with the line table: both leave the worker's arena.
 			// The text of a file is the buffer that the batch read, which the batch
 			// then leaves to the table of kept texts; any other text (a template's
 			// generated source, a file read by the worker) is in the arena and copied.
 			has_text := file_id in w.a.source_texts
 			mut text := ''
+			mut clone_text := false
 			if has_text {
 				text = w.a.source_texts[file_id]
-				if isnil(batch) || !batch.keep_text(text, ma.batch_start, ma.batch_end) {
-					text = text.clone()
-				}
+				clone_text = isnil(batch) || !batch.keep_text(text, ma.batch_start, ma.batch_end)
 			}
 			ma.pending_files << PendingSourceFile{
-				file_id:  file_id
-				file:     clone_parser_source_file(file)
-				text:     text
-				has_text: has_text
+				file_id:    file_id
+				file:       file
+				text:       text
+				has_text:   has_text
+				clone_text: clone_text
 			}
 		}
 	}
@@ -2001,24 +2050,36 @@ fn (mut p Parser) merge_parsed_worker_bookkeeping(mut w Parser, mut starts []int
 	if w.a.raw_vsh_file != '' {
 		p.a.raw_vsh_file = w.a.raw_vsh_file
 	}
-	// The worker validated its exports against its own files only; revalidate
-	// them here against disabled fns accumulated from earlier chunks, exactly
-	// like the serial parse where register_pending_export sees every previously
-	// parsed file. The worker's own disabled marks are folded in afterwards, so
-	// a disable in a later file keeps earlier exports — matching the serial
-	// order-dependent behavior.
+	// Preserve the origin of every enabled export until imports are resolved.
 	for rec in w.export_records {
-		if rec.name in p.a.disabled_fns || rec.qname in p.a.disabled_fns {
-			continue
-		}
 		_, qname := p.a.intern_text(rec.qname)
 		_, value := p.a.intern_text(rec.value)
+		_, name := p.a.intern_text(rec.name)
+		_, file := p.a.intern_text(rec.file)
+		_, module_name := p.a.intern_text(rec.module)
 		p.a.export_fn_names[qname] = value
+		p.export_records << ExportRecord{
+			file:   file
+			module: module_name
+			name:   name
+			qname:  qname
+			value:  value
+		}
 	}
 	for name, disabled in w.a.disabled_fns {
 		if disabled {
 			_, canonical := p.a.intern_text(name)
 			p.a.disabled_fns[canonical] = true
+		}
+	}
+	for rec in w.disabled_fn_records {
+		_, name := p.a.intern_text(rec.name)
+		_, file := p.a.intern_text(rec.file)
+		_, module_name := p.a.intern_text(rec.module)
+		p.disabled_fn_records << DisabledFnRecord{
+			name:   name
+			file:   file
+			module: module_name
 		}
 	}
 	for key, skipped in w.a.comptime_skipped_names {
@@ -2039,6 +2100,12 @@ fn (mut p Parser) merge_parsed_worker_bookkeeping(mut w Parser, mut starts []int
 		if skipped {
 			_, canonical := p.a.intern_text(key)
 			p.a.comptime_skipped_decl_names[canonical] = true
+		}
+	}
+	for key, skipped in w.a.comptime_skipped_qualifiers {
+		if skipped {
+			_, canonical := p.a.intern_text(key)
+			p.a.comptime_skipped_qualifiers[canonical] = true
 		}
 	}
 	for key, skipped in w.a.comptime_skipped_goto_labels {
@@ -2084,12 +2151,12 @@ fn (mut p Parser) merge_parsed_worker_bookkeeping(mut w Parser, mut starts []int
 		p.a.template_actions[file_id] = canonical
 	}
 	if use_pending {
-		// Line tables were indexed on the copy thread; only the map inserts
-		// remain order-sensitive.
+		// The copy thread listed the line tables and texts to keep; the copies
+		// belong to the master's arena.
 		for pf in pending_files {
-			p.a.source_files[pf.file_id] = pf.file
+			p.a.source_files[pf.file_id] = clone_parser_source_file(pf.file)
 			if pf.has_text {
-				p.a.source_texts[pf.file_id] = pf.text
+				p.a.source_texts[pf.file_id] = if pf.clone_text { pf.text.clone() } else { pf.text }
 			}
 		}
 	} else if worker_scope == unsafe { nil } {

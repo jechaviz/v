@@ -146,6 +146,8 @@ pub fn (mut enc StreamEncoder) write(buf []u8) !int {
 	return buf.len
 }
 
+// read copies up to buf.len bytes of the encoded stream into buf, returning
+// the number of bytes copied. It completes what `write` and `close` produced.
 pub fn (mut enc StreamEncoder) read(mut buf []u8) !int {
 	if enc.out.len == 0 {
 		if enc.closed {
@@ -199,6 +201,12 @@ mut:
 	err        ?IError
 	output     []u8 // decoded bytes ready for the caller
 	closed     bool
+pub mut:
+	// max_block_size caps the declared uncompressed size of a single
+	// compressed chunk (0 = only the built-in expansion bound applies).
+	// The framing format limits a chunk to max_chunk_data_size bytes, so a
+	// consumer of untrusted streams can set that value here.
+	max_block_size u64
 }
 
 // write appends `buf` to the decoder's input buffer.
@@ -246,7 +254,7 @@ pub fn (mut dec StreamDecoder) write(buf []u8) !int {
 			}
 			dec.identified = true
 		} else if chunk_type == chunk_type_compressed {
-			uncompressed := decode_compressed_chunk(chunk_data) or {
+			uncompressed := decode_compressed_chunk_bounded(chunk_data, dec.max_block_size) or {
 				dec_err := error('snappy: failed while decoding compressed chunk: ${err}')
 				dec.err = dec_err
 				return dec_err
@@ -325,7 +333,7 @@ pub fn (mut dec StreamDecoder) close() ! {
 		return err
 	}
 
-	if !dec.identified && dec.buf.len > 0 {
+	if !dec.identified {
 		err := error('snappy framing: stream closed before identifier chunk was received')
 		dec.err = err
 		return err
@@ -397,11 +405,17 @@ fn read_chunk_header(data []u8, pos int) !(u8, int, int) {
 // decode_compressed_chunk decompresses a compressed data chunk payload
 // (CRC32C[4] + snappy_data[…]) and verifies the checksum.
 fn decode_compressed_chunk(payload []u8) ![]u8 {
+	return decode_compressed_chunk_bounded(payload, 0)
+}
+
+// decode_compressed_chunk_bounded is decode_compressed_chunk with an extra cap
+// on the declared uncompressed block size (0 = no extra cap).
+fn decode_compressed_chunk_bounded(payload []u8, max_output_size u64) ![]u8 {
 	if payload.len < 4 {
 		return error('snappy framing: compressed chunk too short')
 	}
 	stored_masked_crc := u32(payload[0]) | u32(payload[1]) << 8 | u32(payload[2]) << 16 | u32(payload[3]) << 24
-	uncompressed := decompress(payload[4..])!
+	uncompressed := decompress_bounded(payload[4..], max_output_size)!
 	actual_crc := mask_crc(crc32c(uncompressed))
 	if actual_crc != stored_masked_crc {
 		return error('snappy framing: CRC32C mismatch in compressed chunk')

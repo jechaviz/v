@@ -256,15 +256,13 @@ pub fn (mut bf BitField) clear_bits(a ...int) {
 	}
 }
 
-// has test if *at least one* of the bits is set.
+// has reports whether at least one of the requested bits is set.
+// Out-of-range indices are treated as zero.
 // Example: mut bf := bitfield.from_str('111111100000000'); assert bf.has(1,3,5,7)
 @[inline]
 pub fn (bf BitField) has(a ...int) bool {
 	for bitnr in a {
-		if bitnr < 0 || bitnr >= bf.size {
-			return false
-		}
-		if int((bf.field[bitslot(bitnr)] >> (bitnr % slot_size)) & u32(1)) == 1 {
+		if bf.get_bit(bitnr) == 1 {
 			return true
 		}
 	}
@@ -539,19 +537,20 @@ pub fn (mut bf BitField) resize(new_size int) {
 }
 
 // rotate performs a circular-shift on the bits by `offset` positions (move `offset` bit to 0, `offset+1` bit to 1, and so on).
+// The result owns its storage even for whole rotations.
 pub fn (bf BitField) rotate(offset int) BitField {
 	// This function "cuts" the bitfield into two and swaps the pieces.
 	// If the offset is positive, the cutting point is counted from the
 	// beginning of the bit array, otherwise from the end.
 	size := bf.size
 	if size == 0 {
-		return bf
+		return bf.clone()
 	}
 	// removing extra rotations
 	mut offset_internal := offset % size
 	if offset_internal == 0 {
 		// nothing to shift
-		return bf
+		return bf.clone()
 	}
 	if offset_internal < 0 {
 		offset_internal = offset_internal + size
@@ -562,11 +561,11 @@ pub fn (bf BitField) rotate(offset int) BitField {
 	return output
 }
 
-// shift_left shift-left the bits by `count` positions.
+// shift_left returns an independent copy after shifting left the bits by `count` positions.
 pub fn (bf BitField) shift_left(count int) BitField {
 	size := bf.size
 	if count <= 0 {
-		return bf
+		return bf.clone()
 	} else if count >= size {
 		// return zeroes
 		return new(size)
@@ -575,11 +574,11 @@ pub fn (bf BitField) shift_left(count int) BitField {
 	return join(bf.slice(count, size), zeroes)
 }
 
-// shift_right shift-right the bits by `count` positions.
+// shift_right returns an independent copy after shifting right the bits by `count` positions.
 pub fn (bf BitField) shift_right(count int) BitField {
 	size := bf.size
 	if count <= 0 {
-		return bf
+		return bf.clone()
 	} else if count >= size {
 		// return zeroes
 		return new(size)

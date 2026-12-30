@@ -86,6 +86,19 @@ jobs:
           v retry -- git -C "$vsl_dir" submodule update --init --recursive --depth=1
           cd "$vsl_dir"
           v retry -- v install
+      - name: Patch VSL for the current V
+        # A separate step: cmd/tools/vtl_ci_test.py runs the install steps against fixture
+        # repositories that do not have the patched files.
+        run: |
+          vsl_dir="$HOME/.vmodules/vsl"
+          # Remove once VSL no longer returns null from the safe find_bin_by_index (an error since
+          # #34756) and no longer has a bare return in the generic typed_error (checked since #33412).
+          vsl_patch="$GITHUB_WORKSPACE/.github/vsl_current_v.patch"
+          if git -C "$vsl_dir" apply --check "$vsl_patch"; then
+            git -C "$vsl_dir" apply "$vsl_patch"
+          else
+            git -C "$vsl_dir" apply --reverse --check "$vsl_patch"
+          fi
       - name: Skip optional Vulkan examples on macOS
         if: runner.os == 'macOS'
         run: |
@@ -93,9 +106,67 @@ jobs:
             [ -e "$file" ] || continue
             mv "$file" "${file%.v}_not_ci.v"
           done
+      - name: Skip the CUDA benchmark on CPU runners
+        if: matrix.backend == 'pure'
+        run: |
+          # vlang/vsl d9d34b52 added this example. It imports vsl.cuda without `-d cuda`
+          # too, which links the CUDA libraries, and the runners do not have them.
+          file="$HOME/.vmodules/vsl/cuda/examples/layernorm_bench.v"
+          if [ -f "$file" ] && grep -Fxq 'import vsl.cuda' "$file"; then
+            echo "Skipping $file"
+            mv "$file" "${file%.v}_not_ci.v"
+          fi
       - name: Test with Pure V Backend
         if: matrix.backend == 'pure'
-        run: ~/.vmodules/vsl/bin/test
+        run: ~/.vmodules/vsl/bin/test --skip-examples
+      - name: Compile the examples with Pure V Backend
+        if: matrix.backend == 'pure'
+        run: |
+          # Upstream compiles the examples one after another, with a compiler that uses one CPU.
+          # Run its script in three shards at the same time. The `v` that they find in PATH
+          # skips the examples of the other shards, and passes all others to the real compiler.
+          shards=3
+          shard_bin="$RUNNER_TEMP/vsl-shard-bin"
+          mkdir -p "$shard_bin"
+          cat > "$shard_bin/v" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          example="${!#}"
+          if [[ "$example" != "$VSL_CI_ROOT"/*.v ]] || [[ ! -f "$example" ]]; then
+            echo "Unexpected VSL command: v $*" >&2
+            exit 2
+          fi
+          sum=$(printf '%s' "${example#"$VSL_CI_ROOT"/}" | cksum | cut -d' ' -f1)
+          if [ "$((sum % VSL_CI_SHARDS))" -ne "$VSL_CI_SHARD" ]; then
+            echo "Left to another shard: $example"
+            exit 0
+          fi
+          exec "$GITHUB_WORKSPACE/v" "$@"
+          EOF
+          chmod +x "$shard_bin/v"
+          pids=()
+          for ((shard = 0; shard < shards; shard++)); do
+            # Upstream removes the output of every example, also of those that another shard
+            # is compiling, so each shard needs its own copy.
+            shard_dir="$RUNNER_TEMP/vsl-shard-$shard"
+            mkdir -p "$shard_dir/modules" "$shard_dir/tmp"
+            cp -a "$HOME/.vmodules/." "$shard_dir/modules/"
+            VMODULES="$shard_dir/modules" VTMP="$shard_dir/tmp" PATH="$shard_bin:$PATH" \
+              VSL_CI_ROOT="$shard_dir/modules/vsl" VSL_CI_SHARDS=$shards VSL_CI_SHARD=$shard \
+              "$shard_dir/modules/vsl/bin/test" --examples-only > "$shard_dir/log" 2>&1 &
+            pids+=("$!")
+          done
+          status=0
+          for shard in "${!pids[@]}"; do
+            wait "${pids[$shard]}" || {
+              status=$?
+              echo "VSL shard $shard failed with status $status" >&2
+            }
+            echo "::group::VSL examples, shard $shard"
+            cat "$RUNNER_TEMP/vsl-shard-$shard/log"
+            echo "::endgroup::"
+          done
+          exit "$status"
       - name: Test with CBLAS Backend
         if: matrix.backend == 'cblas'
         run: ~/.vmodules/vsl/bin/test --use-cblas --skip-examples
@@ -106,15 +177,15 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
         backend: [pure, cblas]
-        shard: [0, 1, 2]
       fail-fast: false
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # The lanes took 15 to 27 minutes when every test file was compiled on its own. A slow
+    # package mirror adds 6 minutes.
+    timeout-minutes: 40
     env:
       VFLAGS: -no-parallel
       VJOBS: 1
       VTL_CI_BACKEND: ${{ matrix.backend }}
-      VTL_CI_SHARD_INDEX: ${{ matrix.shard }}
       VTL_CI_SHARD_COUNT: '3'
       VSL_CI_REVISION: ${{ needs.module-revisions.outputs.vsl }}
       VTL_CI_REVISION: ${{ needs.module-revisions.outputs.vtl }}
@@ -126,7 +197,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate VTL command sharding
-        if: matrix.backend == 'pure' && matrix.shard == 0
+        if: matrix.backend == 'pure'
         run: python3 cmd/tools/vtl_ci_test.py
       - name: Cache apt packages
         if: runner.os == 'Linux'
@@ -174,6 +245,23 @@ jobs:
           v retry -- git -C "$vsl_dir" fetch --depth=1 origin "$VSL_CI_REVISION:refs/remotes/origin/ci-pinned"
           git -C "$vsl_dir" checkout --detach "$VSL_CI_REVISION"
           v retry -- git -C "$vsl_dir" submodule update --init --recursive --depth=1
+      - name: Patch VSL for the current V
+        # A separate step: cmd/tools/vtl_ci_test.py runs the install steps against fixture
+        # repositories that do not have the patched files.
+        run: |
+          vsl_dir="$HOME/.vmodules/vsl"
+          # Remove once VSL no longer returns null from the safe find_bin_by_index (an error since
+          # #34756) and no longer has a bare return in the generic typed_error (checked since #33412).
+          vsl_patch="$GITHUB_WORKSPACE/.github/vsl_current_v.patch"
+          if git -C "$vsl_dir" apply --check "$vsl_patch"; then
+            git -C "$vsl_dir" apply "$vsl_patch"
+          else
+            git -C "$vsl_dir" apply --reverse --check "$vsl_patch"
+          fi
+      - name: Adapt VTL to the unsafe PRNG release method
+        run: |
+          sed -i.bak 's/^\([[:space:]]*\)generator\.rng\.free()$/\1unsafe { generator.rng.free() }/' "$HOME/.vmodules/vtl/rand.v"
+          sed -i.bak 's/^\([[:space:]]*\)reference\.free()$/\1unsafe { reference.free() }/' "$HOME/.vmodules/vtl/rand_generator_state_test.v"
       - name: Skip optional Vulkan examples on macOS
         if: runner.os == 'macOS'
         run: |
@@ -181,23 +269,77 @@ jobs:
             [ -e "$file" ] || continue
             mv "$file" "${file%.v}_not_ci.v"
           done
-      - name: Test VTL with ${{ matrix.backend }} backend (shard ${{ matrix.shard }})
+      - name: Test VTL with ${{ matrix.backend }} backend
+        env:
+          # Linux runners have four CPUs, macOS runners three and 7 GB of memory.
+          VJOBS: ${{ runner.os == 'macOS' && '3' || '4' }}
         run: |
-          # Keep upstream's scoped discovery, example builds, and smoke runs.
-          # The PATH adapter assigns each target to one job without raising VJOBS.
+          # By default upstream runs one `v test` for every file, and each compiles all of VTL.
+          # In one session V compiles up to 32 tests of a package into one program, with up to
+          # 1.2 GB of memory. --full selects that, for the same test files.
+          options=(--full --skip-examples)
+          if [ "$VTL_CI_BACKEND" = cblas ]; then
+            options+=(--use-cblas)
+          fi
+          "$HOME/.vmodules/vtl/bin/test" "${options[@]}"
+      - name: Compile the VTL examples with ${{ matrix.backend }} backend
+        run: |
+          # Keep upstream's discovery of the examples.
+          # The PATH adapter assigns each target to one shard without raising VJOBS.
           shard_bin="$RUNNER_TEMP/vtl-shard-bin"
           mkdir -p "$shard_bin"
           cp ci/vtl_v_shard.py "$shard_bin/v"
           chmod +x "$shard_bin/v"
-          export VTL_CI_ROOT="$HOME/.vmodules/vtl"
           export VTL_CI_VEXE="$GITHUB_WORKSPACE/v"
           export VTL_CI_PATH="$PATH"
           export PATH="$shard_bin:$PATH"
-          if [ "$VTL_CI_BACKEND" = "pure" ]; then
-            ~/.vmodules/vtl/bin/test
-          elif [ "$VTL_CI_BACKEND" = "cblas" ]; then
-            ~/.vmodules/vtl/bin/test --use-cblas
-          else
-            echo "Unsupported VTL backend: $VTL_CI_BACKEND" >&2
-            exit 1
+          case "$VTL_CI_BACKEND" in
+            pure) options=(--examples-only) ;;
+            cblas) options=(--examples-only --use-cblas) ;;
+            *)
+              echo "Unsupported VTL backend: $VTL_CI_BACKEND" >&2
+              exit 1
+              ;;
+          esac
+          # Each shard compiles one program after another, with a compiler that uses one CPU
+          # and up to 1.3 GB: the runner has room for all of them at the same time.
+          logs="$RUNNER_TEMP/vtl-logs"
+          mkdir -p "$logs"
+          show_logs() {
+            for log in "$logs"/*; do
+              echo "::group::VTL ${log##*/}"
+              cat "$log"
+              echo "::endgroup::"
+            done
+          }
+          trap show_logs EXIT
+          pids=()
+          for ((shard = 0; shard < VTL_CI_SHARD_COUNT; shard++)); do
+            # Upstream removes test binaries and example outputs even when its
+            # V invocation was assigned to another shard. Keep those writes local.
+            shard_dir="$RUNNER_TEMP/vtl-shard-$shard"
+            modules="$shard_dir/modules"
+            mkdir -p "$modules" "$shard_dir/tmp"
+            cp -a "$HOME/.vmodules/." "$modules/"
+            VMODULES="$modules" VTMP="$shard_dir/tmp" VTL_CI_ROOT="$modules/vtl" \
+              VTL_CI_SHARD_INDEX=$shard "$modules/vtl/bin/test" "${options[@]}" > "$logs/shard-$shard" 2>&1 &
+            pids+=("$!")
+          done
+          status=0
+          for shard in "${!pids[@]}"; do
+            wait "${pids[$shard]}" || {
+              status=$?
+              echo "VTL shard $shard failed with status $status" >&2
+            }
+          done
+          exit "$status"
+      - name: Run the VTL smoke examples with ${{ matrix.backend }} backend
+        run: |
+          # Upstream runs these after its default test mode, but not with the options above.
+          options=()
+          if [ "$VTL_CI_BACKEND" = cblas ]; then
+            options+=(-d cblas)
           fi
+          for example in nn_cifar10_tiny_synth nn_cifar10_f32_tiny_synth; do
+            ./v ${options[@]+"${options[@]}"} run "$HOME/.vmodules/vtl/examples/$example/main.v"
+          done

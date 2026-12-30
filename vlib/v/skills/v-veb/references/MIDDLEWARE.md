@@ -82,9 +82,25 @@ rule for `/admin` alone would not cover `/admin/secrets`.
 is where a built-in behaviour goes:
 
 ```v ignore
-app.Middleware.use(handler: veb.encode_gzip())
-app.Middleware.use(handler: veb.encode_auto())
-app.Middleware.use(handler: veb.decode_gzip())
+app.Middleware.use(veb.encode_gzip[Context]())
+app.Middleware.use(veb.encode_auto[Context]())
+app.Middleware.use(veb.decode_gzip[Context]())
+```
+
+The gzip decoder accepts `gzip` and `x-gzip` regardless of case.
+For a POST, form fields become available after the decoder runs.
+
+```v
+import compress.gzip
+import veb
+
+mut ctx := veb.Context{}
+ctx.req.method = .post
+ctx.req.header.set(.content_encoding, 'GZIP')
+ctx.req.data = gzip.compress('name=hello'.bytes())!.bytestr()
+assert veb.decode_gzip[veb.Context]().handler(mut ctx)
+assert ctx.req.data == 'name=hello'
+assert ctx.form['name'] == 'hello'
 ```
 
 `encode_auto` picks the encoding from the request, which is what a public API
@@ -130,35 +146,39 @@ import sync.stdatomic
 
 pub struct App {
 mut:
-	state shared State
+	hits &stdatomic.AtomicVal[u64] = stdatomic.new_atomic(u64(0))
+}
+
+pub fn (mut app App) index(mut ctx Context) veb.Result {
+	n := app.hits.add(1) + 1 // `add` returns the previous value
+	return ctx.text('request number: ${n}')
 }
 ```
 
-See [v-concurrency](../SKILL.md) for atomics and lock discipline. The rule that
-matters most here: **never hold a lock across `ctx.text`, a template render, or any
+See [v-concurrency](../../v-concurrency/SKILL.md) for atomics and lock discipline. The rule
+that matters most here: **never hold a lock across `ctx.text`, a template render, or any
 other work that can block.**
 
 ## Static files
 
 ```v ignore
 // Serve a directory at a URL prefix.
-app.mount_static_folder_at('/var/share/myassets', '/assets')
+app.mount_static_folder_at('/var/share/myassets', '/assets')!
 
 // Serve a directory at the site root.
-app.handle_static('public', true)
+app.handle_static('public', true)!
 ```
 
-Mount at a prefix rather than at the root when you also have routes: a root mount
-claims everything that is not a route, which turns a missing asset into a
-surprising 200.
+Both return a result: a missing directory is an error, so propagate it with `!`
+or handle it with `or`. A file is only served when it exists; a path that is not
+a file falls through to the routes.
 
 veb infers the content type from the file extension. Set `ctx.content_type` when
 you need to override it.
 
 ## before_request
 
-For one piece of setup on every request, `Context` can have a `before_request`
-method:
+Define `before_request` on `Context` to set up each routed request.
 
 ```v ignore
 struct Context {
@@ -172,14 +192,88 @@ pub fn (ctx &Context) before_request() {
 }
 ```
 
-The `$if` keeps the trace out of a release build. For anything that is not a
-tracing aid, prefer middleware — it is easier to remove and to test.
+The `$if` keeps the trace out of any build that does not pass
+`-d trace_before_request`, `-prod` or not. For anything that is not a tracing
+aid, prefer middleware — it is easier to remove and to test.
+
+## Request cleanup
+
+Pair `before_request` with `teardown_request` for cleanup at the end of dispatch.
+
+```v
+module main
+
+import veb
+
+pub struct Context {
+	veb.Context
+mut:
+	scratch []u8
+}
+
+pub fn (mut ctx Context) before_request() {
+	ctx.scratch = []u8{cap: 128}
+}
+
+pub fn (mut ctx Context) teardown_request() {
+	ctx.scratch.clear()
+}
+
+pub struct App {}
+
+@['/']
+pub fn (mut app App) index(mut ctx Context) veb.Result {
+	ctx.scratch << 'ok'.bytes()
+	return ctx.text(ctx.scratch.bytestr())
+}
+
+fn main() {
+	mut app := &App{}
+	veb.run[App, Context](mut app, 8080)
+}
+```
 
 ## Testing a veb app
 
-A veb handler is reached through the server, not by constructing a `Context`
-yourself. The pattern the standard library's own tests use is: start the server on
-a port, wait for it to be up, make a real request, assert on the response.
+From an application, a veb route can be driven in process without a listener:
+`veb.render_request[App, Context](mut app, req)` dispatches an `http.Request`
+through the same routes, middleware and controllers and returns the rendered
+`&Context` (read `ctx.res`), and `veb.handle_raw[App, Context](mut app, raw)`
+goes through the wire parser and returns raw response bytes. Both are public, so
+a test can check a route without a socket:
+
+```v
+module main
+
+import net.http
+import veb
+
+pub struct App {}
+
+pub struct Context {
+	veb.Context
+}
+
+@['/fail']
+pub fn (mut app App) fail(mut ctx Context) !veb.Result {
+	return error('boom')
+}
+
+fn main() {
+	mut app := &App{}
+	ctx := veb.render_request[App, Context](mut app, http.Request{
+		method: .get
+		url:    '/fail'
+	}) or { panic(err) }
+	assert ctx.res.status_code == 500
+	raw := 'GET /fail HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+	response := veb.handle_raw[App, Context](mut app, raw)
+	assert response.bytestr().contains('500')
+}
+```
+
+For a real socket, the pattern is: start the server on a port, wait for it to
+be up, make a request, assert on the response.
 
 ```v ignore
 import net.http

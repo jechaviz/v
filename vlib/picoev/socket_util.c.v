@@ -21,7 +21,7 @@ $if windows {
 @[inline]
 fn get_time() i64 {
 	// time.now() is slow
-	return i64(C.time(unsafe { nil }))
+	return i64(C.time(nil))
 }
 
 @[inline]
@@ -42,7 +42,7 @@ fn close_socket(fd int) {
 @[inline]
 fn setup_sock(fd int) ! {
 	flag := i32(1)
-	if C.setsockopt(fd, C.IPPROTO_TCP, C.TCP_NODELAY, &flag, sizeof(i32)) < 0 {
+	if C.setsockopt(fd, C.IPPROTO_TCP, C.TCP_NODELAY, voidptr(&flag), sizeof(i32)) < 0 {
 		return error('setup_sock.setup_sock failed')
 	}
 	$if freebsd || macos || ios || netbsd || dragonfly {
@@ -55,17 +55,13 @@ fn setup_sock(fd int) ! {
 			return error('setup_sock: SO_NOSIGPIPE failed')
 		}
 	}
-	$if freebsd {
-		if C.fcntl(fd, C.F_SETFL, C.SOCK_NONBLOCK) != 0 {
-			return error('fcntl failed')
-		}
-	} $else $if windows {
+	$if windows {
 		non_blocking_mode := u32(1)
 		if C.ioctlsocket(fd, C.FIONBIO, voidptr(&non_blocking_mode)) == C.SOCKET_ERROR {
 			return error('icotlsocket failed')
 		}
 	} $else {
-		// linux and macos
+		// F_SETFL takes O_NONBLOCK; SOCK_NONBLOCK is a socket() type flag, not a file status flag.
 		if C.fcntl(fd, C.F_SETFL, C.O_NONBLOCK) != 0 {
 			return error('fcntl failed')
 		}
@@ -79,18 +75,12 @@ fn req_read(fd int, buffer &u8, max_len int, offset int) int {
 }
 
 fn fatal_socket_error(fd int) bool {
-	if C.errno == C.EAGAIN {
-		// try again later
-		return false
-	}
 	$if windows {
-		if C.errno == C.WSAEWOULDBLOCK {
-			// try again later
+		if C.WSAGetLastError() == C.WSAEWOULDBLOCK {
 			return false
 		}
 	} $else {
-		if C.errno == C.EWOULDBLOCK {
-			// try again later
+		if C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
 			return false
 		}
 	}
@@ -100,21 +90,31 @@ fn fatal_socket_error(fd int) bool {
 
 // listen creates a listening tcp socket and returns its file descriptor.
 fn listen(config Config) !int {
-	// not using the `net` modules sockets, because not all socket options are defined
-	fd := C.socket(i32(config.family), i32(net.SocketType.tcp), 0)
-	if fd == -1 {
+	saddr := '${config.host}:${config.port}'
+	addrs := net.resolve_addrs(saddr, config.family, .tcp)!
+	// not using `net.TcpSocket`, because not all socket options are defined
+	fd := net.new_socket_handle(config.family, .tcp, 0) or {
 		return error('Failed to create socket')
+	}
+	mut listening := false
+	defer {
+		if !listening {
+			close_socket(fd)
+		}
 	}
 	trace_fd('listen: ${fd}')
 	// Setting flags for socket
 	// The options take a C `int`: with a V `int` of 64 bits, macOS rejects IPV6_V6ONLY.
 	flag := i32(1)
 	flag_zero := i32(0)
-	net.socket_error(C.setsockopt(fd, C.SOL_SOCKET, C.SO_REUSEADDR, &flag, sizeof(i32)))!
+	// On Windows, SO_REUSEADDR lets a second socket bind a port that is already listening.
+	$if !windows {
+		net.socket_error(C.setsockopt(fd, C.SOL_SOCKET, C.SO_REUSEADDR, &flag, sizeof(i32)))!
+	}
 	if config.family == .ip6 {
 		// set socket to dualstack so connections to both ipv4 and ipv6 addresses
 		// can be accepted
-		net.socket_error(C.setsockopt(fd, C.IPPROTO_IPV6, C.IPV6_V6ONLY, &flag_zero, sizeof(i32)))!
+		net.socket_error(C.setsockopt(fd, C.IPPROTO_IPV6, C.IPV6_V6ONLY, voidptr(&flag_zero), sizeof(i32)))!
 	}
 	$if linux || termux {
 		// epoll socket options
@@ -129,11 +129,6 @@ fn listen(config Config) !int {
 				sizeof(i32)))!
 		}
 	}
-	// addr settings
-	saddr := '${config.host}:${config.port}'
-	addrs := net.resolve_addrs(saddr, config.family, .tcp) or {
-		panic('Error while resolving `${saddr}`, err: ${err}')
-	}
 	addr := addrs[0]
 	alen := addr.len()
 	net.socket_error_message(C.bind(fd, voidptr(&addr), alen), 'binding to ${saddr} failed')!
@@ -142,6 +137,8 @@ fn listen(config Config) !int {
 	setup_sock(fd) or {
 		config.err_cb(config.user_data, pico_http_parser.Request{}, mut
 			&pico_http_parser.Response{}, err)
+		return err
 	}
+	listening = true
 	return fd
 }

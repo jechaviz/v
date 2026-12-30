@@ -18,9 +18,11 @@ $if tinyc {
 
 #flag @VMODROOT/thirdparty/zstd/zstd.o
 
-const frame_header_size_max = 18
 const content_size_unknown = u64(-1)
 const content_size_error = u64(-2)
+// max_decompressed_size caps the allocation for a single-shot decompression
+// (and for load_array), so a crafted frame header cannot request terabytes.
+const max_decompressed_size = u64(1 << 30) // 1 GiB
 
 const buf_in_size = 1024 * 1024
 const buf_out_size = 1024 * 1024
@@ -443,19 +445,35 @@ pub fn compress(data []u8, params CompressParams) ![]u8 {
 pub struct DecompressParams {
 pub:
 	window_log_max int
+	// max_output_size caps the DECLARED decompressed size that one-shot
+	// decompression (and load_array) will accept, so a crafted frame header
+	// cannot force a huge allocation. 0 keeps the default of 1 GiB.
+	max_output_size u64
+}
+
+// output_limit returns the effective cap on a declared decompressed size.
+fn (params DecompressParams) output_limit() u64 {
+	return if params.max_output_size == 0 { max_decompressed_size } else { params.max_output_size }
 }
 
 // decompresses an array of bytes using zstd and returns the decompressed bytes in a new array.
 // Extra decompression parameters can be set by `params`.
+// The declared content size is capped at 1 GiB by default (`max_output_size` changes the cap),
+// so crafted frames cannot force huge allocations.
 // Example: b := 'abcdef'.repeat(1000).bytes(); cmpr := zstd.compress(b, compression_level: 10)!; assert cmpr.len < b.len; dc := zstd.decompress(cmpr)!; assert b == dc
 pub fn decompress(data []u8, params DecompressParams) ![]u8 {
-	dst_capacity := C.ZSTD_getFrameContentSize(data.data, frame_header_size_max)
+	dst_capacity := C.ZSTD_getFrameContentSize(data.data, data.len)
 	if dst_capacity == content_size_unknown {
 		return error('The size cannot be determined, try use streaming mode to decompress data?')
 	} else if dst_capacity == content_size_error {
 		return error('An error occurred (e.g. invalid magic number, srcSize too small)')
 	} else if dst_capacity == 0 {
-		return error('The frame is valid but empty')
+		// A valid frame with no content decompresses to nothing.
+		return []u8{}
+	}
+	limit := params.output_limit()
+	if dst_capacity > limit {
+		return error('The declared content size ${dst_capacity} exceeds the maximum of ${limit} bytes')
 	}
 	mut dst := []u8{len: int(dst_capacity)}
 	decompressed_size := C.ZSTD_decompress(dst.data, dst.len, data.data, data.len)
@@ -610,6 +628,8 @@ pub fn store_array[T](fname string, array []T, params CompressParams) ! {
 
 // load_array return an array which data is decompressed from a file `fname`.
 // extra decompression parameters can be set by `params`
+// The declared array size is capped at 1 GiB by default (`max_output_size` changes the cap),
+// so crafted files cannot force huge allocations.
 pub fn load_array[T](fname string, params DecompressParams) ![]T {
 	mut fin := os.open_file(fname, 'rb')!
 	mut dctx := new_dctx(params)!
@@ -635,6 +655,20 @@ pub fn load_array[T](fname string, params DecompressParams) ![]T {
 	output.pos = 0
 	last_ret = dctx.decompress_stream(output, input)!
 	len := binary.little_endian_u64(len_buf)
+	// The declared length comes from the compressed file, so bound it before
+	// allocating anything.
+	if len > u64(max_int) {
+		return error('The declared array length ${len} does not fit in int')
+	}
+	limit := params.output_limit()
+	element_size := u64(sizeof(T))
+	if element_size > 0 && len > limit / element_size {
+		return error('The declared array size ${len} * ${element_size} bytes exceeds the maximum of ${limit} bytes')
+	}
+	if len == 0 {
+		// There is no array data to read or decompress.
+		return []T{}
+	}
 	// then, read the array.data from file
 	mut result := []T{len: int(len)}
 	output.dst = result.data

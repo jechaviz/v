@@ -8,11 +8,13 @@ import math.bits
 import rand.config
 import rand.seed as seed_generator
 import rand.wyrand
+import crypto.rand.internal as os_rand
 import time
 
 // PRNG is a common interface for all PRNGs that can be used seamlessly with the rand modules's API.
 // It defines all the methods that a PRNG (in the vlib or custom made) must
 // implement in order to ensure that _all_ functions can be used with the generator.
+// Call `free()` only when the generator and any aliases to its state are no longer in use.
 pub interface PRNG {
 mut:
 	seed(seed_data []u32)
@@ -21,11 +23,16 @@ mut:
 	u32() u32
 	u64() u64
 	block_size() int
+	@[unsafe]
 	free()
 }
 
 // default_rng is used by the module level public APIs like rand.u8() etc.
 __global default_rng &PRNG
+// default_rng_impl and default_rng_wrapper record exactly what init() allocated,
+// so deinit() can release it even after set_rng() installed a caller-owned RNG.
+__global default_rng_impl &wyrand.WyRandRNG
+__global default_rng_wrapper &PRNG
 
 // new_default returns a new instance of the default RNG.
 // An omitted or empty seed uses the current time. Explicit seeds are borrowed: the caller
@@ -217,13 +224,22 @@ pub fn (mut rng PRNG) int63() i64 {
 	return i64(rng.u64() & u64(0x7FFFFFFFFFFFFFFF)) // Set the 64th bit to 0.
 }
 
+// int_offset keeps the seeded u32 sequence for bounds that fit in 32 bits.
+@[inline]
+fn (mut rng PRNG) int_offset(width u64) !u64 {
+	if width <= max_u32 {
+		return u64(rng.u32n(u32(width))!)
+	}
+	return rng.u64n(width)
+}
+
 // intn returns a pseudorandom `int` in range `[0, max)`.
 @[inline]
 pub fn (mut rng PRNG) intn(max int) !int {
 	if max <= 0 {
 		return error('max has to be positive.')
 	}
-	return int(rng.u32n(u32(max))!)
+	return int(rng.int_offset(u64(max))!)
 }
 
 // i64n returns a pseudorandom int that lies in `[0, max)`.
@@ -241,18 +257,23 @@ pub fn (mut rng PRNG) int_in_range(min int, max int) !int {
 	if max <= min {
 		return error('max must be greater than min')
 	}
-	// This supports negative ranges like [-10, -5) because the difference is positive
-	return min + rng.intn(max - min)!
+	// Flip the sign bit to order the endpoints as unsigned values without wrapping.
+	sign := u64(1) << 63
+	start := u64(min) ^ sign
+	width := (u64(max) ^ sign) - start
+	return int((start + rng.int_offset(width)!) ^ sign)
 }
 
-// int_in_range returns a pseudorandom `int` in range `[min, max)`.
+// i32_in_range returns a pseudorandom `i32` in range `[min, max)`.
 @[inline]
 pub fn (mut rng PRNG) i32_in_range(min i32, max i32) !i32 {
 	if max <= min {
 		return error('max must be greater than min')
 	}
-	// This supports negative ranges like [-10, -5) because the difference is positive
-	return min + i32(rng.intn(max - min)!)
+	sign := u32(1) << 31
+	start := u32(min) ^ sign
+	width := (u32(max) ^ sign) - start
+	return i32((start + rng.u32n(width)!) ^ sign)
 }
 
 // i64_in_range returns a pseudorandom `i64` in range `[min, max)`.
@@ -261,7 +282,10 @@ pub fn (mut rng PRNG) i64_in_range(min i64, max i64) !i64 {
 	if max <= min {
 		return error('max must be greater than min')
 	}
-	return min + rng.i64n(max - min)!
+	sign := u64(1) << 63
+	start := u64(min) ^ sign
+	width := (u64(max) ^ sign) - start
+	return i64((start + rng.u64n(width)!) ^ sign)
 }
 
 // smallest mantissa with exponent 0 (un normalized)
@@ -394,12 +418,14 @@ pub fn (mut rng PRNG) f64_in_range(min f64, max f64) !f64 {
 // users or business transactions.
 // (https://news.ycombinator.com/item?id=14526173)
 pub fn (mut rng PRNG) ulid() string {
-	return internal_ulid_at_millisecond(mut rng, u64(time.utc().unix_milli()))
+	return rng.ulid_at_millisecond(u64(time.utc().unix_milli()))
 }
 
 // ulid_at_millisecond does the same as `ulid` but takes a custom Unix millisecond timestamp via `unix_milli`.
 pub fn (mut rng PRNG) ulid_at_millisecond(unix_time_milli u64) string {
-	return internal_ulid_at_millisecond(mut rng, unix_time_milli)
+	rand_1 := rng.u64()
+	rand_2 := rng.u64()
+	return internal_ulid(unix_time_milli, rand_1, rand_2)
 }
 
 // string_from_set returns a string of length `len` containing random characters sampled from the given `charset`.
@@ -409,7 +435,7 @@ pub fn (mut rng PRNG) string_from_set(charset string, len int) string {
 
 // string returns a string of length `len` containing random characters in range `[a-zA-Z]`.
 pub fn (mut rng PRNG) string(len int) string {
-	return internal_string_from_set(mut rng, english_letters, len)
+	return internal_string_from_set(mut rng, english_letters(), len)
 }
 
 // hex returns a hexadecimal number of length `len` containing random characters in range `[a-f0-9]`.
@@ -417,7 +443,7 @@ pub fn (mut rng PRNG) hex(len int) string {
 	return internal_string_from_set(mut rng, hex_chars, len)
 }
 
-// ascii returns a random string of the printable ASCII characters with length `len`.
+// ascii returns a random string of length `len` using visible ASCII characters (33–126).
 pub fn (mut rng PRNG) ascii(len int) string {
 	return internal_string_from_set(mut rng, ascii_chars, len)
 }
@@ -495,9 +521,12 @@ pub fn (mut rng PRNG) exponential(lambda f64) f64 {
 
 // shuffle randomly permutates the elements in `a`. The range for shuffling is
 // optional and the entire array is shuffled by default. Leave the end as 0 to
-// shuffle all elements until the end.
+// shuffle all elements until the end. An empty array needs no shuffling with default bounds.
 @[direct_array_access]
 pub fn (mut rng PRNG) shuffle[T](mut a []T, config_ config.ShuffleConfigStruct) ! {
+	if a.len == 0 && config_.start == 0 && config_.end == 0 {
+		return
+	}
 	config_.validate_for(a)!
 	new_end := if config_.end == 0 { a.len } else { config_.end }
 
@@ -622,18 +651,18 @@ pub fn i32n(max i32) !i32 {
 	return default_rng.i32n(max)
 }
 
-// intn returns a uniformly distributed pseudorandom 32-bit signed positive `int` in range `[0, max)`.
+// intn returns a uniformly distributed pseudorandom `int` in range `[0, max)`.
 pub fn intn(max int) !int {
 	return default_rng.intn(max)
 }
 
-// int_in_range returns a uniformly distributed pseudorandom  32-bit signed int in range `[min, max)`.
+// int_in_range returns a uniformly distributed pseudorandom `int` in range `[min, max)`.
 // Both `min` and `max` can be negative, but we must have `min < max`.
 pub fn int_in_range(min int, max int) !int {
 	return default_rng.int_in_range(min, max)
 }
 
-// int_in_range returns a uniformly distributed pseudorandom  32-bit signed int in range `[min, max)`.
+// i32_in_range returns a uniformly distributed pseudorandom `i32` in range `[min, max)`.
 // Both `min` and `max` can be negative, but we must have `min < max`.
 pub fn i32_in_range(min i32, max i32) !i32 {
 	return default_rng.i32_in_range(min, max)
@@ -714,28 +743,62 @@ pub fn read(mut buf []u8) {
 	read_internal(mut default_rng, mut buf)
 }
 
-const english_letters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
-const hex_chars = '0123456789abcdef'
-const ascii_chars = '!"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ\\^_`abcdefghijklmnopqrstuvwxyz{|}~'
+@[inline]
+fn english_letters() string {
+	return 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+}
 
-// ulid generates an unique lexicographically sortable identifier.
+const hex_chars = '0123456789abcdef'
+const ascii_chars = '!"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~'
+
+// os_random_u64_pair returns 128 random bits from the operating system. Unlike the
+// default generator, this source is safe to share between threads.
+fn os_random_u64_pair() (u64, u64) {
+	mut buf := []u8{len: 16}
+	os_rand.read(mut buf) or { panic('rand: ${err}') }
+	mut first := u64(0)
+	mut second := u64(0)
+	for i in 0 .. 8 {
+		first = (first << 8) | buf[i]
+		second = (second << 8) | buf[i + 8]
+	}
+	unsafe { buf.free() }
+	return first, second
+}
+
+// ulid generates a unique lexicographically sortable identifier, with random bits
+// from the operating system. For reproducible identifiers, call `ulid_at_millisecond`
+// on a seeded `PRNG` instead.
 // See https://github.com/ulid/spec .
 // Note: ULIDs can leak timing information, if you make them public, because
 // you can infer the rate at which some resource is being created, like
 // users or business transactions.
 // (https://news.ycombinator.com/item?id=14526173)
 pub fn ulid() string {
-	return default_rng.ulid()
+	$if @BACKEND == 'js' || @BACKEND == 'ts' {
+		return ulid_at_millisecond(js_unix_milli())
+	} $else {
+		return ulid_at_millisecond(u64(time.utc().unix_milli()))
+	}
 }
 
 // ulid_at_millisecond does the same as `ulid` but takes a custom Unix millisecond timestamp via `unix_milli`.
 pub fn ulid_at_millisecond(unix_time_milli u64) string {
-	return default_rng.ulid_at_millisecond(unix_time_milli)
+	$if @BACKEND == 'js' || @BACKEND == 'ts' {
+		return internal_ulid(unix_time_milli, js_ulid_random(), js_ulid_random())
+	} $else {
+		rand_1, rand_2 := os_random_u64_pair()
+		return internal_ulid(unix_time_milli, rand_1, rand_2)
+	}
 }
 
 // string_from_set returns a string of length `len` containing random characters sampled from the given `charset`.
 pub fn string_from_set(charset string, len int) string {
-	return default_rng.string_from_set(charset, len)
+	$if @BACKEND == 'js' || @BACKEND == 'ts' {
+		return js_string_from_set(charset, len)
+	} $else {
+		return default_rng.string_from_set(charset, len)
+	}
 }
 
 // fill_buffer_from_set fills the array `buf` with random characters sampled from the given `charset`
@@ -746,7 +809,7 @@ pub fn fill_buffer_from_set(charset string, mut buf []u8) {
 
 // string returns a string of length `len` containing random characters in range `[a-zA-Z]`.
 pub fn string(len int) string {
-	return string_from_set(english_letters, len)
+	return string_from_set(english_letters(), len)
 }
 
 // hex returns a hexadecimal number of length `len` containing random characters in range `[a-f0-9]`.
@@ -754,14 +817,14 @@ pub fn hex(len int) string {
 	return string_from_set(hex_chars, len)
 }
 
-// ascii returns a random string of the printable ASCII characters with length `len`.
+// ascii returns a random string of length `len` using visible ASCII characters (33–126).
 pub fn ascii(len int) string {
 	return string_from_set(ascii_chars, len)
 }
 
 // shuffle randomly permutates the elements in `a`.
 // The range for shuffling is optional and the entire array is shuffled by default.
-// Leave the end as 0 to shuffle all elements until the end.
+// Leave the end as 0 to shuffle all elements until the end. Default bounds allow an empty array.
 pub fn shuffle[T](mut a []T, config_ config.ShuffleConfigStruct) ! {
 	default_rng.shuffle[T](mut a, config_)!
 }

@@ -3,6 +3,9 @@
 The db.mysql module can be used to develop software that connects to the popular open source
 MySQL or MariaDB database servers.
 
+`change_user` returns true on success. Buffered queries propagate errors while reading results.
+`exec_one` reports `db: query returned no rows` for a successful statement without a result set.
+
 ### Local setup of a development server
 
 To run the mysql module tests, or if you want to just experiment, you can use the following
@@ -129,8 +132,9 @@ and `max_length` values are unsigned 64-bit integers so large MySQL column width
 
 Sharing one `mysql.DB` across threads now serializes connection-level queries safely.
 
-For concurrent servers, prefer `mysql.new_connection_pool(...)` so requests do not share the same
-session and transaction state on one connection.
+For concurrent servers, prefer the shared pool from `db.open_pooled(...)` (or `db.new_db(...)`
+with a custom `db.DriverFactory`) so requests do not share the same session and transaction
+state on one connection. `mysql.ConnectionPool` is deprecated.
 
 ## Bulk loading with `LOAD DATA LOCAL INFILE`
 
@@ -156,6 +160,11 @@ db.exec_none("load data local infile '/tmp/users.csv' into table users fields te
 The server has to allow it as well (`local_infile=ON`).
 
 ## Transaction
+
+`db.begin()!` keeps the session isolation level or a pending setting from
+`db.set_transaction_level()`. To override isolation for one transaction, use
+`db.begin(transaction_level: .repeatable_read)!`. Calling `begin` during an active
+transaction returns an error so the existing work can still be rolled back.
 
 ```v oksyntax
 import db.mysql

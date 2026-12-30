@@ -21,14 +21,14 @@ pub:
 }
 
 fn (g GeneralString) check() ! {
-	if !g.value.is_ascii() {
+	if !is_seven_bit_ascii(g.value) {
 		return error('GeneralString: contains non-ascii chars')
 	}
 }
 
 // new creates a GeneralString element from string s.
 pub fn GeneralString.new(s string) !GeneralString {
-	if !s.is_ascii() {
+	if !is_seven_bit_ascii(s) {
 		return error('GeneralString: contains non-ascii chars')
 	}
 	return GeneralString{
@@ -63,7 +63,7 @@ fn (gst GeneralString) payload_with_rule(rule EncodingRule) ![]u8 {
 
 // from_bytes creates GeneralString from bytes b
 fn GeneralString.from_bytes(b []u8) !GeneralString {
-	if b.any(it < u8(` `) || it > u8(`~`)) {
+	if b.any(it > 0x7f) {
 		return error('GeneralString: bytes contains non-ascii chars')
 	}
 	return GeneralString{
@@ -103,19 +103,11 @@ fn GeneralString.decode_with_rule(bytes []u8, rule EncodingRule) !(GeneralString
 		if content_pos >= bytes.len || content_pos + length > bytes.len {
 			return error('GeneralString: truncated payload bytes')
 		}
-		unsafe { bytes[content_pos..content_pos + length] }
+		bytes[content_pos..content_pos + length]
 	}
 
 	gst := GeneralString.from_bytes(content)!
 	next := content_pos + length
 
 	return gst, next
-}
-
-// Utility function
-fn validate_general_string(s string) bool {
-	if !s.is_ascii() {
-		return false
-	}
-	return true
 }

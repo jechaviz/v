@@ -72,15 +72,9 @@ fn lockfile_path(dir string) string {
 // the key is qualified as `name@registry:version` to prevent two registries
 // serving the same name from collapsing onto one entry.
 fn lockfile_module_key(dep string) string {
-	if dep.starts_with('git@') {
-		if dep.count('@') > 1 {
-			return dep.all_before_last('@')
-		}
+	ident, version := split_module_version(dep)
+	if !dep.starts_with('git@') && version.contains(':') {
 		return dep
-	}
-	ident, version := dep.rsplit_once('@') or { dep, '' }
-	if version != '' && version.contains(':') {
-		return '${ident}@${version}'
 	}
 	return ident
 }
@@ -188,8 +182,10 @@ fn project_lockfile_dir() string {
 		return ''
 	}
 	wd := os.real_path(os.getwd())
-	if os.exists(os.join_path(wd, 'v.mod')) {
-		return wd
+	// A directory inside a workspace anchors its lockfile to the workspace root.
+	root := workspace_root(wd)
+	if root != '' {
+		return root
 	}
 	return ''
 }
@@ -228,6 +224,24 @@ fn (mut scope LockScope) begin() {
 		exit(1)
 	}
 	scope.entries = lf.modules
+}
+
+// locked_content_mismatch describes how the module at `path` differs from the
+// content hash `entry` recorded, or returns '' when it matches or when the
+// entry has no hash (a lockfile written before hashes were recorded).
+//
+// The git revision alone is not evidence that what will be imported is what
+// was locked: a checkout can keep its HEAD while files change, and ignored
+// files are invisible to the local-changes guard that protects installs.
+fn locked_content_mismatch(path string, entry LockedModule) string {
+	if entry.hash == '' {
+		return ''
+	}
+	actual := dir_sha256(path) or { return 'cannot be hashed: ${err.msg()}' }
+	if actual != entry.hash {
+		return 'lockfile records `${entry.hash}`, but the installed content hashes to `${actual}`'
+	}
+	return ''
 }
 
 // record adds the resolved state of a freshly installed or updated module `m`
@@ -312,7 +326,7 @@ fn lock_mismatch(entry LockedModule, dep string, url string) string {
 	if normalized_clone_source(entry.url) != normalized_clone_source(url) {
 		return 'records it from `${entry.url}`, not from `${url}`'
 	}
-	_, constraint := dep.rsplit_once('@') or { dep, '' }
+	constraint := requirement_version(dep)
 	if is_version_range(constraint) && !tag_satisfies_range(entry.resolved, constraint) {
 		return 'records the resolved tag `${entry.resolved}` outside `${constraint}`'
 	}

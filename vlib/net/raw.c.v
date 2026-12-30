@@ -25,6 +25,7 @@ mut:
 	read_deadline  time.Time
 	read_timeout   time.Duration
 	write_timeout  time.Duration
+	is_blocking    bool = true
 }
 
 // RawSocketConfig configures the creation of a raw socket.
@@ -38,31 +39,25 @@ pub:
 // new_raw_socket creates a new raw socket with the given configuration.
 // Raw sockets typically require elevated privileges (root/administrator).
 pub fn new_raw_socket(config RawSocketConfig) !&RawConn {
-	sockfd := socket_error(C.socket(i32(config.family), i32(SocketType.raw), i32(config.protocol)))!
+	sockfd := new_socket_handle(config.family, .raw, int(config.protocol))!
 	mut s := &RawSocket{
 		handle:   sockfd
 		protocol: config.protocol
-		l:        Addr{
-			addr: AddrData{
-				Ip6: Ip6{}
-			}
-		}
-		r:        Addr{
-			addr: AddrData{
-				Ip6: Ip6{}
-			}
-		}
 	}
 
 	$if net_nonblocking_sockets ? {
 		set_blocking(sockfd, false)!
 	}
 
-	return &RawConn{
+	mut conn := &RawConn{
 		sock:          s
 		read_timeout:  raw_default_read_timeout
 		write_timeout: raw_default_write_timeout
 	}
+	$if net_nonblocking_sockets ? {
+		conn.is_blocking = false
+	}
+	return conn
 }
 
 // write_ptr writes data from `b` of length `len` to the connected remote address.
@@ -83,16 +78,18 @@ pub fn (mut c RawConn) write_string(s string) !int {
 
 // write_to_ptr writes data from `b` of length `len` to the specified `addr`.
 pub fn (mut c RawConn) write_to_ptr(addr Addr, b &u8, len int) !int {
-	res := C.sendto(c.sock.handle, b, len, 0, voidptr(&addr), addr.len())
-	if res >= 0 {
-		return res
-	}
-	code := error_code()
-	if code == int(error_ewouldblock) {
-		c.wait_for_write()!
-		socket_error(C.sendto(c.sock.handle, b, len, 0, voidptr(&addr), addr.len()))!
-	} else {
-		wrap_error(code)!
+	for {
+		res := C.sendto(c.sock.handle, b, len, 0, voidptr(&addr), addr.len())
+		if res >= 0 {
+			return res
+		}
+		code := error_code()
+		if code in [int(error_ewouldblock), int(error_eagain), C.EINTR] {
+			c.wait_for_write()!
+		} else {
+			wrap_error(code)!
+			break
+		}
 	}
 	return error('write failed')
 }
@@ -116,20 +113,19 @@ pub fn (c &RawConn) read_ptr(buf_ptr &u8, len int) !(int, Addr) {
 		}
 	}
 	addr_len := u32(sizeof(Addr))
-	mut res := wrap_read_result(C.recvfrom(c.sock.handle, voidptr(buf_ptr), len, 0, voidptr(&addr),
-		&addr_len))!
-	if res > 0 {
-		return res, addr
-	}
-	code := error_code()
-	if code == int(error_ewouldblock) {
-		c.wait_for_read()!
-		res = wrap_read_result(C.recvfrom(c.sock.handle, voidptr(buf_ptr), len, 0, voidptr(&addr),
+	for {
+		res := wrap_read_result(C.recvfrom(c.sock.handle, voidptr(buf_ptr), len, 0, voidptr(&addr),
 			&addr_len))!
-		res2 := socket_error(res)!
-		return res2, addr
-	} else {
-		wrap_error(code)!
+		if res > 0 {
+			return res, addr
+		}
+		code := error_code()
+		if code in [int(error_ewouldblock), int(error_eagain), C.EINTR] {
+			c.wait_for_read()!
+		} else {
+			wrap_error(code)!
+			break
+		}
 	}
 	return error('read failed')
 }

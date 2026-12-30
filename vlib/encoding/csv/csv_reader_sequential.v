@@ -96,18 +96,28 @@ pub fn csv_sequential_reader(cfg SequentialReaderConfig) !&SequentialReader {
 			return error('ERROR: file ${cfg.file_path} not found!')
 		}
 		cr.mem_buf_type = file_csv // File buffer
+		cr.f = os.open_file(cfg.file_path, 'rb')!
+		cr.f.seek(0, .end) or {
+			cr.f.close()
+			return err
+		}
+		cr.f_len = cr.f.tell() or {
+			cr.f.close()
+			return err
+		}
+		cr.f.seek(cfg.start_index, .start) or {
+			cr.f.close()
+			return err
+		}
+		cr.index = cr.f.tell() or {
+			cr.f.close()
+			return err
+		}
 		// allocate the memory
 		unsafe {
 			cr.mem_buf = malloc(cfg.mem_buf_size)
 			cr.mem_buf_size = cfg.mem_buf_size
 		}
-		cr.f = os.open_file(cfg.file_path, 'rb')!
-
-		cr.f.seek(0, .end)!
-		cr.f_len = cr.f.tell()!
-
-		cr.f.seek(cfg.start_index, .start)!
-		cr.index = cr.f.tell()!
 
 		if cfg.end_index == -1 {
 			cr.end_index = cr.f_len
@@ -115,7 +125,11 @@ pub fn csv_sequential_reader(cfg SequentialReaderConfig) !&SequentialReader {
 
 		// check if BOM header is in the file
 		if cr.index == 0 {
-			if cr.f.read_into_ptr(cr.mem_buf, 4)! == 4 {
+			read_bytes := cr.f.read_into_ptr(cr.mem_buf, 4) or {
+				cr.dispose_csv_reader()
+				return err
+			}
+			if read_bytes == 4 {
 				unsafe {
 					if *&u8(cr.mem_buf) == 0xEF && *(&u8(cr.mem_buf) + 1) == 0xBB
 						&& *(&u8(cr.mem_buf) + 2) == 0xBF {
@@ -125,7 +139,10 @@ pub fn csv_sequential_reader(cfg SequentialReaderConfig) !&SequentialReader {
 					}
 				}
 			}
-			cr.f.seek(cfg.start_index, .start)!
+			cr.f.seek(cfg.start_index, .start) or {
+				cr.dispose_csv_reader()
+				return err
+			}
 		}
 	}
 
@@ -185,7 +202,14 @@ enum SequentialReadingState as u16 {
 	newline
 }
 
-// get_next_row get the next row from the CSV file as a string array
+fn (mut cr SequentialReader) take_cell() string {
+	value := if cr.ch_buf.len == 0 { cr.empty_cell } else { cr.ch_buf.bytestr() }
+	cr.ch_buf.clear()
+	return value
+}
+
+// get_next_row reads a record, preserving quoted line breaks and decoding doubled quotes.
+// Consume the full line ending when present. The final record can also end at EOF.
 pub fn (mut cr SequentialReader) get_next_row() ![]string {
 	mut row_res := []string{}
 	// clear the cell buffer
@@ -232,7 +256,8 @@ pub fn (mut cr SequentialReader) get_next_row() ![]string {
 						} else {
 							(tos(cr.ch_buf.data, cr.ch_buf.len - 1).clone())
 						}
-						i += cr.end_line_len - 1
+						state = .newline
+						i++
 						break
 					}
 				} else if ch == `\r` && cr.end_line_len == 2 {
@@ -259,40 +284,39 @@ pub fn (mut cr SequentialReader) get_next_row() ![]string {
 
 			if state == .quote {
 				if ch == cr.quote {
-					// must be optimized
-					cr.ch_buf << 0
-					row_res << if (cr.ch_buf.len - 1) == 0 {
-						cr.empty_cell
-					} else {
-						(tos(cr.ch_buf.data, cr.ch_buf.len - 1).clone())
-					}
-					cr.ch_buf.clear()
-
 					state = .after_quote
-					cr.col_count++
-					i++
-					continue
-				} else if ch == cr.end_line {
-					return error('ERROR: quote not closed at row ${cr.row_count} after column ${cr.col_count}!')
-				} else { // normal char inside a quote inside a cell
+				} else {
 					cr.ch_buf << ch
 				}
-			}
-
-			if state == .after_quote {
-				if ch == cr.separator {
+			} else if state == .after_quote {
+				if ch == cr.quote {
+					// The pair may straddle a file buffer boundary.
+					cr.ch_buf << ch
+					state = .quote
+				} else if ch == cr.separator {
+					row_res << cr.take_cell()
 					state = .cell
 				} else if ch == cr.end_line {
+					row_res << cr.take_cell()
+					state = .newline
 					cr.row_count++
 					cr.col_count = 0
-					cr.ch_buf.clear()
-					i += cr.end_line_len - 1
+					i++
 					break
 				}
 			}
 		}
 		cr.col_count++
 		i++
+	}
+	if state == .quote {
+		return error('ERROR: quote not closed at row ${cr.row_count} after column ${cr.col_count}!')
+	}
+	if state == .after_quote || (state == .cell && i == cr.end_index
+		&& (row_res.len > 0 || cr.ch_buf.len > 0)) {
+		row_res << cr.take_cell()
+		cr.row_count++
+		cr.col_count = 0
 	}
 	cr.start_index = i
 	return row_res

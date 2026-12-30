@@ -91,9 +91,12 @@ fn (mut g FlatGen) gen_if(node flat.Node) {
 				g.gen_scope_ownership_drop_count(then_scope_drop_prefix_count)
 				g.gen_scope_ownership_drops()
 			}
-		} else if !cur.skip_ownership_drops() && !then_scope_drops_consumed {
-			// Keep checker cleanup-site indices aligned without emitting unreachable code.
-			g.take_scope_ownership_drop_count(1 + then_scope_drop_prefix_count)
+		} else {
+			g.skip_unreachable_scope_defers(defer_start)
+			if !cur.skip_ownership_drops() && !then_scope_drops_consumed {
+				// Keep checker cleanup-site indices aligned without emitting unreachable code.
+				g.take_scope_ownership_drop_count(1 + then_scope_drop_prefix_count)
+			}
 		}
 		g.trim_defers(defer_start)
 		g.leave_conditional_branch()
@@ -156,8 +159,11 @@ fn (mut g FlatGen) gen_if(node flat.Node) {
 					g.gen_scope_ownership_drop_count(else_scope_drop_prefix_count)
 					g.gen_scope_ownership_drops()
 				}
-			} else if !cur.skip_ownership_drops() && !else_scope_drops_consumed {
-				g.take_scope_ownership_drop_count(1 + else_scope_drop_prefix_count)
+			} else {
+				g.skip_unreachable_scope_defers(else_defer_start)
+				if !cur.skip_ownership_drops() && !else_scope_drops_consumed {
+					g.take_scope_ownership_drop_count(1 + else_scope_drop_prefix_count)
+				}
 			}
 			g.trim_defers(else_defer_start)
 			g.leave_conditional_branch()
@@ -208,11 +214,34 @@ fn (mut g FlatGen) gen_transformed_tail_return_with_scope_drop_count(id flat.Nod
 	if !g.is_transformed_return_stmt(id) {
 		return false
 	}
+	if g.defers.len > 0 || g.fn_defers.len > 0 {
+		if _ := transformed_return_source_id(g.a.nodes[int(id)].value) {
+			// The checker records the nested blocks of the defers that run at this return
+			// before the scopes of the branch, so the caller takes the branch scopes after
+			// the return. The record of the return already lists the locals of the branch.
+			return false
+		}
+	}
 	old_pending := g.pending_return_scope_drops.clone()
 	g.pending_return_scope_drops = g.take_scope_ownership_drop_count(count)
 	g.gen_node(id)
 	g.pending_return_scope_drops = old_pending
 	return true
+}
+
+// skip_unreachable_scope_defers keeps the ownership records in step at the end of a
+// branch that always exits. The checker runs the defers of the branch at the end of its
+// scope and records the cleanup of their nested blocks, so they are generated here and
+// then removed, as no code after the exit can run.
+fn (mut g FlatGen) skip_unreachable_scope_defers(defer_start int) {
+	if defer_start >= g.defers.len {
+		return
+	}
+	start := g.sb.len
+	line_start := g.line_start
+	g.gen_defers_from(defer_start)
+	g.sb.go_back_to(start)
+	g.line_start = line_start
 }
 
 fn (mut g FlatGen) take_scope_ownership_drop_count(count int) []types.OwnershipDropEntry {
@@ -250,7 +279,7 @@ fn (mut g FlatGen) smartcast_is_expr(cond &flat.Node) {
 			payload := g.sum_pointer_payload_expr(variant_type, '${var_name}.${field_name}')
 			g.writeln('${variant_ct} ${tmp} = ${payload};')
 			g.writeln('${variant_ct} ${var_name} = ${tmp};')
-			g.tc.cur_scope.insert(expr_node.value, variant_type)
+			g.tc.cur_scope.insert_id(expr_node.name_id(), expr_node.value, variant_type)
 		}
 	}
 }
@@ -314,7 +343,7 @@ fn (mut g FlatGen) gen_if_guard(node flat.Node, cond flat.Node) {
 			g.push_scope()
 			g.indent++
 			g.writeln('${c_val_type} ${var_name} = *(${c_val_type}*)${tmp};')
-			g.tc.cur_scope.insert(lhs.value, base_type.value_type)
+			g.tc.cur_scope.insert_id(lhs.name_id(), lhs.value, base_type.value_type)
 		} else {
 			opt_ct := g.optional_type_name_for_expr(rhs_id, rhs_type)
 			val_ct, val_type := g.optional_value_info(rhs_type, opt_ct)
@@ -403,13 +432,13 @@ fn (mut g FlatGen) gen_if_guard_value_bindings(lhs_ids []flat.NodeId, val_type t
 				c_elem, dims := g.fixed_array_decl_parts(fixed)
 				g.writeln('${c_elem} ${lhs_name}${dims};')
 				g.writeln('memmove(${lhs_name}, ${tmp}.value.arg${i}, sizeof(${lhs_name}));')
-				owner := g.tc.cur_scope.insert_with_owner(lhs.value, field_type)
+				owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, field_type)
 				g.track_local_pointer_storage_decl(lhs, owner, field_type, '')
 				continue
 			}
 			field_ct := g.value_c_type(field_type)
 			g.writeln('${field_ct} ${lhs_name} = ${tmp}.value.arg${i};')
-			owner := g.tc.cur_scope.insert_with_owner(lhs.value, field_type)
+			owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, field_type)
 			g.track_local_pointer_storage_decl(lhs, owner, field_type, field_ct)
 		}
 		return
@@ -426,12 +455,12 @@ fn (mut g FlatGen) gen_if_guard_value_bindings(lhs_ids []flat.NodeId, val_type t
 		c_elem, dims := g.fixed_array_decl_parts(fixed)
 		g.writeln('${c_elem} ${lhs_name}${dims};')
 		g.writeln('memmove(${lhs_name}, ${tmp}.value, sizeof(${lhs_name}));')
-		owner := g.tc.cur_scope.insert_with_owner(lhs.value, val_type)
+		owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, val_type)
 		g.track_local_pointer_storage_decl(lhs, owner, val_type, '')
 		return
 	}
 	g.writeln('${val_ct} ${lhs_name} = ${tmp}.value;')
-	owner := g.tc.cur_scope.insert_with_owner(lhs.value, val_type)
+	owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, val_type)
 	g.track_local_pointer_storage_decl(lhs, owner, val_type, val_ct)
 }
 
@@ -778,12 +807,12 @@ fn (mut g FlatGen) seed_scope_from_decl(node flat.Node) {
 	if node.typ != 0 {
 		typ := g.parse_node_type(&node)
 		if !decl_annotation_is_unusable(typ, node.typ) {
-			g.tc.cur_scope.insert(lhs.value, typ)
+			g.tc.cur_scope.insert_id(lhs.name_id(), lhs.value, typ)
 			return
 		}
 	}
 	rhs_id := g.a.child(&node, 1)
-	g.tc.cur_scope.insert(lhs.value, g.tc.resolve_type(rhs_id))
+	g.tc.cur_scope.insert_id(lhs.name_id(), lhs.value, g.tc.resolve_type(rhs_id))
 }
 
 // if_expr_block_tail_type supports if expr block tail type handling for FlatGen.

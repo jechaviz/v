@@ -23,7 +23,7 @@ const backend_family_files = ['plain.v', 'feature.wasm.v', 'feature.c.v', 'featu
 	'promo_notd_wasm32_emscripten.c.v', 'member_test.v']
 
 fn backend_fixture_dir(tag string, names []string) string {
-	dir := os.join_path(os.vtmp_dir(), 'v3_pref_backend_${tag}_${os.getpid()}')
+	dir := os.join_path(os.vtmp_dir(), 'v_pref_backend_${tag}_${os.getpid()}')
 	os.rmdir_all(dir) or {}
 	os.mkdir_all(dir) or { panic(err) }
 	for name in names {
@@ -63,9 +63,10 @@ fn test_wasm_backend_keeps_the_platform_fallbacks_the_target_accepts() {
 }
 
 // `get_v_files_from_dir_for_target` is shared by every backend, so threading the
-// backend name must not move the list of any backend but wasm. The pinned lists
-// are the ones the backend-blind function returned before the wasm family was
-// introduced, and every other backend still has to produce them exactly.
+// backend name must not move the list of any backend but wasm and js, which have
+// source families of their own. The pinned lists are the ones the backend-blind
+// function returned before the wasm family was introduced, and every other
+// backend still has to produce them exactly.
 fn test_other_backends_get_the_file_list_they_had_before() {
 	dir := backend_fixture_dir('shared', backend_family_files)
 	defer {
@@ -77,11 +78,15 @@ fn test_other_backends_get_the_file_list_they_had_before() {
 	windows_amd64 := target_from('windows', 'amd64') or { panic(err) }
 	wasm := target_from('wasm32_emscripten', 'wasm32') or { panic(err) }
 	for target in [linux_amd64, linux_arm64, macos_arm64, windows_amd64, wasm] {
-		for backend in ['c', 'js', 'native', 'arm64', 'eval'] {
-			before := get_v_files_from_dir_for_target(dir, [], target)
+		before := get_v_files_from_dir_for_target(dir, [], target)
+		for backend in ['c', 'native', 'arm64', 'eval'] {
 			after := get_v_files_from_dir_for_backend_target(dir, [], backend, target)
 			assert after == before, '${backend} on ${target.os}/${target.arch}'
 		}
+		// The JS backend adds its own `.js.v` source to the shared list.
+		js_files := get_v_files_from_dir_for_backend_target(dir, [], 'js', target).map(os.base(it))
+		assert js_files.len == before.len + 1, '${target.os}/${target.arch}: ${js_files}'
+		assert 'feature.js.v' in js_files, '${target.os}/${target.arch}: ${js_files}'
 	}
 	assert get_v_files_from_dir_for_backend_target(dir, [], 'c', linux_amd64).map(os.base(it)) == [
 		'feature.native.v',

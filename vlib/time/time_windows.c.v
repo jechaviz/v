@@ -3,6 +3,9 @@
 // that can be found in the LICENSE file.
 module time
 
+fn C.CreateWaitableTimerExW(voidptr, voidptr, u32, u32) voidptr
+fn C.SetWaitableTimer(voidptr, voidptr, i32, voidptr, voidptr, i32) i32
+
 #include <time.h>
 #include "@VEXEROOT/vlib/time/ticks_windows_api.h"
 
@@ -14,12 +17,15 @@ fn C.v_time_ticks_ms() u64
 
 pub struct C.tm {
 pub mut:
-	tm_year i32
-	tm_mon  i32
-	tm_mday i32
-	tm_hour i32
-	tm_min  i32
-	tm_sec  i32
+	tm_year  i32
+	tm_mon   i32
+	tm_mday  i32
+	tm_hour  i32
+	tm_min   i32
+	tm_sec   i32
+	tm_wday  i32
+	tm_yday  i32
+	tm_isdst i32
 }
 
 pub struct C._FILETIME {
@@ -138,7 +144,7 @@ pub fn (t Time) local() Time {
 		millisecond: u16(utc_time.nanosecond / 1_000_000)
 	}
 	st_local := SystemTime{}
-	C.SystemTimeToTzSpecificLocalTime(unsafe { nil }, voidptr(&st_utc), voidptr(&st_local))
+	C.SystemTimeToTzSpecificLocalTime(nil, voidptr(&st_utc), voidptr(&st_local))
 	t_local := Time{
 		year:       st_local.year
 		month:      st_local.month
@@ -162,7 +168,7 @@ fn win_now() Time {
 	st_utc := SystemTime{}
 	C.FileTimeToSystemTime(&ft_utc, voidptr(&st_utc))
 	st_local := SystemTime{}
-	C.SystemTimeToTzSpecificLocalTime(unsafe { nil }, voidptr(&st_utc), voidptr(&st_local))
+	C.SystemTimeToTzSpecificLocalTime(nil, voidptr(&st_utc), voidptr(&st_local))
 	t := Time{
 		year:       st_local.year
 		month:      st_local.month
@@ -243,6 +249,30 @@ fn solaris_utc() Time {
 }
 
 // sleep makes the calling thread sleep for a given duration (in nanoseconds).
+// On tcc builds this falls back to Sleep() (tcc cannot link the timer API);
+// on other C compilers it uses a per-call CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+// waitable timer so sleeps are not quantized to the ~15.6ms scheduler tick
+// (Sleep() without timeBeginPeriod). The handle is deliberately NOT shared
+// across threads: a shared auto-reset timer re-armed by one thread cancels
+// another waiter's pending signal and can starve it. Per-call
+// create/set/wait/close costs ~4 syscalls, negligible next to any >=1ms sleep.
 pub fn sleep(duration Duration) {
+	if duration <= 0 {
+		C.Sleep(0)
+		return
+	}
+	$if !tinyc {
+		h := C.CreateWaitableTimerExW(0, 0, 0x00000002, 0x1F0003) // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+		if h != voidptr(0) {
+			// Round up to relative 100 ns ticks without overflowing Duration.
+			due := -((duration - 1) / 100 + 1)
+			waited := C.SetWaitableTimer(h, voidptr(&due), 0, 0, 0, 0) != 0
+				&& C.WaitForSingleObject(h, 0xFFFFFFFF) == 0
+			C.CloseHandle(h)
+			if waited {
+				return
+			}
+		}
+	}
 	C.Sleep(int(duration / millisecond))
 }

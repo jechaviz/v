@@ -147,6 +147,12 @@ fn test_server_routes_initialize_and_registered_features() {
 	assert ping_result == empty_object
 }
 
+// Poll local servers every millisecond while keeping the two-second startup budget.
+const http_test_startup = http.WaitTillRunningParams{
+	max_retries:     2000
+	retry_period_ms: 1
+}
+
 fn test_server_http_sessions_and_delete() {
 	mut server_value := new_server(
 		name:    'http-server'
@@ -160,7 +166,7 @@ fn test_server_http_sessions_and_delete() {
 	})!
 
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	addr := server.http_server.addr
 	url := 'http://${addr}/mcp'
 
@@ -243,6 +249,37 @@ fn test_server_http_sessions_and_delete() {
 	server_thread.wait() or {}
 }
 
+// Session ids are generated from a thread-safe source and the existence check
+// and insert share one lock section, so concurrent requests never collide.
+fn session_ids_worker(n int) []string {
+	mut server := new_server(
+		name:    'race-server'
+		version: '0.0.1'
+	)
+	mut ids := []string{}
+	for _ in 0 .. n {
+		ids << server.create_http_session().id
+	}
+	return ids
+}
+
+fn test_concurrent_http_session_ids_are_unique() {
+	mut threads := []thread []string{}
+	for _ in 0 .. 4 {
+		threads << spawn session_ids_worker(250)
+	}
+	mut seen := map[string]bool{}
+	mut total := 0
+	for ids in threads.wait() {
+		for id in ids {
+			total++
+			assert id !in seen, 'duplicate session id ${id}'
+			seen[id] = true
+		}
+	}
+	assert total == 1000
+}
+
 fn http_initialize(url string) !(string, http.Header) {
 	mut header := http.new_header(http.HeaderConfig{
 		key:   .content_type
@@ -285,7 +322,7 @@ fn test_http_rejects_disallowed_origin() {
 	)
 	mut server := &server_value
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	url := 'http://${server.http_server.addr}/mcp'
 
 	mut header := http.new_header(http.HeaderConfig{
@@ -330,7 +367,7 @@ fn test_http_rejects_unsupported_protocol_version_header() {
 	})!
 
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	url := 'http://${server.http_server.addr}/mcp'
 
 	session_id, mut header := http_initialize(url)!
@@ -355,7 +392,7 @@ fn test_http_rejects_unacceptable_accept_header() {
 	)
 	mut server := &server_value
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	url := 'http://${server.http_server.addr}/mcp'
 
 	mut header := http.new_header(http.HeaderConfig{
@@ -724,7 +761,7 @@ fn test_http_get_streams_queued_notifications_with_event_ids() {
 	})!
 
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	url := 'http://${server.http_server.addr}/mcp'
 
 	session_id, mut header := http_initialize(url)!
@@ -830,11 +867,10 @@ fn test_server_initiated_request_returns_on_timeout() {
 	server.dispatch_message(new_notification('notifications/initialized', empty).encode(),
 		stdio_session_id, .stdio)!
 
-	started := time.now()
-	server.list_roots(stdio_session_id, 50 * time.millisecond) or {
-		// `timed_wait` should return promptly after the deadline; allow up to
-		// 10x the timeout to account for CI scheduler jitter.
-		elapsed := time.now() - started
+	watch := time.new_stopwatch()
+	server.list_roots(stdio_session_id, 20 * time.millisecond) or {
+		// Keep the allowance for CI scheduler jitter.
+		elapsed := watch.elapsed()
 		assert elapsed < 500 * time.millisecond
 		assert err.msg().contains('timeout')
 		return
@@ -859,7 +895,7 @@ fn test_late_response_after_timeout_does_not_leak_pending() {
 	server.dispatch_message(new_notification('notifications/initialized', empty).encode(),
 		stdio_session_id, .stdio)!
 
-	server.list_roots(stdio_session_id, 30 * time.millisecond) or {
+	server.list_roots(stdio_session_id, 20 * time.millisecond) or {
 		assert err.msg().contains('timeout')
 	}
 
@@ -883,7 +919,7 @@ fn test_http_get_resume_drains_queue_before_replay() {
 	mut server_value := new_server(name: 'resume', version: '0', enable_logging: true)
 	mut server := &server_value
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	url := 'http://${server.http_server.addr}/mcp'
 
 	session_id, mut header := http_initialize(url)!
@@ -933,8 +969,12 @@ fn test_http_returns_json_when_accept_lists_both() {
 		version: '0.0.1'
 	)
 	mut server := &server_value
+	server.add_tool(Tool{ name: 'steps' }, fn (ctx Context, _ string) !ToolResult {
+		ctx.notify_progress(1, 1, '')
+		return tool_text_result('done')
+	})!
 	server_thread := spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	url := 'http://${server.http_server.addr}/mcp'
 
 	session_id, mut header := http_initialize(url)!
@@ -955,6 +995,24 @@ fn test_http_returns_json_when_accept_lists_both() {
 	)!
 	assert ping_response.status_code == 200
 	assert ping_response.header.get(.content_type)?.starts_with(default_content_type)
+
+	// A request with a progressToken gets SSE, which carries its progress.
+	progress_response := http.fetch(
+		method: .post
+		url:    url
+		data:   Request{
+			id:     '3'
+			method: 'tools/call'
+			params: '{"name":"steps","_meta":{"progressToken":"p"}}'
+		}.encode()
+		header: header
+	)!
+	assert progress_response.status_code == 200
+	assert progress_response.header.get(.content_type)?.starts_with(event_stream_content_type)
+	messages := parse_sse_messages(progress_response.body)!
+	assert messages.len == 2
+	assert decode_notification(messages[0])!.method == 'notifications/progress'
+	assert decode_response(messages[1])!.id == '3'
 
 	server.close()
 	server_thread.wait() or {}
@@ -981,13 +1039,13 @@ fn test_initialize_negotiates_supported_protocol_version() {
 	init_response := decode_response(init_dispatch.response)!
 	assert init_response.error.code == 0
 	init_result := init_response.decode_result[InitializeResult]()!
-	// The initialize result still announces the version the server prefers.
+	// 2026-07-28 has no handshake, so `initialize` settles on a legacy version.
 	assert init_result.protocol_version == protocol_version
 
-	// The session itself runs on the revision the client asked for.
+	// The session runs on the revision the result announced.
 	rlock server.state {
 		assert server.state.sessions[stdio_session_id].protocol_version ==
-			protocol_version_2026_07_28
+			protocol_version_2025_11_25
 	}
 }
 
@@ -1050,21 +1108,10 @@ fn test_server_discover_on_2026_session_includes_cacheable_fields() {
 		cache_ttl_ms: 60_000
 		cache_scope:  'public'
 	)
-	server.dispatch_message(Request{
-		id:     encode_id(1)
-		method: 'initialize'
-		params: encode_initialize_params(InitializeParams{
-			protocol_version: protocol_version_2026_07_28
-			capabilities:     '{}'
-			client_info:      Implementation{
-				name:    'future-client'
-				version: '2.0.0'
-			}
-		})
-	}.encode(), stdio_session_id, .stdio)!
-
-	discover := server.dispatch_message(new_request(2, 'server/discover', empty).encode(),
-		stdio_session_id, .stdio)!
+	// `initialize` never negotiates 2026-07-28: a 2026-07-28 request names its
+	// revision in `_meta`.
+	discover := server.dispatch_message(stateless_request(2, 'server/discover', '', '',
+		''), stdio_session_id, .stdio)!
 	result := decode_response(discover.response)!.result
 	assert result.contains('"supportedVersions":["2025-11-25","2026-07-28"]')
 	assert result.contains('"instructions":"Be brief."')
@@ -1165,8 +1212,7 @@ fn new_stateless_test_server() !&Server {
 	)
 	mut server := &server_value
 	server.add_tool(Tool{ name: 'shout' }, fn (ctx Context, arguments string) !ToolResult {
-		mut handler_server := ctx.server
-		handler_server.notify_log(.debug, 'shout', '{"volume":11}')
+		ctx.log(.debug, 'shout', '{"volume":11}')
 		return tool_text_result('shouting from ${ctx.protocol_version} for ${ctx.client_info.name}')
 	})!
 	server.add_resource(Resource{
@@ -1188,7 +1234,7 @@ fn new_stateless_test_server() !&Server {
 fn spawn_stateless_server() !(&Server, string) {
 	mut server := new_stateless_test_server()!
 	spawn server.serve_http('127.0.0.1:0')
-	server.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	server.wait_till_running(http_test_startup)!
 	return server, 'http://${server.http_server.addr}/mcp'
 }
 
@@ -1315,7 +1361,8 @@ fn test_http_stateless_rejects_removed_methods() {
 			data:   stateless_request(1, method, '', '', '')
 			header: stateless_http_header(method, '')
 		})
-		assert response.status_code == 200
+		// The transport requires 404 for a method the server does not implement.
+		assert response.status_code == 404
 		assert decode_response(response.body)!.error.code == method_not_found.code
 	}
 }
@@ -1390,21 +1437,23 @@ fn test_stdio_stateless_logs_need_a_requested_log_level() {
 		enable_logging: true
 	)
 	server.add_tool(Tool{ name: 'shout' }, fn (ctx Context, _ string) !ToolResult {
-		mut handler_server := ctx.server
-		handler_server.notify_log(.debug, 'shout', '{"volume":11}')
+		ctx.log(.debug, 'shout', '{"volume":11}')
 		return tool_text_result('ok')
 	})!
 
 	silent := server.dispatch_message(stateless_request(1, 'tools/call', 'shout', '', ''),
 		stdio_session_id, .stdio)!
 	assert decode_response(silent.response)!.error.code == 0
-	// stdio has no response stream, so the request-scoped notification is
-	// simply dropped, and no session is left behind to buffer it.
+	assert silent.events.len == 0
+	// no session is left behind to buffer the request-scoped notification
 	assert !server.session_exists(stdio_session_id)
 
 	logged := server.dispatch_message(stateless_request(2, 'tools/call', 'shout', 'debug', ''),
 		stdio_session_id, .stdio)!
 	assert decode_response(logged.response)!.error.code == 0
+	// without a running transport, the log is handed back for the response
+	assert logged.events.len == 1
+	assert logged.events[0].body.contains('"volume":11')
 	assert !server.session_exists(stdio_session_id)
 }
 
@@ -1635,39 +1684,59 @@ fn test_stdio_listen_is_not_a_2025_method() {
 	assert decode_response(legacy.response)!.error.code == server_not_initialized.code
 }
 
-fn test_http_listen_returns_a_finite_sse_stream() {
-	mut server, url := spawn_stateless_server()!
+// post_listen posts a listen request and returns its response once the
+// stream ended.
+fn post_listen(url string, data string, header http.Header) !http.Response {
+	return http.fetch(method: .post, url: url, data: data, header: header)
+}
 
-	mut header := stateless_http_header('subscriptions/listen', '')
-	header.set(.accept, 'text/event-stream')
+// wait_for_sse_listeners waits until `count` HTTP listen streams are open.
+fn wait_for_sse_listeners(server &Server, count int) bool {
+	for _ in 0 .. 1000 {
+		if server.sse_listener_count() == count {
+			return true
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	return false
+}
+
+fn test_http_listen_stream_stays_open_until_the_server_ends_it() {
+	mut server, url := spawn_stateless_server()!
+	// Both media types, as the spec requires of the client.
+	header := stateless_http_header('subscriptions/listen', '')
 	request := decode_request(listen_request(11, true, false, false, []))!
 	for raw_id in ['11', '"11"', '9007199254740993', '""', r'"quote\" slash\\ snowman\u2603"'] {
-		response := http.fetch(
-			method: .post
-			url:    url
-			data:   Request{
-				id:     raw_id
-				method: request.method
-				params: request.params
-			}.encode()
-			header: header
-		)!
+		data := Request{
+			id:     raw_id
+			method: request.method
+			params: request.params
+		}.encode()
+		listen := spawn post_listen(url, data, header)
+		assert wait_for_sse_listeners(server, 1)
+		// The stream is still open: a change reaches it, tagged with its id.
+		server.notify_tools_list_changed()
+		server.end_sse_listeners()
+		response := listen.wait()!
 		assert response.status_code == 200
 		assert response.header.get(.content_type)?.starts_with(event_stream_content_type)
-		// The acknowledgement comes first, then the closing result.
+		assert response.header.get_custom('X-Accel-Buffering')? == 'no'
 		messages := parse_sse_messages(response.body)!
-		assert messages.len == 2
+		assert messages.len == 3
 		ack := decode_notification(messages[0])!
 		assert ack.method == listen_acknowledged_method
 		assert ack.params.contains('"toolsListChanged":true')
 		assert subscription_id_json(ack.params)! == raw_id
-		closing := decode_response(messages[1])!
+		changed := decode_notification(messages[1])!
+		assert changed.method == 'notifications/tools/list_changed'
+		assert subscription_id_json(changed.params)! == raw_id
+		closing := decode_response(messages[2])!
 		assert closing.id == raw_id
 		assert closing.error.code == 0
 		assert closing.decode_result[MetaMergeProbe]()!.result_type == 'complete'
 		assert subscription_id_json(closing.result)! == raw_id
-		// A finite subscription is not kept after the response.
 		assert response.header.get_custom(mcp_session_id_header) or { '' } == ''
+		assert wait_for_sse_listeners(server, 0)
 	}
 
 	server.close()
@@ -1675,14 +1744,39 @@ fn test_http_listen_returns_a_finite_sse_stream() {
 
 fn test_http_listen_requires_sse_acceptance() {
 	mut server, url := spawn_stateless_server()!
+	mut header := stateless_http_header('subscriptions/listen', '')
+	header.set(.accept, 'application/json')
 	response := http.fetch(
 		method: .post
 		url:    url
 		data:   listen_request(1, true, false, false, [])
-		header: stateless_http_header('subscriptions/listen', '')
+		header: header
 	)!
 	assert response.status_code == 406
 	server.close()
+}
+
+fn test_http_listen_streams_are_capped_to_half_the_workers() {
+	mut server_value := new_server(name: 'capped', version: '1.0.0', http_workers: 2)
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'shout' }, noop_tool_handler)!
+	spawn server.serve_http('127.0.0.1:0')
+	server.wait_till_running(http_test_startup)!
+	url := 'http://${server.http_server.addr}/mcp'
+	header := stateless_http_header('subscriptions/listen', '')
+	listen := spawn post_listen(url, listen_request(1, true, false, false, []), header)
+	assert wait_for_sse_listeners(server, 1)
+	rejected := http.fetch(
+		method: .post
+		url:    url
+		data:   listen_request(2, true, false, false, [])
+		header: header
+	)!
+	assert rejected.status_code == 503
+	assert decode_response(rejected.body)!.id == '2'
+	server.close()
+	ended := listen.wait()!
+	assert ended.status_code == 200
 }
 
 struct MetaMergeProbe {
@@ -1730,6 +1824,308 @@ fn test_http_listen_client_server_round_trip() {
 	server.close()
 }
 
+fn test_http_listen_delivers_later_notifications_without_blocking() {
+	mut server, url := spawn_stateless_server()!
+	mut client := connect_2026(url, ClientConfig{})!
+	filter := client.listen(SubscriptionListenParams{
+		notifications: SubscriptionFilter{
+			tools_list_changed: true
+		}
+	})!
+	assert filter.tools_list_changed
+	acks := client.take_notifications()
+	assert acks.len == 1
+	subscription_id := subscription_id_of(acks[0])?
+	assert server.sse_listener_count() == 1
+	server.notify_tools_list_changed()
+	mut changed := []Notification{}
+	for _ in 0 .. 500 {
+		changed << client.take_notifications().filter(it.method == 'notifications/tools/list_changed')
+		if changed.len != 0 {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert changed.len == 1
+	assert subscription_id_of(changed[0])? == subscription_id
+	// The client closing its stream ends the subscription on the server.
+	client.close()
+	for _ in 0 .. 1000 {
+		if server.sse_listener_count() == 0 {
+			break
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	assert server.sse_listener_count() == 0
+	server.close()
+}
+
+// HoldingListenHandler answers `subscriptions/listen` with a stream that
+// stays open and sends a change every 20 ms, and lets an MCP server answer
+// the rest. With `wrong_id`, every message names another subscription.
+struct HoldingListenHandler {
+mut:
+	inner    http.Handler
+	accepts  chan string
+	wrong_id bool
+}
+
+fn (mut h HoldingListenHandler) handle(req http.Request) http.Response {
+	if req.header.get_custom(mcp_method_header) or { '' } != 'subscriptions/listen' {
+		return h.inner.handle(req)
+	}
+	h.accepts <- req.header.get(.accept) or { '' }
+	id := if h.wrong_id { '999' } else { (decode_envelope(req.data) or { MessageEnvelope{} }).id }
+	mut response := http.new_response(
+		header: http.new_header(key: .content_type, value: event_stream_content_type)
+	)
+	response.stream = fn [id] (mut writer http.StreamWriter) ! {
+		writer.write_event(
+			data: encode_listen_acknowledged(SubscriptionFilter{
+				tools_list_changed: true
+			}, id)
+		)!
+		for {
+			time.sleep(20 * time.millisecond)
+			writer.write_event(
+				data: build_notification_message('notifications/tools/list_changed',
+					tag_subscription_params('{}', id))
+			)!
+		}
+	}
+	return response
+}
+
+fn test_http_client_listen_returns_while_the_stream_stays_open() {
+	mut server := new_server(
+		name:             'holding'
+		version:          '1.0.0'
+		protocol_version: protocol_version_2026_07_28
+	)
+	accepts := chan string{cap: 1}
+	mut host := &http.Server{
+		addr:                 '127.0.0.1:0'
+		handler:              HoldingListenHandler{
+			inner:   server.http_handler()
+			accepts: accepts
+		}
+		accept_timeout:       100 * time.millisecond
+		show_startup_message: false
+	}
+	spawn host.listen_and_serve()
+	host.wait_till_running(http_test_startup)!
+	mut client := connect_2026('http://${host.addr}/mcp', request_timeout: 0)!
+	filter := client.listen(SubscriptionListenParams{
+		notifications: SubscriptionFilter{
+			tools_list_changed: true
+		}
+	})!
+	assert filter.tools_list_changed
+	// The client lists both media types, as the spec requires.
+	accept := <-accepts
+	assert accept == streamable_http_accept
+	mut changed := 0
+	for _ in 0 .. 500 {
+		changed += client.take_notifications().filter(it.method == 'notifications/tools/list_changed').len
+		if changed >= 2 {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert changed >= 2
+	client.close()
+	host.close()
+}
+
+fn test_http_client_listen_gives_up_without_a_matching_acknowledgement() {
+	mut server := new_server(
+		name:             'holding'
+		version:          '1.0.0'
+		protocol_version: protocol_version_2026_07_28
+	)
+	mut host := &http.Server{
+		addr:                 '127.0.0.1:0'
+		handler:              HoldingListenHandler{
+			inner:    server.http_handler()
+			accepts:  chan string{cap: 1}
+			wrong_id: true
+		}
+		accept_timeout:       100 * time.millisecond
+		show_startup_message: false
+	}
+	spawn host.listen_and_serve()
+	host.wait_till_running(http_test_startup)!
+	mut client := connect_2026('http://${host.addr}/mcp', request_timeout: 300 * time.millisecond)!
+	started := time.now()
+	client.listen(SubscriptionListenParams{
+		notifications: SubscriptionFilter{
+			tools_list_changed: true
+		}
+	}) or {
+		assert err is RequestTimeoutError, err.msg()
+		assert time.since(started) < 5 * time.second
+		// The stream given up is forgotten.
+		client.take_notifications()
+		if mut client.transport is HttpTransport {
+			assert client.transport.listen_streams.len == 0
+		}
+		client.close()
+		host.close()
+		return
+	}
+	assert false, 'listen must fail without a matching acknowledgement'
+}
+
+// progress_request builds a 2026-07-28 `tools/call` with a progressToken.
+fn progress_request(tool string) string {
+	return Request{
+		id:     encode_id(1)
+		method: 'tools/call'
+		params: '{"name":"${tool}","_meta":{"${meta_protocol_version_key}":"${protocol_version_2026_07_28}","${meta_client_capabilities_key}":{},"progressToken":"p"}}'
+	}.encode()
+}
+
+fn test_http_progress_is_sent_while_the_tool_runs() {
+	mut server, url := spawn_stateless_server()!
+	seen := chan bool{cap: 1}
+	server.add_tool(Tool{ name: 'waits' }, fn [seen] (ctx Context, _ string) !ToolResult {
+		ctx.notify_progress(1, 2, 'half')
+		// The client signals when the progress reached it, which only
+		// happens if it is not held back until the result.
+		mut got := false
+		select {
+			got = <-seen {
+			}
+			3 * time.second {
+			}
+		}
+		return tool_text_result(if got { 'seen' } else { 'not seen' })
+	})!
+	response := http.fetch(
+		method:           .post
+		url:              url
+		data:             progress_request('waits')
+		header:           stateless_http_header('tools/call', 'waits')
+		on_progress_body: fn [seen] (_ &http.Request, chunk []u8, _ u64, _ u64, _ int) ! {
+			if chunk.bytestr().contains('notifications/progress') {
+				seen <- true
+			}
+		}
+	)!
+	assert response.status_code == 200
+	assert response.header.get(.content_type)?.starts_with(event_stream_content_type)
+	assert response.header.get_custom('X-Accel-Buffering')? == 'no'
+	messages := parse_sse_messages(response.body)!
+	assert messages.len == 2
+	assert decode_notification(messages[0])!.method == 'notifications/progress'
+	assert messages[1].contains('"text":"seen"')
+	server.close()
+}
+
+fn test_http_closed_stream_cancels_its_request() {
+	mut server, url := spawn_stateless_server()!
+	cancelled := chan bool{cap: 1}
+	server.add_tool(Tool{ name: 'endless' }, fn [cancelled] (ctx Context, _ string) !ToolResult {
+		for i in 0 .. 400 {
+			if ctx.is_cancelled() {
+				cancelled <- true
+				return tool_text_result('cancelled')
+			}
+			ctx.notify_progress(i + 1, 0, '')
+			time.sleep(20 * time.millisecond)
+		}
+		cancelled <- false
+		return tool_text_result('done')
+	})!
+	// The client drops the connection as soon as the first event comes.
+	http.fetch(
+		method:                   .post
+		url:                      url
+		data:                     progress_request('endless')
+		header:                   stateless_http_header('tools/call', 'endless')
+		max_retries:              0
+		disable_connection_reuse: true
+		on_progress_body:         fn (_ &http.Request, chunk []u8, _ u64, _ u64, _ int) ! {
+			if chunk.len != 0 {
+				return error('closing the stream')
+			}
+		}
+	) or {}
+	was_cancelled := <-cancelled
+	assert was_cancelled
+	server.close()
+}
+
+// silent_stream_is_cancelled calls a tool that never sends a notification,
+// drops the SSE stream at its first chunk, and reports whether the tool saw the
+// request cancelled.
+fn silent_stream_is_cancelled(data string, header http.Header) !bool {
+	mut server, url := spawn_stateless_server()!
+	defer {
+		server.close()
+	}
+	cancelled := chan bool{cap: 1}
+	server.add_tool(Tool{ name: 'quiet' }, fn [cancelled] (ctx Context, _ string) !ToolResult {
+		for _ in 0 .. 400 {
+			if ctx.is_cancelled() {
+				cancelled <- true
+				return tool_text_result('cancelled')
+			}
+			time.sleep(20 * time.millisecond)
+		}
+		cancelled <- false
+		return tool_text_result('done')
+	})!
+	first_chunks := chan string{cap: 1}
+	http.fetch(
+		method:                   .post
+		url:                      url
+		data:                     data
+		header:                   header
+		max_retries:              0
+		disable_connection_reuse: true
+		on_progress_body:         fn [first_chunks] (_ &http.Request, chunk []u8, _ u64, _ u64, _ int) ! {
+			if chunk.len != 0 {
+				first_chunks <- chunk.bytestr()
+				return error('closing the stream')
+			}
+		}
+	) or {}
+	// A silent request is streamed with keepalive comments.
+	first_chunk := <-first_chunks
+	assert first_chunk.starts_with(':')
+	return <-cancelled
+}
+
+fn test_http_closed_stream_cancels_a_silent_progress_request() {
+	assert silent_stream_is_cancelled(progress_request('quiet'), stateless_http_header('tools/call',
+		'quiet'))!
+}
+
+fn test_http_closed_stream_cancels_a_silent_sse_only_request() {
+	mut header := stateless_http_header('tools/call', 'quiet')
+	header.set(.accept, event_stream_content_type)
+	data := stateless_request(1, 'tools/call', 'quiet', '', '')
+	assert silent_stream_is_cancelled(data, header)!
+}
+
+fn test_http_error_before_any_notification_keeps_its_status() {
+	mut server, url := spawn_stateless_server()!
+	// A request that may stream is only streamed once it sends a
+	// notification, so an error that ends it first keeps its HTTP status.
+	mut header := stateless_http_header('foo/bar', '')
+	header.set(.accept, 'text/event-stream')
+	response := http.fetch(
+		method: .post
+		url:    url
+		data:   progress_request('x').replace('"tools/call"', '"foo/bar"')
+		header: header
+	)!
+	assert response.status_code == 404
+	assert decode_response(parse_sse_messages(response.body)![0])!.error.code == method_not_found.code
+	server.close()
+}
+
 // mrtr_tool asks for an elicitation the first time and uses the answer on the
 // retry, which is the take-or-require pattern.
 fn mrtr_tool(ctx Context, _ string) !ToolResult {
@@ -1746,7 +2142,8 @@ fn mrtr_tool(ctx Context, _ string) !ToolResult {
 }
 
 fn mrtr_params(with_answer bool) string {
-	meta := '{"${meta_protocol_version_key}":"${protocol_version_2026_07_28}","${meta_client_capabilities_key}":{}}'
+	// The client must declare elicitation to be asked for it.
+	meta := '{"${meta_protocol_version_key}":"${protocol_version_2026_07_28}","${meta_client_capabilities_key}":{"elicitation":{}}}'
 	if !with_answer {
 		return '{"name":"confirm","arguments":{},"_meta":${meta}}'
 	}
@@ -1875,8 +2272,8 @@ fn test_stateless_request_requires_client_capabilities_in_meta() {
 		params: missing
 	}.encode(), stdio_session_id, .stdio)!
 	response := decode_response(dispatch.response)!
-	assert response.error.code == invalid_request.code
-	assert response.error.code == -32600
+	// A request missing a required field is malformed: invalid params.
+	assert response.error.code == invalid_params.code
 	// The message names the key that is missing.
 	assert response.error.message.contains(meta_client_capabilities_key)
 
@@ -1965,6 +2362,8 @@ fn test_http_handler_mounts_on_existing_server() {
 	})
 	assert not_found.status_code == 404
 
+	ready := chan bool{}
+	cancel := chan bool{cap: 1}
 	mut host := &http.Server{
 		addr:                 '127.0.0.1:0'
 		handler:              MountedHostHandler{
@@ -1972,9 +2371,32 @@ fn test_http_handler_mounts_on_existing_server() {
 		}
 		accept_timeout:       100 * time.millisecond
 		show_startup_message: false
+		on_running:           fn [ready, cancel] (mut srv http.Server) {
+			select {
+				ready <- true {
+				}
+				_ := <-cancel {
+					srv.stop()
+				}
+			}
+		}
 	}
 	host_thread := spawn host.listen_and_serve()
-	host.wait_till_running(max_retries: 200, retry_period_ms: 10)!
+	select {
+		_ := <-ready {
+		}
+		2 * time.second {
+			// Stop a late host before it enters the accept loop.
+			cancel <- true
+			host_thread.wait()
+			assert false, 'HTTP host did not start'
+			return
+		}
+	}
+	defer {
+		host.close()
+		host_thread.wait()
+	}
 	url := 'http://${host.addr}/mcp'
 
 	session_id, mut header := http_initialize(url)!
@@ -2004,9 +2426,6 @@ fn test_http_handler_mounts_on_existing_server() {
 		data:   '{}'
 	)!
 	assert missing.status_code == 404
-
-	host.close()
-	host_thread.wait()
 }
 
 // StdioLines feeds a stdio transport one line per read, and ends its input when
@@ -2023,6 +2442,7 @@ fn (mut r StdioLines) read(mut buf []u8) !int {
 // StdioCapture collects what a stdio transport writes.
 @[heap]
 struct StdioCapture {
+	changed chan bool = chan bool{cap: 1}
 mut:
 	mutex  &sync.Mutex = sync.new_mutex()
 	output string
@@ -2032,14 +2452,16 @@ fn (mut w StdioCapture) write(buf []u8) !int {
 	w.mutex.lock()
 	w.output += buf.bytestr()
 	w.mutex.unlock()
+	// One pending wakeup covers all writes since the last snapshot.
+	w.changed.try_push(true)
 	return buf.len
 }
 
 // wait_for returns the first line written that contains `text`, waiting for it
 // up to two seconds.
 fn (mut w StdioCapture) wait_for(text string) ?string {
-	deadline := time.now().add(2 * time.second)
-	for time.now() < deadline {
+	watch := time.new_stopwatch()
+	for {
 		w.mutex.lock()
 		output := w.output
 		w.mutex.unlock()
@@ -2048,7 +2470,17 @@ fn (mut w StdioCapture) wait_for(text string) ?string {
 				return line
 			}
 		}
-		time.sleep(5 * time.millisecond)
+		remaining := 2 * time.second - watch.elapsed()
+		if remaining <= 0 {
+			break
+		}
+		select {
+			_ := <-w.changed {
+			}
+			remaining {
+				return none
+			}
+		}
 	}
 	return none
 }
@@ -2060,6 +2492,43 @@ fn serve_stdio_lines(mut server Server, lines chan string, mut capture StdioCapt
 	server.serve_stdio_transport(mut reader, mut capture, stdio_session_id, .stdio) or {
 		panic(err)
 	}
+}
+
+fn test_stdio_server_answers_the_final_frame_without_a_newline() {
+	mut server := new_server(name: 'final-frame', version: '1')
+	lines := chan string{cap: 1}
+	lines <- '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"${protocol_version}","capabilities":{},"clientInfo":{"name":"c","version":"0"}}}'
+	lines.close()
+	mut capture := &StdioCapture{}
+	serve_stdio_lines(mut server, lines, mut capture)
+
+	replies := capture.output.split_into_lines()
+	assert replies.len == 1
+	response := decode_response(replies[0])!
+	assert response.id == '1'
+	assert response.error.code == 0
+}
+
+fn test_stdio_server_reports_one_oversized_frame_and_resumes() {
+	mut server := new_server(name: 'bounded', version: '1', max_stdio_frame_bytes: 512)
+	lines := chan string{cap: 3}
+	chunk := 'x'.repeat(4096)
+	lines <- chunk
+	lines <- chunk
+	lines <- 'x\r\n{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"${protocol_version}","capabilities":{},"clientInfo":{"name":"c","version":"0"}}}\r\n'
+	lines.close()
+	mut capture := &StdioCapture{}
+	serve_stdio_lines(mut server, lines, mut capture)
+
+	replies := capture.output.split_into_lines()
+	assert replies.len == 2
+	rejected := decode_response(replies[0])!
+	assert rejected.id == 'null'
+	assert rejected.error.code == invalid_request.code
+	assert rejected.error.message == 'mcp.stdio: frame exceeds 512 bytes'
+	resumed := decode_response(replies[1])!
+	assert resumed.id == '1'
+	assert resumed.error.code == 0
 }
 
 fn test_stdio_notification_handler_asks_for_roots_without_waiting_for_the_client() {
@@ -2082,7 +2551,7 @@ fn test_stdio_notification_handler_asks_for_roots_without_waiting_for_the_client
 		}
 	)
 	mut server := &server_value
-	lines := chan string{cap: 8}
+	lines := chan string{cap: 1}
 	mut capture := &StdioCapture{}
 	transport := spawn serve_stdio_lines(mut server, lines, mut capture)
 	lines <- '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"${protocol_version}","capabilities":{"roots":{}},"clientInfo":{"name":"c","version":"0"}}}\n'
@@ -2118,7 +2587,7 @@ fn test_stdio_tool_handler_asks_the_client_and_gets_its_answer() {
 		result := ctx.list_roots(2 * time.second)!
 		return tool_text_result(result.roots.map(it.uri).join(','))
 	})!
-	lines := chan string{cap: 8}
+	lines := chan string{cap: 2}
 	mut capture := &StdioCapture{}
 	transport := spawn serve_stdio_lines(mut server, lines, mut capture)
 	lines <- '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"${protocol_version}","capabilities":{"roots":{}},"clientInfo":{"name":"c","version":"0"}}}\n'
@@ -2163,4 +2632,880 @@ fn test_notification_handler_sees_every_client_notification() {
 		stdio_session_id, .stdio)!
 	assert seen.try_pop(mut got) == .success
 	assert got == '${stdio_session_id} notifications/x {"a":1}'
+}
+
+// initialize_stdio_session runs the handshake and the initialized notification
+// on the stdio session, which is what every session-level test needs first.
+fn initialize_stdio_session(mut server Server) ! {
+	server.dispatch_message(Request{
+		id:     encode_id(1)
+		method: 'initialize'
+		params: encode_initialize_params(InitializeParams{
+			protocol_version: protocol_version
+			capabilities:     '{}'
+			client_info:      Implementation{
+				name:    'c'
+				version: '0'
+			}
+		})
+	}.encode(), stdio_session_id, .stdio)!
+	server.dispatch_message(new_notification('notifications/initialized', empty).encode(),
+		stdio_session_id, .stdio)!
+}
+
+// next_server_request returns the next request the server queued for the
+// client, waiting for it up to two seconds.
+fn next_server_request(mut server Server) !Request {
+	deadline := time.now().add(2 * time.second)
+	for time.now() < deadline {
+		queued := server.drain_session_notifications(stdio_session_id)
+		if queued.len != 0 {
+			return decode_request(queued[0])
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	return error('no server request was queued')
+}
+
+fn test_notify_list_changed_methods_queue_catalog_notifications() {
+	mut server := new_server(name: 'listchanged', version: '0')
+	initialize_stdio_session(mut server)!
+	server.notify_tools_list_changed()
+	server.notify_resources_list_changed()
+	server.notify_prompts_list_changed()
+	queue := server.drain_session_notifications(stdio_session_id)
+	assert queue.len == 3
+	assert decode_notification(queue[0])!.method == 'notifications/tools/list_changed'
+	assert decode_notification(queue[1])!.method == 'notifications/resources/list_changed'
+	assert decode_notification(queue[2])!.method == 'notifications/prompts/list_changed'
+}
+
+fn test_server_sample_request_round_trip() ! {
+	mut server := new_server(name: 'sample', version: '0')
+	initialize_stdio_session(mut server)!
+	mut request_thread := spawn fn [mut server] () !CreateMessageResult {
+		return server.sample(stdio_session_id, CreateMessageParams{
+			messages:   [
+				SamplingMessage{
+					role:    'user'
+					content: '{"type":"text","text":"hi"}'
+				},
+			]
+			max_tokens: 16
+		}, 2 * time.second)
+	}()
+	request := next_server_request(mut server)!
+	assert request.method == 'sampling/createMessage'
+	assert request.params.contains('"maxTokens":16')
+	reply := Response{
+		id:     request.id
+		result: '{"role":"assistant","content":{"type":"text","text":"hello"},' +
+			'"model":"mock","stopReason":"endTurn"}'
+	}.encode()
+	server.dispatch_message(reply, stdio_session_id, .stdio)!
+	result := request_thread.wait()!
+	assert result.role == 'assistant'
+	assert result.model == 'mock'
+	assert result.stop_reason == 'endTurn'
+}
+
+fn test_server_elicit_request_round_trip() ! {
+	mut server := new_server(name: 'elicit', version: '0')
+	initialize_stdio_session(mut server)!
+	mut request_thread := spawn fn [mut server] () !ElicitResult {
+		return server.elicit(stdio_session_id, ElicitParams{
+			message:          'May I proceed?'
+			requested_schema: ElicitSchema{
+				properties: '{"proceed":{"type":"boolean"}}'
+				required:   ['proceed']
+			}
+		}, 2 * time.second)
+	}()
+	request := next_server_request(mut server)!
+	assert request.method == 'elicitation/create'
+	assert request.params.contains('"requestedSchema"')
+	assert request.params.contains('"proceed"')
+	reply := Response{
+		id:     request.id
+		result: '{"action":"accept","content":{"proceed":true}}'
+	}.encode()
+	server.dispatch_message(reply, stdio_session_id, .stdio)!
+	result := request_thread.wait()!
+	assert result.action == 'accept'
+	assert result.content == '{"proceed":true}'
+}
+
+fn test_stateless_input_required_for_roots_and_sampling() ! {
+	mut server := new_server(name: 'mrtr-roots', version: '1.0.0')
+	server.add_tool(Tool{ name: 'ask' }, fn (ctx Context, _ string) !ToolResult {
+		roots := ctx.take_roots_result('roots') or {
+			return ctx.require_roots('roots')
+		}
+		sampling := ctx.take_sampling_result('sample') or {
+			return ctx.require_sampling('sample', CreateMessageParams{
+				messages:   [
+					SamplingMessage{
+						role:    'user'
+						content: '{"type":"text","text":"hi"}'
+					},
+				]
+				max_tokens: 8
+			})
+		}
+		return tool_text_result('${roots.roots.len}:${sampling.model}')
+	})!
+	// The sentinel is not a wire error: its code is zero by contract.
+	assert InputRequired{}.code() == 0
+	// The client must declare roots and sampling to be asked for them.
+	meta := '"_meta":{"${meta_protocol_version_key}":"${protocol_version_2026_07_28}",' +
+		'"${meta_client_capabilities_key}":{"roots":{},"sampling":{}}}'
+	first := server.dispatch_message(Request{
+		id:     encode_id(1)
+		method: 'tools/call'
+		params: '{"name":"ask","arguments":{},${meta}}'
+	}.encode(), stdio_session_id, .stdio)!
+	first_result := decode_response(first.response)!.result
+	assert first_result.contains('"resultType":"input_required"')
+	assert first_result.contains('roots/list')
+
+	second := server.dispatch_message(Request{
+		id:     encode_id(2)
+		method: 'tools/call'
+		params: '{"name":"ask","arguments":{},${meta},' +
+			'"inputResponses":{"roots":{"roots":[{"uri":"file:///a"},{"uri":"file:///b"}]}}}'
+	}.encode(), stdio_session_id, .stdio)!
+	second_result := decode_response(second.response)!.result
+	assert second_result.contains('"resultType":"input_required"')
+	assert second_result.contains('sampling/createMessage')
+
+	third := server.dispatch_message(Request{
+		id:     encode_id(3)
+		method: 'tools/call'
+		params: '{"name":"ask","arguments":{},${meta},' +
+			'"inputResponses":{"roots":{"roots":[{"uri":"file:///a"}]},' +
+			'"sample":{"role":"assistant","content":{"type":"text","text":"ok"},' +
+			'"model":"mock","stopReason":"endTurn"}}}'
+	}.encode(), stdio_session_id, .stdio)!
+	third_response := decode_response(third.response)!
+	assert third_response.error.code == 0
+	assert third_response.result.contains('1:mock')
+}
+
+fn test_dispatch_errors_expose_json_rpc_code_and_message() {
+	mut server := new_server(name: 'errors', version: '0')
+	for raw, expected in {
+		'[]':       invalid_request
+		'not json': parse_error
+	} {
+		mut seen := false
+		server.dispatch_message(raw, stdio_session_id, .stdio) or {
+			seen = true
+			assert err.code() == expected.code
+			assert err.msg() == expected.message
+		}
+		assert seen, raw
+	}
+}
+
+fn test_origin_is_allowed_accepts_loopback_and_configured_origins() {
+	server := new_server(name: 'origin', version: '0')
+	for origin in ['http://localhost:3000', 'https://127.0.0.1:8443', 'http://[::1]:9000', 'null'] {
+		assert server.origin_is_allowed(origin), origin
+	}
+	for origin in ['https://attacker.example', 'http://localhost.evil.example'] {
+		assert !server.origin_is_allowed(origin), origin
+	}
+	restricted := new_server(
+		name:            'origin'
+		version:         '0'
+		allowed_origins: [
+			'https://app.example',
+		]
+	)
+	assert restricted.origin_is_allowed('https://app.example')
+	assert !restricted.origin_is_allowed('http://localhost:3000')
+	wildcard := new_server(name: 'origin', version: '0', allowed_origins: ['*'])
+	assert wildcard.origin_is_allowed('https://anything.example')
+}
+
+fn initialize_request(id int, version string) string {
+	return Request{
+		id:     encode_id(id)
+		method: 'initialize'
+		params: encode_initialize_params(InitializeParams{
+			protocol_version: version
+			capabilities:     '{}'
+			client_info:      Implementation{
+				name:    'legacy-client'
+				version: '1.0.0'
+			}
+		})
+	}.encode()
+}
+
+fn new_modern_only_server() Server {
+	return new_server(
+		name:               'modern-only'
+		version:            '1.0.0'
+		protocol_version:   protocol_version_2026_07_28
+		supported_versions: [protocol_version_2026_07_28]
+	)
+}
+
+fn assert_names_supported_versions(err ResponseError) {
+	assert err.message.contains(protocol_version_2026_07_28)
+	assert err.data == '{"supported":["${protocol_version_2026_07_28}"]}'
+}
+
+fn test_dual_era_initialize_echoes_the_requested_legacy_version() {
+	mut server := new_server(
+		name:               'dual-era'
+		version:            '1.0.0'
+		protocol_version:   protocol_version_2026_07_28
+		supported_versions: ['2025-06-18', protocol_version_2025_11_25, protocol_version_2026_07_28]
+	)
+	dispatch := server.dispatch_message(initialize_request(1, '2025-06-18'), stdio_session_id,
+		.stdio)!
+	result := decode_response(dispatch.response)!.decode_result[InitializeResult]()!
+	assert result.protocol_version == '2025-06-18'
+	rlock server.state {
+		assert server.state.sessions[stdio_session_id].protocol_version == '2025-06-18'
+	}
+
+	// An unknown version gets the latest legacy one, never 2026-07-28.
+	mut http_server := new_server(
+		name:               'dual-era-http'
+		version:            '1.0.0'
+		protocol_version:   protocol_version_2026_07_28
+		supported_versions: ['2025-06-18', protocol_version_2025_11_25, protocol_version_2026_07_28]
+	)
+	response := http_server.handle_http_request(http.Request{
+		method: .post
+		url:    '/mcp'
+		data:   initialize_request(2, '1999-01-01')
+		header: build_stateless_header('', '', '')
+	})
+	assert response.status_code == 200
+	fallback := decode_response(response.body)!.decode_result[InitializeResult]()!
+	assert fallback.protocol_version == protocol_version_2025_11_25
+}
+
+fn test_fallback_legacy_version_prefers_the_preferred_then_the_latest() {
+	assert fallback_legacy_version('2025-06-18', ['2025-06-18', '2025-11-25']) == '2025-06-18'
+	assert fallback_legacy_version(protocol_version_2026_07_28, ['2025-06-18', '2025-11-25',
+		protocol_version_2026_07_28]) == '2025-11-25'
+	assert fallback_legacy_version(protocol_version_2026_07_28, [protocol_version_2026_07_28]) == ''
+}
+
+fn test_modern_only_http_has_no_legacy_surface() {
+	mut server := new_modern_only_server()
+	for method in [http.Method.get, .delete] {
+		for session in ['', 'abc'] {
+			mut header := http.new_header(key: .accept, value: 'text/event-stream')
+			if session != '' {
+				header.set_custom(mcp_session_id_header, session) or {}
+			}
+			response := server.handle_http_request(http.Request{
+				method: method
+				url:    '/mcp'
+				header: header
+			})
+			assert response.status_code == 405
+			assert response.header.get(.allow) or { '' } == 'POST'
+		}
+	}
+
+	// A header-less POST, `initialize` included, fails the 2026-07-28 header
+	// validation and names the supported versions; no session is minted.
+	for body in [initialize_request(1, protocol_version_2025_11_25),
+		new_request(2, 'tools/list', empty).encode()] {
+		response := server.handle_http_request(http.Request{
+			method: .post
+			url:    '/mcp'
+			data:   body
+			header: build_stateless_header('', '', '')
+		})
+		assert response.status_code == 400
+		assert response.header.get_custom(mcp_session_id_header) or { '' } == ''
+		err := decode_response(response.body)!.error
+		assert err.code == header_mismatch.code
+		assert_names_supported_versions(err)
+	}
+	rlock server.state {
+		assert server.state.sessions.len == 0
+	}
+
+	// A valid 2026-07-28 request is served, and its `MCP-Session-Id` neither
+	// echoed nor looked up.
+	mut header := stateless_http_header('tools/list', '')
+	header.set_custom(mcp_session_id_header, 'stale')!
+	response := server.handle_http_request(http.Request{
+		method: .post
+		url:    '/mcp'
+		data:   stateless_request(3, 'tools/list', '', '', '')
+		header: header
+	})
+	assert response.status_code == 200
+	assert response.header.get_custom(mcp_session_id_header) or { '' } == ''
+	assert decode_response(response.body)!.error.code == 0
+}
+
+fn test_modern_only_stdio_rejects_requests_without_meta() {
+	mut server := new_modern_only_server()
+	for raw in [new_request(1, 'tools/list', empty).encode(),
+		initialize_request(2, protocol_version_2025_11_25)] {
+		dispatch := server.dispatch_message(raw, stdio_session_id, .stdio)!
+		err := decode_response(dispatch.response)!.error
+		assert err.code == invalid_params.code
+		assert_names_supported_versions(err)
+	}
+	assert !server.session_exists(stdio_session_id)
+
+	// There is no handshake to confirm, so -32002 never comes up.
+	mut code := 0
+	server.dispatch_message('{"jsonrpc":"2.0","method":"notifications/initialized"}',
+		stdio_session_id, .stdio) or { code = normalize_response_error(err).code }
+	assert code == method_not_found.code
+
+	dispatch := server.dispatch_message(stateless_request(3, 'tools/list', '', '', ''),
+		stdio_session_id, .stdio)!
+	assert decode_response(dispatch.response)!.error.code == 0
+}
+
+// stateless_line is a 2026-07-28 stdio request line whose `_meta` also holds
+// `extra_meta`, a list of JSON members.
+fn stateless_line(id string, method string, params string, extra_meta string) string {
+	mut meta := '"${meta_protocol_version_key}":"${protocol_version_2026_07_28}","${meta_client_capabilities_key}":{}'
+	if extra_meta != '' {
+		meta += ',' + extra_meta
+	}
+	sep := if params == '' { '' } else { ',' }
+	return '{"jsonrpc":"2.0","id":${id},"method":"${method}","params":{${params}${sep}"_meta":{${meta}}}}\n'
+}
+
+fn test_context_log_reaches_only_its_own_request() {
+	mut server_value := new_server(name: 'scoped-log', version: '1', enable_logging: true)
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'work' }, fn (ctx Context, _ string) !ToolResult {
+		ctx.log(.debug, 'work', '"below the level"')
+		ctx.log(.error, 'work', '"own"')
+		// the server-wide broadcast has no request: it reaches no 2026-07-28 request
+		mut handler_server := ctx.server
+		handler_server.notify_log(.error, 'work', '"broadcast"')
+		return tool_text_result('ok')
+	})!
+	// a concurrent 2026-07-28 request that asked for every log
+	server.store_session(Session{
+		id:            'stateless-other'
+		ephemeral:     true
+		initialized:   true
+		log_level_set: true
+	})
+
+	logged := server.dispatch_message(stateless_request(1, 'tools/call', 'work', 'warning', ''),
+		stdio_session_id, .stdio)!
+	assert decode_response(logged.response)!.error.code == 0
+	assert logged.events.len == 1
+	assert logged.events[0].body.contains('"data":"own"')
+	assert server.drain_session_notifications('stateless-other').len == 0
+
+	silent := server.dispatch_message(stateless_request(2, 'tools/call', 'work', '', ''),
+		stdio_session_id, .stdio)!
+	assert decode_response(silent.response)!.error.code == 0
+	assert silent.events.len == 0
+	assert server.drain_session_notifications('stateless-other').len == 0
+}
+
+fn test_context_log_follows_the_legacy_session_level() {
+	mut server := new_server(name: 'legacy-log', version: '1', enable_logging: true)
+	server.add_tool(Tool{ name: 'work' }, fn (ctx Context, _ string) !ToolResult {
+		ctx.log(.debug, 'work', '"low"')
+		ctx.log(.error, 'work', '"high"')
+		return tool_text_result('ok')
+	})!
+	initialize_stdio_session(mut server)!
+	server.dispatch_message(new_request(2, 'logging/setLevel', SetLevelParams{
+		level: 'warning'
+	}).encode(), stdio_session_id, .stdio)!
+	server.dispatch_message('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"work","arguments":{}}}',
+		stdio_session_id, .stdio)!
+	queue := server.drain_session_notifications(stdio_session_id)
+	assert queue.len == 1
+	assert queue[0].contains('"data":"high"')
+}
+
+fn test_stdio_2026_request_notifications_precede_its_response() {
+	mut server_value := new_server(name: 'stdio-notes', version: '1', enable_logging: true)
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'work' }, fn (ctx Context, _ string) !ToolResult {
+		ctx.notify_progress(1, 2, 'half')
+		ctx.log(.info, 'work', '"hello"')
+		return tool_text_result('done')
+	})!
+	lines := chan string{cap: 1}
+	lines <- stateless_line('1', 'tools/call', '"name":"work","arguments":{}',
+		'"progressToken":"p1","${meta_log_level_key}":"debug"')
+	lines.close()
+	mut capture := &StdioCapture{}
+	serve_stdio_lines(mut server, lines, mut capture)
+
+	replies := capture.output.split_into_lines()
+	assert replies.len == 3, capture.output
+	assert replies[0].contains('"method":"notifications/progress"')
+	assert replies[0].contains('"progressToken":"p1"')
+	assert replies[1].contains('"method":"notifications/message"')
+	assert replies[1].contains('"data":"hello"')
+	assert decode_response(replies[2])!.id == '1'
+}
+
+fn test_stdio_cancellation_reaches_the_running_request() {
+	for modern in [true, false] {
+		started := chan bool{cap: 1}
+		saw := chan bool{cap: 1}
+		mut server_value := new_server(name: 'stdio-cancel', version: '1', enable_logging: true)
+		mut server := &server_value
+		server.add_tool(Tool{ name: 'slow' }, fn [started, saw] (ctx Context, _ string) !ToolResult {
+			started <- true
+			watch := time.new_stopwatch()
+			for !ctx.is_cancelled() && watch.elapsed() < 3 * time.second {
+				time.sleep(5 * time.millisecond)
+			}
+			saw <- ctx.is_cancelled()
+			// nothing more may be sent for a cancelled request
+			ctx.notify_progress(2, 0, 'after cancel')
+			ctx.log(.error, 'slow', '"after cancel"')
+			return tool_text_result('done')
+		})!
+		lines := chan string{cap: 4}
+		mut capture := &StdioCapture{}
+		transport := spawn serve_stdio_lines(mut server, lines, mut capture)
+		mut next_line := ''
+		if modern {
+			lines <- stateless_line('1', 'tools/call', '"name":"slow","arguments":{}',
+				'"progressToken":"p1","${meta_log_level_key}":"debug"')
+			next_line = stateless_line('2', 'tools/list', '', '')
+		} else {
+			lines <- initialize_request(9, protocol_version_2025_11_25) + '\n'
+			capture.wait_for('"id":9') or { assert false, 'no answer to initialize' }
+			lines <- '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+			lines <- '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow","arguments":{},"_meta":{"progressToken":"p1"}}}\n'
+			next_line = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+		}
+		select {
+			_ := <-started {
+			}
+			2 * time.second {
+				assert false, 'slow did not start'
+			}
+		}
+		lines <- '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}\n'
+		mut observed := false
+		select {
+			observed = <-saw {
+			}
+			4 * time.second {
+				assert false, 'slow did not return'
+			}
+		}
+		assert observed
+		lines <- next_line
+		capture.wait_for('"id":2') or { assert false, 'no answer to the next request' }
+		lines.close()
+		transport.wait()
+		for line in capture.output.split_into_lines() {
+			assert !line.contains('after cancel'), line
+			if envelope := decode_envelope(line) {
+				assert envelope.id != '1', line
+			}
+		}
+	}
+}
+
+fn test_stdio_late_cancel_spares_a_request_reusing_the_id() {
+	release := chan bool{cap: 1}
+	mut server_value := new_server(name: 'stdio-late-cancel', version: '1')
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'touch' }, fn (_ Context, _ string) !ToolResult {
+		return tool_text_result('touched')
+	})!
+	server.add_tool(Tool{ name: 'slow' }, fn [release] (_ Context, _ string) !ToolResult {
+		_ := <-release
+		return tool_text_result('slow done')
+	})!
+	lines := chan string{cap: 8}
+	mut capture := &StdioCapture{}
+	transport := spawn serve_stdio_lines(mut server, lines, mut capture)
+	lines <- stateless_line('1', 'tools/call', '"name":"touch","arguments":{}', '')
+	capture.wait_for('touched') or { assert false, 'no answer to the first touch' }
+	// The handler thread is busy with `slow` while the read loop reads a late
+	// cancel for 1 and a new request that reuses 1.
+	lines <- stateless_line('7', 'tools/call', '"name":"slow","arguments":{}', '')
+	lines <- '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}\n'
+	lines <- stateless_line('1', 'tools/call', '"name":"touch","arguments":{}', '')
+	watch := time.new_stopwatch()
+	for watch.elapsed() < 2 * time.second {
+		recorded := rlock server.state {
+			'1' in server.state.stdio_requests
+		}
+		if recorded {
+			break
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	release <- true
+	lines.close()
+	// The transport answers what it read before it returns.
+	transport.wait()
+	assert capture.output.contains('slow done'), capture.output
+	assert capture.output.count('touched') == 2, capture.output
+}
+
+fn test_stdio_cancelled_listen_subscription_gets_nothing_more() {
+	mut server_value := new_server(name: 'stdio-listen-cancel', version: '1')
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'touch' }, fn (ctx Context, _ string) !ToolResult {
+		mut handler_server := ctx.server
+		handler_server.notify_tools_list_changed()
+		return tool_text_result('touched')
+	})!
+	lines := chan string{cap: 4}
+	mut capture := &StdioCapture{}
+	transport := spawn serve_stdio_lines(mut server, lines, mut capture)
+	lines <- stateless_line('"sub"', 'subscriptions/listen', '"notifications":{"toolsListChanged":true}',
+		'')
+	capture.wait_for(listen_acknowledged_method) or { assert false, 'no acknowledgement' }
+	lines <- '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"sub"}}\n'
+	lines <- stateless_line('2', 'tools/call', '"name":"touch","arguments":{}', '')
+	capture.wait_for('"id":2') or { assert false, 'no answer to touch' }
+	lines.close()
+	transport.wait()
+	assert !capture.output.contains('notifications/tools/list_changed'), capture.output
+	assert !capture.output.contains('notifications/cancelled'), capture.output
+}
+
+fn test_stdio_listen_cancelled_right_after_it_opens_gets_nothing_more() {
+	// The cancel follows the listen line at once, so the read loop may apply it
+	// while the handler thread is opening the subscription.
+	for _ in 0 .. 20 {
+		mut server_value := new_server(name: 'stdio-listen-race', version: '1')
+		mut server := &server_value
+		server.add_tool(Tool{ name: 'touch' }, fn (ctx Context, _ string) !ToolResult {
+			mut handler_server := ctx.server
+			handler_server.notify_tools_list_changed()
+			return tool_text_result('touched')
+		})!
+		lines := chan string{cap: 4}
+		mut capture := &StdioCapture{}
+		transport := spawn serve_stdio_lines(mut server, lines, mut capture)
+		lines <- stateless_line('"sub"', 'subscriptions/listen',
+			'"notifications":{"toolsListChanged":true}', '')
+		lines <- '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"sub"}}\n'
+		lines <- stateless_line('2', 'tools/call', '"name":"touch","arguments":{}', '')
+		capture.wait_for('"id":2') or { assert false, 'no answer to touch' }
+		lines.close()
+		transport.wait()
+		assert !capture.output.contains('notifications/tools/list_changed'), capture.output
+		assert !capture.output.contains('notifications/cancelled'), capture.output
+		assert rlock server.state {
+			server.state.listen_subscriptions.len == 0
+		}
+	}
+}
+
+fn test_stdio_listen_cancelled_before_it_registers_is_not_opened() {
+	mut server := new_server(name: 'stdio-listen-cancelled', version: '1')
+	server.add_tool(Tool{ name: 'shout' }, noop_tool_handler)!
+	lock server.state {
+		server.state.stdio_requests['"sub"'] = true
+	}
+	dispatch := server.dispatch_message(stateless_line('"sub"', 'subscriptions/listen',
+		'"notifications":{"toolsListChanged":true}', ''), stdio_session_id, .stdio)!
+	assert !dispatch.has_response
+	assert server.drain_session_notifications(stdio_session_id).len == 0
+	server.add_tool(Tool{ name: 'whisper' }, noop_tool_handler)!
+	assert server.drain_session_notifications(stdio_session_id).len == 0
+	assert server.terminate_listen_subscriptions().len == 0
+}
+
+fn test_stdio_request_notifications_stop_once_a_cancel_is_applied() {
+	mut server := new_server(name: 'stdio-cancel-window', version: '1', enable_logging: true)
+	initialize_stdio_session(mut server)!
+	mut capture := &StdioCapture{}
+	server.set_stdio_output(&StdioOutput{
+		writer: capture
+	})
+	defer {
+		server.set_stdio_output(unsafe { nil })
+	}
+	lock server.state {
+		server.state.stdio_requests['1'] = false
+		server.state.stdio_requests['2'] = false
+	}
+	server.cancel_stdio_request('1')
+	// What a handler sends after its cancel check, once the read loop applied
+	// the cancel, is dropped; another request is unaffected.
+	server.notify_progress_for(stdio_session_id, '1', '"p1"', 1, 0, 'late')
+	server.queue_log(stdio_session_id, '1', .error, 'work', '"late"')
+	assert capture.output == ''
+	server.notify_progress_for(stdio_session_id, '2', '"p2"', 1, 0, 'live')
+	server.queue_log(stdio_session_id, '2', .error, 'work', '"live"')
+	lines := capture.output.split_into_lines()
+	assert lines.len == 2, capture.output
+	assert lines[0].contains('"progressToken":"p2"')
+	assert lines[1].contains('"data":"live"')
+	assert server.drain_session_notifications(stdio_session_id).len == 0
+}
+
+fn test_stdio_cancel_applied_before_the_answer_is_written_drops_it() {
+	release := chan bool{cap: 1}
+	mut server_value := new_server(name: 'stdio-cancel-answer', version: '1')
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'gate' }, fn [release] (_ Context, _ string) !ToolResult {
+		_ := <-release
+		return tool_text_result('done')
+	})!
+	lines := chan string{cap: 4}
+	mut capture := &StdioCapture{}
+	transport := spawn serve_stdio_lines(mut server, lines, mut capture)
+	lines <- stateless_line('1', 'tools/call', '"name":"gate","arguments":{}', '')
+	watch := time.new_stopwatch()
+	for !server.is_stdio_running() || !server.is_stdio_request_in_flight('1') {
+		assert watch.elapsed() < 2 * time.second, 'request 1 was not read'
+		time.sleep(time.millisecond)
+	}
+	// The read loop applies a cancel under the output lock: hold it while the
+	// handler returns, and apply the cancel as cancel_stdio_request does once
+	// the handler waits for the lock to write its answer.
+	mut output := server.lock_stdio_output()
+	release <- true
+	time.sleep(100 * time.millisecond)
+	lock server.state {
+		if '1' in server.state.stdio_requests {
+			server.state.stdio_requests['1'] = true
+		}
+	}
+	output.mutex.unlock()
+	lines <- stateless_line('2', 'tools/list', '', '')
+	capture.wait_for('"id":2') or { assert false, 'no answer to the next request' }
+	lines.close()
+	transport.wait()
+	for line in capture.output.split_into_lines() {
+		if envelope := decode_envelope(line) {
+			assert envelope.id != '1', line
+		}
+	}
+}
+
+// is_stdio_request_in_flight reports whether the read loop recorded stdio
+// request `request_id` and its handler has not finished it.
+fn (s &Server) is_stdio_request_in_flight(request_id string) bool {
+	rlock s.state {
+		return request_id in s.state.stdio_requests
+	}
+	return false
+}
+
+fn test_server_requests_fail_at_once_on_a_2026_request() {
+	mut server := new_server(name: 'no-legacy-requests', version: '1')
+	server.add_tool(Tool{ name: 'ask' }, fn (ctx Context, _ string) !ToolResult {
+		mut errors := []string{}
+		ctx.list_roots(5 * time.second) or { errors << err.msg() }
+		mut handler_server := ctx.server
+		handler_server.sample(ctx.session_id, CreateMessageParams{}, 5 * time.second) or {
+			errors << err.msg()
+		}
+		handler_server.elicit(ctx.session_id, ElicitParams{}, 5 * time.second) or {
+			errors << err.msg()
+		}
+		return tool_text_result(errors.join('\n'))
+	})!
+	watch := time.new_stopwatch()
+	dispatch := server.dispatch_message(stateless_request(1, 'tools/call', 'ask', '', ''),
+		stdio_session_id, .stdio)!
+	assert watch.elapsed() < 2 * time.second
+	// nothing was queued for the client
+	assert dispatch.events.len == 0
+	response := decode_response(dispatch.response)!
+	for method in ['roots/list', 'sampling/createMessage', 'elicitation/create'] {
+		assert response.result.contains('cannot send `${method}`'), response.result
+	}
+	assert response.result.contains('require_roots')
+}
+
+fn test_handle_http_request_buffers_a_streamed_answer() {
+	mut server := new_stateless_test_server()!
+	server.add_tool(Tool{ name: 'slow' }, fn (ctx Context, _ string) !ToolResult {
+		ctx.notify_progress(1, 2, 'half')
+		time.sleep(200 * time.millisecond)
+		return tool_text_result('done')
+	})!
+	// A host route that only copies `body` must get the whole answer.
+	response := server.handle_http_request(http.Request{
+		method: .post
+		url:    '/mcp'
+		data:   progress_request('slow')
+		header: stateless_http_header('tools/call', 'slow')
+	})
+	assert isnil(response.stream)
+	assert response.status_code == 200
+	assert response.header.get(.content_type)?.starts_with(event_stream_content_type)
+	messages := parse_sse_messages(response.body)!
+	assert messages.len == 2
+	assert decode_notification(messages[0])!.method == 'notifications/progress'
+	assert messages[1].contains('"text":"done"')
+}
+
+fn test_handle_http_request_answers_a_listen_with_a_finite_stream() {
+	mut server := new_stateless_test_server()!
+	response := server.handle_http_request(http.Request{
+		method: .post
+		url:    '/mcp'
+		data:   listen_request(4, true, false, false, [])
+		header: stateless_http_header('subscriptions/listen', '')
+	})
+	assert isnil(response.stream)
+	messages := parse_sse_messages(response.body)!
+	assert messages.len == 2
+	assert decode_notification(messages[0])!.method == listen_acknowledged_method
+	assert decode_response(messages[1])!.id == '4'
+	// Nothing is left open, so nothing keeps collecting notifications.
+	assert server.sse_listener_count() == 0
+	rlock server.state {
+		assert server.state.sse_streams.len == 0
+	}
+}
+
+fn test_close_drops_a_listen_stream_whose_writer_never_ran() {
+	mut server := new_stateless_test_server()!
+	mut handler := server.http_handler()
+	response := handler.handle(http.Request{
+		method: .post
+		url:    '/mcp'
+		data:   listen_request(5, true, false, false, [])
+		header: stateless_http_header('subscriptions/listen', '')
+	})
+	assert !isnil(response.stream)
+	assert wait_for_sse_listeners(server, 1)
+	// The host never writes the stream; closing the server must still drop it.
+	server.close()
+	mut dropped := false
+	for _ in 0 .. 200 {
+		rlock server.state {
+			dropped = server.state.sse_streams.len == 0
+		}
+		if dropped {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert dropped
+}
+
+fn test_sse_listen_slots_are_never_overcommitted() {
+	mut server_value := new_server(name: 'slots', version: '1.0.0')
+	mut server := &server_value
+	server.max_sse_listeners = 3
+	mut threads := []thread bool{}
+	for _ in 0 .. 16 {
+		threads << spawn server.reserve_sse_listen()
+	}
+	granted := threads.wait()
+	assert granted.filter(it).len == 3
+	mut stream := &SseStream{
+		reserved: true
+	}
+	server.release_sse_listen(mut stream)
+	assert !stream.reserved
+	assert server.reserve_sse_listen()
+	assert !server.reserve_sse_listen()
+}
+
+fn test_http_listen_slot_is_given_back_when_the_stream_ends() {
+	mut server_value := new_server(name: 'capped', version: '1.0.0', http_workers: 2)
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'shout' }, noop_tool_handler)!
+	spawn server.serve_http('127.0.0.1:0')
+	server.wait_till_running(http_test_startup)!
+	url := 'http://${server.http_server.addr}/mcp'
+	header := stateless_http_header('subscriptions/listen', '')
+	for id in 1 .. 3 {
+		// With one slot, the second listen only opens if the first gave it back.
+		listen := spawn post_listen(url, listen_request(id, true, false, false, []), header)
+		assert wait_for_sse_listeners(server, 1)
+		server.end_sse_listeners()
+		ended := listen.wait()!
+		assert ended.status_code == 200
+		assert wait_for_sse_listeners(server, 0)
+	}
+	mut slots := -1
+	for _ in 0 .. 200 {
+		rlock server.state {
+			slots = server.state.sse_listen_slots
+		}
+		if slots == 0 {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	assert slots == 0
+	server.close()
+}
+
+fn test_http_2025_progress_post_carries_only_its_own_notifications() {
+	mut server_value := new_server(name: 'own-progress', version: '0.0.1')
+	mut server := &server_value
+	server.add_tool(Tool{ name: 'steps' }, fn (ctx Context, _ string) !ToolResult {
+		ctx.notify_progress(1, 1, '')
+		return tool_text_result('done')
+	})!
+	server_thread := spawn server.serve_http('127.0.0.1:0')
+	server.wait_till_running(http_test_startup)!
+	url := 'http://${server.http_server.addr}/mcp'
+	session_id, mut header := http_initialize(url)!
+	header.set_custom(mcp_session_id_header, session_id)!
+	http.fetch(
+		method: .post
+		url:    url
+		data:   new_notification('notifications/initialized', empty).encode()
+		header: header
+	)!
+	server.notify_tools_list_changed()
+	response := http.fetch(
+		method: .post
+		url:    url
+		data:   Request{
+			id:     '3'
+			method: 'tools/call'
+			params: '{"name":"steps","_meta":{"progressToken":"p"}}'
+		}.encode()
+		header: header
+	)!
+	assert response.header.get(.content_type)?.starts_with(event_stream_content_type)
+	messages := parse_sse_messages(response.body)!
+	assert messages.len == 2
+	assert decode_notification(messages[0])!.params.contains('"progressToken":"p"')
+	assert decode_response(messages[1])!.id == '3'
+	// The unrelated notification waits for the GET stream.
+	mut get_header := header
+	get_header.set(.accept, event_stream_content_type)
+	polled := http.fetch(method: .get, url: url, header: get_header)!
+	pending := parse_sse_messages(polled.body)!
+	assert pending.len == 1
+	assert decode_notification(pending[0])!.method == 'notifications/tools/list_changed'
+	server.close()
+	server_thread.wait() or {}
+}
+
+fn test_empty_stateless_result_remains_a_json_object() {
+	server := new_server(name: 'test-server', version: '1.0.0')
+	for empty_result in ['{}', '{  }'] {
+		response := server.apply_stateless_result_fields(Request{ method: 'ping' }, Response{
+			id:     '1'
+			result: empty_result
+		})
+		assert !response.result.contains(',,')
+		fields := json.decode_standard[map[string]json.Any](response.result)!
+		assert fields['resultType']!.str() == 'complete'
+		assert '_meta' in fields
+	}
 }

@@ -53,3 +53,42 @@ fn test_recursive_sumtype_actual_cycle_stops() {
 	assert text.len < 1000, text
 	assert text.contains("name: 'left'"), text
 }
+
+type Item = []Item | int
+
+fn (item Item) str() string {
+	return match item {
+		int { item.str() }
+		[]Item { '[' + item.map(it.str()).join(',') + ']' }
+	}
+}
+
+fn test_sumtype_array_map_string() {
+	item := Item([Item(1), Item([Item(2), Item(3)])])
+	assert item.str() == '[1,[2,3]]'
+	match item {
+		[]Item {
+			assert item.map('x').join(',') == 'x,x'
+			assert item.map(fn (value Item) string { return value.str() }).join(';') == '1;[2,3]'
+		}
+		else {
+			assert false
+		}
+	}
+}
+
+type SumList = int | []SumList
+
+fn test_recursive_sumtype_array_distinct_elements() {
+	leaf := SumList([SumList(1), SumList(2)])
+	assert leaf.str() == 'SumList([SumList(1), SumList(2)])'
+	tree := SumList([leaf, leaf])
+	assert '${tree}' == 'SumList([${leaf}, ${leaf}])'
+}
+
+fn test_recursive_sumtype_array_cycle() {
+	mut items := [SumList(1), SumList(2)]
+	items[1] = SumList(items[..])
+	tree := SumList(items)
+	assert tree.str().contains('<circular>')
+}

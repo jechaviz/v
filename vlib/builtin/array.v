@@ -35,6 +35,12 @@ pub enum ArrayFlags {
 // public ArrayFlags members must leave it unused; it fits the flags' u32 storage.
 const array_flag_retained_aligned_fixed = unsafe { ArrayFlags(u32(1) << 31) }
 
+// Bit 30 is reserved too. It marks, together with `.is_slice`, the result of slicing
+// a fixed array: the elements still belong to the fixed array, so automatic drops
+// treat the result as any other slice, but its buffer is a private copy, which
+// `free()` releases.
+const array_flag_fixed_slice_copy = unsafe { ArrayFlags(u32(1) << 30) }
+
 @[_packed]
 struct ArrayDataHeader {
 mut:
@@ -51,21 +57,82 @@ fn array_data_header_size() int {
 	return 16
 }
 
+// ArrayGrowLink chains the buffers that an array outgrew under -autofree without a
+// garbage collector. ensure_cap cannot free an outgrown buffer at once, because
+// copies of the array header (function arguments, borrowed locals, boxed values)
+// may still read it. The new buffer keeps the old one in its chain instead, and
+// array.free() frees the chain together with the buffer. The outgrown buffers so
+// live exactly as long as the current buffer would have without the growth.
+// The link sits right before the ArrayDataHeader, which keeps its layout.
+@[_packed]
+struct ArrayGrowLink {
+mut:
+	prev_allocation voidptr
+	prev_link       &ArrayGrowLink = unsafe { nil }
+	// superseded is set once a newer buffer holds this one in its chain, so that
+	// only the first header copy that grows the buffer takes it over.
+	superseded bool
+}
+
+// array_grow_links_enabled reports whether managed buffers carry an ArrayGrowLink.
+@[inline]
+fn array_grow_links_enabled() bool {
+	$if autofree ? {
+		$if gcboehm ? {
+			return false
+		} $else $if vgc ? {
+			return false
+		} $else $if prealloc {
+			return false
+		} $else {
+			return true
+		}
+	}
+	return false
+}
+
+// array_grow_link_size is the space reserved for an ArrayGrowLink, a multiple of 16
+// so that the header and the data stay aligned.
+@[inline]
+fn array_grow_link_size() int {
+	return if array_grow_links_enabled() { 32 } else { 0 }
+}
+
+@[inline; unsafe]
+fn array_grow_link(header &ArrayDataHeader) &ArrayGrowLink {
+	return unsafe { &ArrayGrowLink(&u8(header) - array_grow_link_size()) }
+}
+
+@[inline; unsafe]
+fn init_array_grow_link(header &ArrayDataHeader) {
+	if array_grow_links_enabled() {
+		unsafe {
+			link := array_grow_link(header)
+			link.prev_allocation = nil
+			link.prev_link = nil
+			link.superseded = false
+		}
+	}
+}
+
 @[inline]
 fn array_data_allocation_size(total_size u64) u64 {
-	return u64(array_data_header_size()) + 15 + __at_least_one(total_size)
+	return u64(array_data_header_size()) + u64(array_grow_link_size()) + 15 +
+		__at_least_one(total_size)
 }
 
 @[inline]
 fn init_array_data(raw voidptr) voidptr {
 	// At most 15 bytes of padding keep both the header and element storage aligned.
-	padding := (16 - (uint(raw) + uint(array_data_header_size())) % 16) % 16
+	prefix := array_data_header_size() + array_grow_link_size()
+	padding := (16 - (uint(raw) + uint(prefix)) % 16) % 16
 	unsafe {
-		data := &u8(raw) + array_data_header_size() + padding
+		data := &u8(raw) + prefix + padding
 		header := &ArrayDataHeader(data - array_data_header_size())
 		header.allocation = raw
 		header.has_slices = false
 		header.retained_fixed_views = false
+		init_array_grow_link(header)
 		return data
 	}
 }
@@ -97,6 +164,11 @@ fn (a &array) alloc_array_data_like(total_size u64) voidptr {
 		if a.uses_noscan_data() {
 			return alloc_array_data_noscan(total_size)
 		}
+	} $else $if vgc ? {
+		if a.uses_noscan_data() {
+			raw := vcalloc_noscan(array_data_allocation_size(total_size))
+			return init_array_data(raw)
+		}
 	}
 	return alloc_array_data(total_size)
 }
@@ -110,6 +182,11 @@ fn (a &array) alloc_array_data_like_uninit(total_size u64) voidptr {
 	$if gcboehm_opt ? {
 		if a.uses_noscan_data() {
 			return alloc_array_data_noscan_uninit(total_size)
+		}
+	} $else $if vgc ? {
+		if a.uses_noscan_data() {
+			raw := unsafe { malloc_noscan_uninit(array_data_allocation_size(total_size)) }
+			return init_array_data(raw)
 		}
 	}
 	return alloc_array_data_uninit(total_size)
@@ -184,6 +261,26 @@ fn (mut a array) mark_aligned_fixed_array_buffer() {
 	unsafe { a.flags.set(.nofree | array_flag_retained_aligned_fixed) }
 }
 
+// own_grown_buffers lets ensure_cap free each buffer that `a` outgrows. -autofree
+// calls it for a local array that it proved is never copied, sliced or borrowed.
+// A garbage collector already reclaims those buffers, so it changes nothing then.
+@[inline]
+fn (mut a array) own_grown_buffers() {
+	$if gcboehm ? {
+		return
+	} $else $if vgc ? {
+		return
+	} $else {
+		unsafe { a.flags.set(.noslices) }
+	}
+}
+
+// share_grown_buffers undoes own_grown_buffers before the array is returned.
+@[inline]
+fn (mut a array) share_grown_buffers() {
+	unsafe { a.flags.clear(.noslices) }
+}
+
 @[inline]
 fn (mut a array) set_managed_flags(is_slice bool) {
 	unsafe {
@@ -195,7 +292,7 @@ fn (mut a array) set_managed_flags(is_slice bool) {
 		if is_slice {
 			a.flags.set(.is_slice)
 		} else {
-			a.flags.clear(.is_slice)
+			a.flags.clear(.is_slice | array_flag_fixed_slice_copy)
 		}
 	}
 }
@@ -404,6 +501,63 @@ fn new_array_from_c_array(len int, cap int, elm_size int, c_array voidptr) array
 	return arr
 }
 
+// Private function, used by V (`fixed[start..end]`): a slice whose buffer is a
+// private shallow copy of the selected elements of a C array. `free()` releases
+// that buffer, unlike the one of a slice of a temporary copy (#35421).
+fn new_array_from_c_array_range(len int, elem_size int, c_array voidptr, start int, _end int, alignment uint) array {
+	end := if _end == max_i64 || _end == max_i32 { len } else { _end }
+	$if !no_bounds_checking {
+		if start > end {
+			panic('array.slice: invalid slice index (start>end):' + impl_i64_to_string(i64(start)) +
+				', ' + impl_i64_to_string(end))
+		}
+		if end > len {
+			panic('array.slice: slice bounds out of range (' + impl_i64_to_string(end) + ' >= ' +
+				impl_i64_to_string(len) + ')')
+		}
+		if start < 0 {
+			panic('array.slice: slice bounds out of range (start<0):' + impl_i64_to_string(start))
+		}
+	}
+	selected := end - start
+	data := unsafe { &u8(c_array) + u64(start) * u64(elem_size) }
+	mut res := if alignment > 16 {
+		new_array_from_c_array_aligned(selected, selected, elem_size, data, alignment)
+	} else {
+		new_array_from_c_array(selected, selected, elem_size, data)
+	}
+	unsafe { res.flags.set(.is_slice | array_flag_fixed_slice_copy) }
+	return res
+}
+
+// Private function, used by V (`fixed#[start..end]`): the clamped form of
+// new_array_from_c_array_range, matching `slice_ni` (#35421).
+fn new_array_from_c_array_range_ni(len int, elem_size int, c_array voidptr, _start int, _end int, alignment uint) array {
+	mut end := _end
+	mut start := _start
+	if start < 0 {
+		start = len + start
+		if start < 0 {
+			start = 0
+		}
+	}
+	if end < 0 {
+		end = len + end
+		if end < 0 {
+			end = 0
+		}
+	}
+	if end >= len {
+		end = len
+	}
+	if start >= len || start > end {
+		return array{
+			element_size: elem_size
+		}
+	}
+	return new_array_from_c_array_range(len, elem_size, c_array, start, end, alignment)
+}
+
 // Private function, used by V (`merged := [...base, 4, 5]`).
 // `base` is already an independent (typed/deep) clone produced by the caller
 // (cgen emits `array_clone_static_to_depth(base, depth)`), so this helper just
@@ -458,18 +612,31 @@ pub fn (mut a array) ensure_cap(required int) {
 	new_data := a.alloc_array_data_like_uninit(new_size)
 	if a.data != unsafe { nil } {
 		unsafe { vmemcpy(new_data, a.data, u64(a.len) * u64(a.element_size)) }
-		// TODO: the old data may be leaked when no GC is used (ref-counting?)
-		if a.flags.has(.noslices) && !a.flags.has(.is_slice) && !a.buffer_has_slices() {
+		// Without a GC the old data leaks unless the array is `.noslices` (-autofree
+		// sets that on local arrays that it proved unshared, see own_grown_buffers),
+		// or -autofree chains it to the new buffer (see ArrayGrowLink).
+		if a.flags.has(.noslices) && !a.flags.has(.is_slice) && !a.flags.has(.nofree)
+			&& !a.buffer_has_slices() {
 			unsafe {
 				$if prealloc {
 					prealloc_discard_pages(a.data, uint(a.cap) * uint(a.element_size))
 				}
 				if a.flags.has(.managed) {
-					free_unaliased(a.data_header().allocation)
+					header := a.data_header()
+					if array_grow_links_enabled() {
+						// The new buffer takes over the chain of the freed one.
+						old_link := array_grow_link(header)
+						new_link := array_grow_link(&ArrayDataHeader(&u8(new_data) - array_data_header_size()))
+						new_link.prev_allocation = old_link.prev_allocation
+						new_link.prev_link = old_link.prev_link
+					}
+					free_unaliased(header.allocation)
 				} else {
 					free_unaliased(a.data)
 				}
 			}
+		} else if array_grow_links_enabled() {
+			a.chain_outgrown_buffer(new_data)
 		}
 	}
 	a.data = new_data
@@ -483,6 +650,51 @@ pub fn (mut a array) ensure_cap(required int) {
 		}
 	}
 	a.set_managed_flags(false)
+}
+
+// chain_outgrown_buffer adds the current buffer of `a` to the chain of `new_data`,
+// which replaces it. Slices do not own their buffer, a `.nofree` buffer is never
+// freed, and a buffer with retained element references must outlive its owner,
+// so their buffers are left alone, as is a buffer that a header copy already grew.
+fn (a &array) chain_outgrown_buffer(new_data voidptr) {
+	if !a.flags.has(.managed) || a.flags.has(.is_slice) || a.flags.has(.nofree)
+		|| a.flags.has(array_flag_retained_aligned_fixed) {
+		return
+	}
+	unsafe {
+		old_header := a.data_header()
+		if old_header == nil || old_header.retained_fixed_views {
+			return
+		}
+		old_link := array_grow_link(old_header)
+		if old_link.superseded {
+			return
+		}
+		old_link.superseded = true
+		new_link := array_grow_link(&ArrayDataHeader(&u8(new_data) - array_data_header_size()))
+		new_link.prev_allocation = old_header.allocation
+		new_link.prev_link = old_link
+	}
+}
+
+// free_outgrown_buffers frees the buffers chained to the buffer of `header`.
+@[unsafe]
+fn free_outgrown_buffers(header &ArrayDataHeader) {
+	unsafe {
+		link := array_grow_link(header)
+		mut allocation := link.prev_allocation
+		mut prev := link.prev_link
+		link.prev_allocation = nil
+		link.prev_link = nil
+		for allocation != nil {
+			// The link lives inside the allocation: read it before freeing.
+			next_allocation := prev.prev_allocation
+			next := prev.prev_link
+			free(allocation)
+			allocation = next_allocation
+			prev = next
+		}
+	}
 }
 
 // repeat returns a new array with the given array elements repeated given times.
@@ -593,6 +805,22 @@ pub fn (mut a array) insert(i int, val voidptr) {
 		a.set_unsafe(i, val)
 	}
 	a.len++
+}
+
+// try_insert inserts `val` at index `i`, but only when the array already has
+// spare capacity. It never allocates: it returns false and leaves the array
+// unchanged when `i` is out of range, when `a.len == a.cap`, or when the array
+// is a slice sharing its spare capacity with another array.
+pub fn (mut a array) try_insert(i int, val voidptr) bool {
+	if i < 0 || i > a.len || a.len >= a.cap || a.flags.has(.is_slice) {
+		return false
+	}
+	unsafe {
+		vmemmove(a.get_unsafe(i + 1), a.get_unsafe(i), u64(a.len - i) * u64(a.element_size))
+		a.set_unsafe(i, val)
+	}
+	a.len++
+	return true
 }
 
 // insert_many is used internally to implement inserting many values
@@ -759,12 +987,15 @@ pub fn (mut a array) reset() {
 	unsafe { vmemset(a.data, 0, a.len * a.element_size) }
 }
 
-// trim trims the array length to `index` without modifying the allocated data.
-// If `index` is greater than `len` nothing will be changed.
+// trim shortens the array to `index` elements. It panics if `index` is negative.
+// If `index` is at least the current length, the array is unchanged.
 // Example: mut a := [1,2,3,4]; a.trim(3); assert a.len == 3
 pub fn (mut a array) trim(index int) {
+	if index < 0 {
+		panic('array.trim: negative length')
+	}
 	if index < a.len {
-		if index >= 0 && a.needs_unique_shrink() {
+		if a.needs_unique_shrink() {
 			a.delete_many(index, a.len - index)
 			return
 		}
@@ -809,6 +1040,10 @@ fn (a array) get(i int) voidptr {
 			panic_n2('array.get: index out of range (i,a.len):', i, a.len)
 		}
 	}
+	$if checked_unsafe ? {
+		return cu_checked_offset(a.data, u64(i) * u64(a.element_size), u64(a.element_size),
+			false)
+	}
 	unsafe {
 		return &u8(a.data) + u64(i) * u64(a.element_size)
 	}
@@ -822,6 +1057,10 @@ $if !v3_backend ? {
 				panic_n2('array.get: index out of range (i,a.len):', i, a.len)
 			}
 		}
+		$if checked_unsafe ? {
+			return cu_checked_offset(a.data, u64(i) * u64(a.element_size), u64(a.element_size),
+				false)
+		}
 		unsafe {
 			return &u8(a.data) + u64(i) * u64(a.element_size)
 		}
@@ -834,6 +1073,9 @@ $if !v3_backend ? {
 				panic('array.get: index out of range (i,a.len): ' + i.str() + ', ' +
 					impl_i64_to_string(a.len))
 			}
+		}
+		$if checked_unsafe ? {
+			return cu_checked_offset(a.data, i * u64(a.element_size), u64(a.element_size), false)
 		}
 		unsafe {
 			return &u8(a.data) + i * u64(a.element_size)
@@ -851,6 +1093,10 @@ fn (a array) get_with_check(i int) voidptr {
 	if i < 0 || i >= a.len {
 		return 0
 	}
+	$if checked_unsafe ? {
+		return cu_checked_offset(a.data, u64(i) * u64(a.element_size), u64(a.element_size),
+			false)
+	}
 	unsafe {
 		return &u8(a.data) + u64(i) * u64(a.element_size)
 	}
@@ -862,6 +1108,10 @@ $if !v3_backend ? {
 		if i < 0 || i >= i64(a.len) {
 			return 0
 		}
+		$if checked_unsafe ? {
+			return cu_checked_offset(a.data, u64(i) * u64(a.element_size), u64(a.element_size),
+				false)
+		}
 		unsafe {
 			return &u8(a.data) + u64(i) * u64(a.element_size)
 		}
@@ -871,6 +1121,9 @@ $if !v3_backend ? {
 	fn (a array) get_with_check_u64(i u64) voidptr {
 		if i >= u64(a.len) {
 			return 0
+		}
+		$if checked_unsafe ? {
+			return cu_checked_offset(a.data, i * u64(a.element_size), u64(a.element_size), false)
 		}
 		unsafe {
 			return &u8(a.data) + i * u64(a.element_size)
@@ -899,6 +1152,10 @@ pub fn (a array) first() voidptr {
 pub fn (a array) last() voidptr {
 	if a.len == 0 {
 		panic('array.last: array is empty')
+	}
+	$if checked_unsafe ? {
+		// The length may be torn: anchor the last element in the allocation.
+		cu_checked_index(a.data, i64(a.len - 1), i64(a.element_size))
 	}
 	unsafe {
 		return &u8(a.data) + u64(a.len - 1) * u64(a.element_size)
@@ -1030,6 +1287,14 @@ fn (a array) slice(start int, _end int) array {
 	}
 	// TODO: integrate reference counting
 	unsafe { a.mark_buffer_has_slices() }
+	$if checked_unsafe ? {
+		// The header length may be torn: anchor both ends of the new view in
+		// the real allocation before deriving its data pointer.
+		if end > start {
+			cu_checked_index(a.data, i64(start), i64(a.element_size))
+			cu_checked_index(a.data, i64(end - 1), i64(a.element_size))
+		}
+	}
 	offset := u64(start) * u64(a.element_size)
 	data := unsafe { &u8(a.data) + offset }
 	l := end - start
@@ -1095,6 +1360,14 @@ fn (a array) slice_ni(_start int, _end int) array {
 		return res
 	}
 
+	$if checked_unsafe ? {
+		// The header length may be torn: anchor both ends of the new view in
+		// the real allocation before deriving its data pointer.
+		if end > start {
+			cu_checked_index(a.data, i64(start), i64(a.element_size))
+			cu_checked_index(a.data, i64(end - 1), i64(a.element_size))
+		}
+	}
 	offset := u64(start) * u64(a.element_size)
 	data := unsafe { &u8(a.data) + offset }
 	l := end - start
@@ -1285,7 +1558,13 @@ fn (mut a array) set(i int, val voidptr) {
 			panic_n2('array.set: index out of range (i,a.len):', i, a.len)
 		}
 	}
-	unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
+	$if checked_unsafe ? {
+		dest := cu_checked_offset(a.data, u64(i) * u64(a.element_size), u64(a.element_size),
+			true)
+		unsafe { vmemcpy(dest, val, a.element_size) }
+	} $else {
+		unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
+	}
 }
 
 // array_sort_move copies `count` elements of `element_size` bytes from index `si`
@@ -1306,7 +1585,13 @@ $if !v3_backend ? {
 				panic_n2('array.set: index out of range (i,a.len):', i, a.len)
 			}
 		}
-		unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
+		$if checked_unsafe ? {
+			dest := cu_checked_offset(a.data, u64(i) * u64(a.element_size),
+				u64(a.element_size), true)
+			unsafe { vmemcpy(dest, val, a.element_size) }
+		} $else {
+			unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
+		}
 	}
 
 	@[markused]
@@ -1317,7 +1602,13 @@ $if !v3_backend ? {
 					impl_i64_to_string(a.len))
 			}
 		}
-		unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * i, val, a.element_size) }
+		$if checked_unsafe ? {
+			dest := cu_checked_offset(a.data, u64(a.element_size) * i, u64(a.element_size),
+				true)
+			unsafe { vmemcpy(dest, val, a.element_size) }
+		} $else {
+			unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * i, val, a.element_size) }
+		}
 	}
 
 	@[markused]
@@ -1406,6 +1697,21 @@ fn (mut a array) push(val voidptr) {
 	a.len++
 }
 
+// try_push appends `val` to the array, but only when it already has spare
+// capacity. It never allocates: it returns false and leaves the array
+// completely unchanged (length and contents) when `a.len == a.cap`, or when the
+// array is a slice sharing its spare capacity with another array.
+pub fn (mut a array) try_push(val voidptr) bool {
+	if a.len < 0 || a.len >= a.cap || a.flags.has(.is_slice) {
+		return false
+	}
+	unsafe {
+		copy_element_to(&u8(a.data) + u64(a.element_size) * u64(a.len), val, a.element_size)
+	}
+	a.len++
+	return true
+}
+
 // push_many implements the functionality for pushing another array.
 // `val` is array.data and user facing usage is `a << [1,2,3]`
 @[unsafe]
@@ -1443,6 +1749,29 @@ pub fn (mut a array) push_many(val voidptr, size int) {
 	a.len = int(new_len)
 }
 
+// push_string_bytes appends the bytes of `s` to the `[]u8` array `a`, like `a << s.bytes()`
+// without the temporary array. The compiler lowers that append to this call.
+fn (mut a array) push_string_bytes(s string) {
+	if s.len == 0 {
+		return
+	}
+	src := uint(s.str)
+	src_end := src + uint(s.len)
+	data := uint(a.data)
+	header := uint(&a)
+	if (src < header + uint(sizeof(array)) && src_end > header)
+		|| (a.data != unsafe { nil } && src < data + uint(a.cap)
+			&& src_end > data - uint(a.offset)) {
+		// Include the prefix kept before data after drop or pop_left in the storage range.
+		// An unsafe string view may overlap that storage or the array header.
+		// Growing or unsharing can mutate either: snapshot the bytes before appending.
+		tmp := s.bytes()
+		a.push_many(tmp.data, tmp.len)
+		return
+	}
+	a.push_many(s.str, s.len)
+}
+
 // reverse_in_place reverses existing array data, modifying original array.
 pub fn (mut a array) reverse_in_place() {
 	if a.len < 2 || a.element_size == 0 {
@@ -1464,7 +1793,7 @@ pub fn (mut a array) reverse_in_place() {
 // reverse returns a new array with the elements of the original array in reverse order.
 pub fn (a array) reverse() array {
 	if a.len < 2 {
-		return a
+		return a.clone()
 	}
 	use_noscan_data := a.uses_noscan_data()
 	mut arr := array{
@@ -1484,17 +1813,20 @@ pub fn (a array) reverse() array {
 @[unsafe]
 pub fn (a &array) free() {
 	$if prealloc {
-		if !a.flags.has(.is_slice) && !a.flags.has(.nofree) && !a.buffer_has_retained_fixed_views() {
-			unsafe { prealloc_discard_pages(a.data, uint(a.cap) * uint(a.element_size)) }
+		if !prealloc_heap_active() {
+			if !a.flags.has(.is_slice) && !a.flags.has(.nofree) && !a.buffer_has_retained_fixed_views() {
+				unsafe { prealloc_discard_pages(a.data, uint(a.cap) * uint(a.element_size)) }
+			}
+			return
 		}
-		return
 	}
 	// A slice is a borrowed view into another array's buffer; its `.data` points
 	// into (not at the start of) that buffer. Freeing it resolves back to the
 	// owner's block (via `.data - .offset`) and frees live memory out from under
 	// the owner. Harmless with the default allocator (the block is still mapped),
 	// but a use-after-free that guard-malloc/ASAN flag. Only the owner frees.
-	if a.flags.has(.is_slice) {
+	// The slice of a fixed array is the owner of its buffer.
+	if a.flags.has(.is_slice) && !a.flags.has(array_flag_fixed_slice_copy) {
 		return
 	}
 	if a.flags.has(.nofree) || a.buffer_has_retained_fixed_views() {
@@ -1504,7 +1836,11 @@ pub fn (a &array) free() {
 	if mblock_ptr != unsafe { nil } {
 		unsafe {
 			allocation := if a.flags.has(.managed) {
-				a.data_header().allocation
+				header := a.data_header()
+				if array_grow_links_enabled() {
+					free_outgrown_buffers(header)
+				}
+				header.allocation
 			} else {
 				voidptr(mblock_ptr)
 			}
@@ -1671,7 +2007,7 @@ pub fn (a array) last_index(value voidptr) int
 @[direct_array_access; unsafe]
 pub fn (mut a []string) free() {
 	$if prealloc {
-		return
+		if !prealloc_heap_active() { return }
 	}
 	for mut s in a {
 		unsafe { s.free() }
@@ -1775,10 +2111,13 @@ pub fn (a array) pointers() []voidptr {
 	return res
 }
 
-// vbytes on`voidptr` makes a V []u8 structure from a C style memory buffer.
-// NOTE: the data is reused, NOT copied!
+// vbytes on `voidptr` makes a V []u8 structure from a C style memory buffer.
+// The bytes are borrowed. A negative length causes a panic.
 @[unsafe]
 pub fn (data voidptr) vbytes(len int) []u8 {
+	if len < 0 {
+		panic_n('vbytes: negative length: ', len)
+	}
 	res := array{
 		element_size: 1
 		data:         data
@@ -1789,7 +2128,7 @@ pub fn (data voidptr) vbytes(len int) []u8 {
 }
 
 // vbytes on `&u8` makes a V []u8 structure from a C style memory buffer.
-// NOTE: the data is reused, NOT copied!
+// The bytes are borrowed. A negative length causes a panic.
 @[unsafe]
 pub fn (data &u8) vbytes(len int) []u8 {
 	return unsafe { voidptr(data).vbytes(len) }

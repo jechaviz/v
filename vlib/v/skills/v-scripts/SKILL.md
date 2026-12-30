@@ -34,6 +34,31 @@ scoped to the script, not to a `.v` file compiled beside it.
 Neither rule applies to a plain `.v` file. If a name resolves in a `.vsh` but not
 in a `.v` file, this is why.
 
+## Script variable scope
+
+Top-level executable statements share the implicit `main` function's local scope.
+Pass their values to a named function as arguments:
+
+```v compile
+fn identity(value int) int {
+	return value
+}
+
+value := 10
+assert identity(value) == 10
+```
+
+A named function cannot access a script local, even when its call follows the declaration:
+
+```v failcompile
+fn read_value() int {
+	return value
+}
+
+value := 10
+assert read_value() == value
+```
+
 ## Running and building scripts
 
 Running the file runs the script; there is no separate interpreter to install.
@@ -62,8 +87,10 @@ on the next run, which is what makes repeated invocation cheap. It rebuilds when
 the script is newer than the binary, or when an imported module changed. The
 `#!/usr/bin/env -S v` shebang goes through the same cache.
 
-`v run script.vsh` skips the cache: it rebuilds on every run and leaves no
-executable behind, and so do the `#!/usr/bin/env -S v run` and `vrun` shebangs.
+`v run script.vsh` skips the cache: it rebuilds on every run and removes the
+executable afterwards, unless one was already there (for example the cached
+binary of an earlier `v script.vsh`), and so do the `#!/usr/bin/env -S v run` and
+`vrun` shebangs.
 The cached binary has to be deleted by hand: `v clean` handles `.v` files and
 directories, not `.vsh` scripts.
 
